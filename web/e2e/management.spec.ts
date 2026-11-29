@@ -739,9 +739,12 @@ test('admin header keeps only the latest tooltip open and clears the refresh and
   const themeTooltip = await getAssociatedTooltip(themeButton, page)
   const adminTooltip = await getAssociatedTooltip(adminButton, page)
   const hasTouch = testInfo.project.use.hasTouch === true
+  const widths = hasTouch
+    ? [375]
+    : [1280, 375]
 
   await expect(refresh).toBeEnabled()
-  for (const width of hasTouch ? [375] : [1280, 375]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 812 })
     if (!hasTouch)
       await page.mouse.move(8, 8)
