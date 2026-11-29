@@ -78,10 +78,9 @@ interface IssuedSecretNotice {
   nodeName?: string
 }
 
-const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
-
 const props = defineProps<{ nodes: ManagedNode[], refresh: () => Promise<void> }>()
 const emit = defineEmits<{ nodeDeleted: [id: string] }>()
+const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
