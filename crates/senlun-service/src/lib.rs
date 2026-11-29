@@ -914,7 +914,8 @@ async fn public_settings(State(state): State<AppState>) -> Result<Json<Value>, A
 async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
     let settings = state.database(Storage::settings).await?;
     let oauth_enabled = state.auth.oauth_enabled();
-    let theme_settings = if state.themes.active() == "emerald" {
+    let theme = state.themes.active();
+    let theme_settings = if theme == "emerald" {
         json!({
             "dataUpdateInterval": settings.agent_interval_seconds,
             "rpcTransportMode": "http",
@@ -928,7 +929,7 @@ async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
             "alertEnabled": false
         })
     } else {
-        state.themes.settings()
+        state.themes.settings_for(&theme)
     };
     Ok(json!({
         "allow_cors": false,
@@ -943,7 +944,7 @@ async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
         "record_enabled": true,
         "record_preserve_time": state.retention_days * 24,
         "sitename": settings.site_name,
-        "theme": state.themes.active(),
+        "theme": theme,
         "theme_settings": theme_settings
     }))
 }
@@ -1900,7 +1901,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state.themes.list().themes.len(), 2);
+        assert_eq!(state.themes.list().unwrap().themes.len(), 2);
         state.themes.activate("test").unwrap();
         let homepage = router(state.clone())
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -2100,6 +2101,219 @@ mod tests {
         let after = state.storage.settings().unwrap();
         assert_eq!(after.site_name, before.site_name);
         assert_eq!(after.private_site, before.private_site);
+    }
+
+    struct MutationLockHold {
+        release: Option<std::sync::mpsc::SyncSender<()>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MutationLockHold {
+        async fn acquire(themes: Arc<themes::ThemeStore>) -> Self {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let task = tokio::task::spawn_blocking(move || {
+                let _guard = themes.lock_mutations_for_test();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            locked_rx.await.unwrap();
+            Self {
+                release: Some(release_tx),
+                task,
+            }
+        }
+
+        async fn release(mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            self.task.await.unwrap();
+        }
+    }
+
+    async fn wait_for_condition(mut condition: impl FnMut() -> bool, message: &str) {
+        for _ in 0..400 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{message}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_theme_delete_completes_audit_without_holding_theme_lock_across_database() {
+        let (directory, state) = test_state();
+        let (cookie, csrf) = initialize_admin(&state).await;
+        for short in ["cancel-mid-delete", "cancel-mid-audit"] {
+            let archive = synthetic_theme_zip(short, short);
+            state.themes.install(&archive).unwrap();
+        }
+        let permits = state.themes.delete_permits_for_test();
+        let max_permits = themes::ThemeStore::max_in_flight_deletes_for_test();
+
+        // Cancel while filesystem deletion is blocked on the theme mutation lock.
+        let hold = MutationLockHold::acquire(Arc::clone(&state.themes)).await;
+        let first_body = json!({"theme": "cancel-mid-delete"}).to_string();
+        let req = admin_delete(&cookie, &csrf, first_body);
+        let first_req = tokio::spawn(router(state.clone()).oneshot(req));
+        wait_for_condition(
+            || permits.available_permits() < max_permits,
+            "first theme deletion did not enter permit gate",
+        )
+        .await;
+        first_req.abort();
+        assert!(first_req.await.unwrap_err().is_cancelled());
+        assert!(!state.session_gate.write_available());
+        hold.release().await;
+        wait_for_condition(
+            || permits.available_permits() == max_permits && state.session_gate.write_available(),
+            "detached first theme deletion did not finish",
+        )
+        .await;
+        assert!(!state.themes.installed("cancel-mid-delete"));
+
+        // Cancel after filesystem deletion completes while waiting on the SQLite permit.
+        let hold = MutationLockHold::acquire(Arc::clone(&state.themes)).await;
+        let second_body = json!({"theme": "cancel-mid-audit"}).to_string();
+        let req = admin_delete(&cookie, &csrf, second_body);
+        let second_req = tokio::spawn(router(state.clone()).oneshot(req));
+        wait_for_condition(
+            || permits.available_permits() < max_permits,
+            "second theme deletion did not enter permit gate",
+        )
+        .await;
+        let db_guard = Arc::clone(&state.database_permit)
+            .acquire_owned()
+            .await
+            .unwrap();
+        hold.release().await;
+        let audit_dir = directory.path().join("themes").join("cancel-mid-audit");
+        wait_for_condition(
+            || !audit_dir.exists() && state.themes.mutation_lock_available(),
+            "theme mutation lock was not released before waiting on SQLite",
+        )
+        .await;
+        assert_eq!(permits.available_permits(), max_permits - 1);
+        second_req.abort();
+        assert!(second_req.await.unwrap_err().is_cancelled());
+        assert!(!state.session_gate.write_available());
+        assert!(state.themes.mutation_lock_available());
+        drop(db_guard);
+        wait_for_condition(
+            || permits.available_permits() == max_permits && state.session_gate.write_available(),
+            "detached audit task did not complete after database permit release",
+        )
+        .await;
+        assert!(!state.themes.installed("cancel-mid-audit"));
+
+        let events = state.storage.audit_events(20).unwrap();
+        let deleted: Vec<&str> = events
+            .iter()
+            .filter(|event| event.action == "theme.delete")
+            .map(|event| event.subject.as_str())
+            .collect();
+        assert!(deleted.contains(&"cancel-mid-delete"));
+        assert!(deleted.contains(&"cancel-mid-audit"));
+    }
+
+    #[tokio::test]
+    async fn theme_delete_enforces_bounded_in_flight_permit_gate() {
+        let (_directory, state) = test_state();
+        let (cookie, csrf) = initialize_admin(&state).await;
+        let archive = synthetic_theme_zip("busy-del", "Busy");
+        state.themes.install(&archive).unwrap();
+
+        let permits = state.themes.delete_permits_for_test();
+        let mut held = Vec::new();
+        for _ in 0..themes::ThemeStore::max_in_flight_deletes_for_test() {
+            held.push(Arc::clone(&permits).try_acquire_owned().unwrap());
+        }
+
+        let body = json!({"theme": "busy-del"}).to_string();
+        let req = admin_delete(&cookie, &csrf, body.clone());
+        let rejected = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.themes.installed("busy-del"));
+        let events = state.storage.audit_events(20).unwrap();
+        assert!(events.iter().all(|event| event.action != "theme.delete"));
+
+        drop(held);
+        let req = admin_delete(&cookie, &csrf, body);
+        let accepted = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert!(!state.themes.installed("busy-del"));
+        let events = state.storage.audit_events(20).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.action == "theme.delete" && event.subject == "busy-del")
+        );
+    }
+
+    #[tokio::test]
+    async fn theme_routes_enforce_body_limits_and_fail_closed_on_corrupt_listing() {
+        let (directory, state) = test_state();
+        let (cookie, csrf) = initialize_admin(&state).await;
+        let origin = "http://127.0.0.1:8080";
+        let alpha = synthetic_theme_zip("alpha", "Alpha");
+        state.themes.install(&alpha).unwrap();
+
+        let admin_post = |uri: &str, body: String| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let oversized_set = json!({"theme": "a".repeat(MAX_REQUEST_BYTES)}).to_string();
+        let req = admin_post("/api/admin/theme/set", oversized_set);
+        let set_too_large = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(set_too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let oversized_settings = json!({"pad": "a".repeat(MAX_REQUEST_BYTES)}).to_string();
+        let req = admin_post("/api/admin/theme/settings?theme=alpha", oversized_settings);
+        let settings_too_large = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(settings_too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let over_business = json!({"pad": "a".repeat(17 * 1024)}).to_string();
+        let req = admin_post("/api/admin/theme/settings?theme=alpha", over_business);
+        let settings_over_16k = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(settings_over_16k.status(), StatusCode::BAD_REQUEST);
+
+        let padded_valid = format!("{}{{\"title\":\"Padded\"}}", " ".repeat(20 * 1024));
+        let req = admin_post("/api/admin/theme/settings?theme=alpha", padded_valid);
+        let settings_ok = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(settings_ok.status(), StatusCode::OK);
+        state.themes.activate("alpha").unwrap();
+        assert_eq!(state.themes.settings()["title"], "Padded");
+
+        let corrupt_dir = directory.path().join("themes").join("corrupt");
+        std::fs::create_dir_all(corrupt_dir.join("dist")).unwrap();
+        std::fs::write(corrupt_dir.join("komari-theme.json"), b"{bad").unwrap();
+
+        let list_req = || {
+            Request::builder()
+                .uri("/api/admin/theme/list")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let list_failed = router(state.clone()).oneshot(list_req()).await.unwrap();
+        assert_eq!(list_failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        std::fs::remove_dir_all(&corrupt_dir).unwrap();
+        let list_ok = router(state.clone()).oneshot(list_req()).await.unwrap();
+        assert_eq!(list_ok.status(), StatusCode::OK);
+        let listing = response_json(list_ok).await;
+        assert_eq!(listing["data"]["active"], "alpha");
+        assert_eq!(listing["data"]["themes"].as_array().map(Vec::len), Some(2));
     }
 
     #[tokio::test]

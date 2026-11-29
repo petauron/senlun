@@ -37,19 +37,32 @@ The following administrator routes require a Senlun session, exact Origin and
 CSRF token for mutations:
 
 - GET /api/admin/theme/list
-- POST /api/admin/theme/install with an application/zip body
-- POST /api/admin/theme/set with a JSON object containing theme
-- POST /api/admin/theme/settings?theme=SHORT with a JSON settings object
-- POST /api/admin/theme/delete with a JSON object containing `theme` (for example `{"theme": "example-theme"}`)
+- POST /api/admin/theme/install with an application/zip body (up to 16 MiB)
+- POST /api/admin/theme/set with a JSON object containing theme (64 KiB transport body limit)
+- POST /api/admin/theme/settings?theme=SHORT with a JSON settings object (64 KiB request limit and 16 KiB saved settings limit)
+- POST /api/admin/theme/delete with a JSON object containing `theme` (for example `{"theme": "example-theme"}`, 4 KiB transport body limit)
+
+`GET /api/admin/theme/list` returns a mutation-serialized snapshot of installed
+themes and returns `503` while the theme store is busy or if the `themes/` directory cannot be read,
+exceeds scan or theme limits, or contains an unreadable or damaged installed
+theme package, while skipping legitimate internal files (`active`,
+`.write-<uuid>`, `.install-<uuid>`, and `.delete-<uuid>`).
 
 `POST /api/admin/theme/delete` rejects unknown fields, invalid or reserved
-identifiers (`emerald` case-insensitively and `active`), symlinks or non-theme
-directories (`400`), uninstalled themes (`404`), and the currently active theme
-(`409`). Deletion atomically moves `themes/<short>` to a temporary `.delete-*`
-staging directory before recursive removal, cleans up interrupted staging
-directories on startup, and records a `theme.delete` configuration audit event.
-If cleanup, directory sync, or audit logging fails after unpublishing (`503`),
-refresh the theme list to verify current state before retrying.
+identifiers (`emerald` case-insensitively and the exact `active` selector
+filename), symlinks or
+non-theme directories (`400`), uninstalled themes (`404`), and the currently
+active theme (`409`). Deletion atomically moves `themes/<short>` to a temporary
+`.delete-*` staging directory before recursive removal, runs within a bounded
+in-flight deletion gate so an accepted deletion completes its post-unpublish
+`theme.delete` configuration audit attempt even if the HTTP request times out
+or disconnects (without holding the theme mutation lock across SQLite), and
+cleans up interrupted `.delete-*` and exact UUID-named `.install-<uuid>`
+staging directories on startup while preserving symlinks, non-directories, and
+unrelated `.install-*` entries. If cleanup, directory sync, or audit logging
+fails after unpublishing (`503`), refresh the theme list to verify current
+state before retrying. Existing case variants such as `Active` remain usable on
+case-sensitive filesystems.
 
 The list and mutation responses use the Komari standard response envelope.
 For installed themes, /api/public returns the selected theme identifier
