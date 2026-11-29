@@ -191,6 +191,7 @@ describe('useAdminAction submission outcome classification', () => {
     clearAdminUncertainLocks()
     adminNodesViewState.value = {
       searchQuery: 'SG',
+      regionFilter: 'region:SG',
       statusFilter: 'hidden',
       listScrollY: 240,
       listScrollTop: 120,
@@ -203,6 +204,7 @@ describe('useAdminAction submission outcome classification', () => {
     clearAdminUncertainLocks()
     expect(adminNodesViewState.value).toEqual({
       searchQuery: '',
+      regionFilter: 'all',
       statusFilter: 'all',
       listScrollY: null,
       listScrollTop: null,

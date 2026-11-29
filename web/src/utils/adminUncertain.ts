@@ -1,4 +1,4 @@
-import type { NodeListFilter } from './adminNodes'
+import type { NodeListFilter, NodeRegionFilter } from './adminNodes'
 import { ref } from 'vue'
 import { getSessionGeneration } from './session'
 
@@ -35,6 +35,7 @@ export interface PendingUncertainConfigDeleteLock<K extends MonitoringConfigDele
 
 export interface AdminNodesViewState {
   searchQuery: string
+  regionFilter: NodeRegionFilter
   statusFilter: NodeListFilter
   listScrollY: number | null
   listScrollTop: number | null
@@ -44,6 +45,7 @@ export interface AdminNodesViewState {
 function defaultAdminNodesViewState(): AdminNodesViewState {
   return {
     searchQuery: '',
+    regionFilter: 'all',
     statusFilter: 'all',
     listScrollY: null,
     listScrollTop: null,
