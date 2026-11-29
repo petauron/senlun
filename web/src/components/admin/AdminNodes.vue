@@ -3,7 +3,7 @@ import type { ComponentPublicInstance } from 'vue'
 import type { RouteLocationNormalized } from 'vue-router'
 import type { ManagedNode } from '@/utils/admin'
 import type { NodeDraftForm, NodeDraftSnapshot } from '@/utils/adminDraft'
-import type { NodeListFilter } from '@/utils/adminNodes'
+import type { NodeListFilter, NodeRegionFilter } from '@/utils/adminNodes'
 import type { NodeDangerActionKind, PendingUncertainDangerLock } from '@/utils/adminUncertain'
 import type { TagColor } from '@/utils/tagHelper'
 import { Icon } from '@iconify/vue'
@@ -28,12 +28,17 @@ import {
 } from '@/utils/adminDraft'
 import { normalizePublicRemark, validatePublicRemark } from '@/utils/adminEditing'
 import {
+  buildNodeRegionFilterOptions,
   filterManagedNodes,
+  formatActiveNodeFilterCriteria,
   formatNodePeerProbeSummary,
   formatNodeQuotaSummary,
+  formatNodeRegionBadge,
+  hasNodeRegion,
   NODE_DANGER_ACTION_ORDER,
   NODE_DANGER_ACTIONS,
   NODE_LIST_FILTER_OPTIONS,
+  NODE_REGION_FILTER_ALL,
   resolveNodeSelection,
 } from '@/utils/adminNodes'
 import {
@@ -84,23 +89,35 @@ const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const mountSessionGen = getSessionGeneration()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 
 const isDesktop = ref(typeof window !== 'undefined' && typeof window.matchMedia === 'function'
   ? window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY).matches
   : true)
 let desktopMediaQuery: MediaQueryList | null = null
+let pendingScrollRestoreFrame: number | null = null
+
+function cancelPendingScrollRestore(): void {
+  if (pendingScrollRestoreFrame !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function')
+    window.cancelAnimationFrame(pendingScrollRestoreFrame)
+  pendingScrollRestoreFrame = null
+}
 
 function handleViewportChange(event: MediaQueryListEvent): void {
+  if (event.matches)
+    cancelPendingScrollRestore()
   isDesktop.value = event.matches
 }
 
 const searchQuery = ref(adminNodesViewState.value.searchQuery)
+const regionFilter = ref<NodeRegionFilter>(adminNodesViewState.value.regionFilter)
 const statusFilter = ref<NodeListFilter>(adminNodesViewState.value.statusFilter)
 const savedListScrollY = ref<number | null>(adminNodesViewState.value.listScrollY)
 const lastInteractedNodeId = ref<string | null>(adminNodesViewState.value.lastNodeId)
 const editorHeadingRef = ref<HTMLElement | null>(null)
 const searchInputRef = ref<HTMLElement | null>(null)
+const nodeListSectionEl = ref<HTMLElement | null>(null)
 const nodeListEl = ref<HTMLElement | null>(null)
 const nodeButtonEls = new Map<string, HTMLButtonElement>()
 
@@ -144,11 +161,12 @@ watch(queryNodeId, (next, prev) => {
 }, { flush: 'sync' })
 
 watch(
-  [searchQuery, statusFilter],
-  ([nextQuery, nextFilter]) => {
+  [searchQuery, regionFilter, statusFilter],
+  ([nextQuery, nextRegion, nextFilter]) => {
     adminNodesViewState.value = {
       ...adminNodesViewState.value,
       searchQuery: nextQuery,
+      regionFilter: nextRegion,
       statusFilter: nextFilter,
     }
   },
@@ -173,9 +191,32 @@ const revokedGuidanceText = computed(() => isDesktop.value
   ? '此节点的 Agent 凭据已撤销，无法再轮换或重复撤销；如需重新接入，请展开上方“接入节点”生成一次性注册令牌以注册独立新节点。'
   : '此节点的 Agent 凭据已撤销，无法再轮换或重复撤销；如需重新接入，可点击下方按钮打开接入节点面板，或返回节点列表展开“接入节点”生成一次性注册令牌以注册独立新节点。')
 
-const filteredNodes = computed(() => filterManagedNodes(props.nodes, searchQuery.value, statusFilter.value))
+const regionFilterOptions = computed(() => buildNodeRegionFilterOptions(
+  props.nodes,
+  searchQuery.value,
+  statusFilter.value,
+  regionFilter.value,
+))
 
-const hasActiveFilter = computed(() => Boolean(searchQuery.value.trim()) || statusFilter.value !== 'all')
+const filteredNodes = computed(() => filterManagedNodes(
+  props.nodes,
+  searchQuery.value,
+  statusFilter.value,
+  regionFilter.value,
+))
+
+const hasActiveFilter = computed(() =>
+  Boolean(searchQuery.value.trim())
+  || regionFilter.value !== NODE_REGION_FILTER_ALL
+  || statusFilter.value !== 'all',
+)
+
+const activeFilterCriteria = computed(() => formatActiveNodeFilterCriteria({
+  query: searchQuery.value,
+  regionFilter: regionFilter.value,
+  statusFilter: statusFilter.value,
+  regionOptions: regionFilterOptions.value,
+}))
 
 const isSelectedFilteredOut = computed(() => {
   if (!selected.value || !hasActiveFilter.value)
@@ -210,6 +251,7 @@ const pendingUncertainSaves = ref<Record<string, PendingUncertainNodeSave>>({})
 const pendingCommittedSaves = ref<Record<string, PendingCommittedNodeSave>>({})
 const saveValidationError = ref('')
 const pendingUncertainDangers = nodeDangerUncertainLocks
+const pendingDangerRefreshNodeId = ref<string | null>(null)
 let forceResetNextSync = false
 
 const showEditForm = computed(() => !isDesktop.value || isDesktopEditing.value)
@@ -449,6 +491,18 @@ const topStatusMessage = computed(() => {
 
 const dangerActionsList = NODE_DANGER_ACTION_ORDER.map(action => NODE_DANGER_ACTIONS[action])
 
+const pendingSyncNodeIds = computed(() => {
+  const ids = new Set<string>([
+    ...Object.keys(pendingUncertainSaves.value),
+    ...Object.keys(pendingCommittedSaves.value),
+  ])
+  for (const item of Object.values(pendingUncertainDangers.value))
+    ids.add(item.nodeId)
+  if (dangerOutcome.value === 'refresh_failed' && pendingDangerRefreshNodeId.value)
+    ids.add(pendingDangerRefreshNodeId.value)
+  return ids
+})
+
 function formatPendingAlert(message: string, resyncFailure: string): string {
   return resyncFailure
     ? `${message}（重新同步失败：${resyncFailure}）`
@@ -469,14 +523,116 @@ function isNodeHighlighted(id: string): boolean {
   return lastInteractedNodeId.value === id
 }
 
+function hasPendingNodeSync(id: string): boolean {
+  return pendingSyncNodeIds.value.has(id)
+}
+
+function hasNodeRowStatuses(node: ManagedNode): boolean {
+  return Boolean(
+    node.disabled
+    || node.hidden
+    || (selected.value?.id === node.id && hasUnsavedChanges.value)
+    || hasPendingNodeSync(node.id)
+    || (!selected.value && lastInteractedNodeId.value === node.id),
+  )
+}
+
+function ensureNodeVisibleInDesktopList(id: string): void {
+  if (!isDesktop.value || !nodeListEl.value)
+    return
+  const button = nodeButtonEls.get(id)
+  if (!button?.isConnected)
+    return
+  const listRect = nodeListEl.value.getBoundingClientRect()
+  const buttonRect = button.getBoundingClientRect()
+  if (buttonRect.top < listRect.top)
+    nodeListEl.value.scrollTop -= listRect.top - buttonRect.top
+  else if (buttonRect.bottom > listRect.bottom)
+    nodeListEl.value.scrollTop += buttonRect.bottom - listRect.bottom
+}
+
+function handleNodeListKeydown(event: KeyboardEvent): void {
+  if (
+    busy.value
+    || event.altKey
+    || event.ctrlKey
+    || event.metaKey
+    || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)
+  ) {
+    return
+  }
+  const orderedIds = filteredNodes.value.map(node => node.id)
+  if (orderedIds.length === 0)
+    return
+  const target = event.target instanceof HTMLButtonElement
+    ? event.target
+    : null
+  if (!target)
+    return
+  const currentIndex = orderedIds.findIndex(id => nodeButtonEls.get(id) === target)
+  if (currentIndex < 0)
+    return
+  let nextIndex = currentIndex
+  if (event.key === 'ArrowDown')
+    nextIndex = Math.min(orderedIds.length - 1, currentIndex + 1)
+  else if (event.key === 'ArrowUp')
+    nextIndex = Math.max(0, currentIndex - 1)
+  else if (event.key === 'Home')
+    nextIndex = 0
+  else if (event.key === 'End')
+    nextIndex = orderedIds.length - 1
+  if (nextIndex === currentIndex)
+    return
+  const nextId = orderedIds[nextIndex]
+  if (!nextId)
+    return
+  const nextButton = nodeButtonEls.get(nextId)
+  if (!nextButton?.isConnected)
+    return
+  event.preventDefault()
+  if (isDesktop.value) {
+    ensureNodeVisibleInDesktopList(nextId)
+    nextButton.focus({ preventScroll: true })
+  }
+  else {
+    nextButton.focus()
+  }
+}
+
+function handleSearchKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && !event.isComposing && searchQuery.value) {
+    event.preventDefault()
+    searchQuery.value = ''
+  }
+}
+
+function scrollToListFilters(): void {
+  cancelPendingScrollRestore()
+  const reducedMotion = typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (nodeListSectionEl.value && typeof nodeListSectionEl.value.scrollIntoView === 'function') {
+    nodeListSectionEl.value.scrollIntoView({
+      behavior: reducedMotion
+        ? 'auto'
+        : 'smooth',
+      block: 'start',
+    })
+  }
+  searchInputRef.value?.focus({ preventScroll: true })
+}
+
 function resetFilters(): void {
   searchQuery.value = ''
+  regionFilter.value = NODE_REGION_FILTER_ALL
   statusFilter.value = 'all'
 }
 
 function clearFiltersAndFocusSearch(): void {
   resetFilters()
   void nextTick(() => {
+    if (isDesktop.value && selected.value)
+      ensureNodeVisibleInDesktopList(selected.value.id)
     searchInputRef.value?.focus({ preventScroll: true })
   })
 }
@@ -580,6 +736,11 @@ watch(selected, (node, prevNode) => {
       if (dangerOutcome.value !== 'refresh_failed')
         dangerAction.clearFeedback()
     }
+    if (isDesktop.value && nextId) {
+      void nextTick(() => {
+        ensureNodeVisibleInDesktopList(nextId)
+      })
+    }
   }
   // Preserve draft snapshot read-only when the currently loaded/pinned node disappears concurrently.
   if (!node && disappearedNode.value) {
@@ -613,29 +774,73 @@ watch(selected, (node, prevNode) => {
   loadDraftForSelectedNode(node)
 }, { immediate: true })
 
+function scheduleMobileListScrollRestore(apply: (finalPass: boolean) => void): void {
+  apply(false)
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function')
+    return
+  // Re-apply after layout/paint so Chromium's post-popstate native scroll restoration cannot clobber long-list scrollY.
+  pendingScrollRestoreFrame = window.requestAnimationFrame(() => {
+    apply(false)
+    pendingScrollRestoreFrame = window.requestAnimationFrame(() => {
+      pendingScrollRestoreFrame = null
+      apply(true)
+    })
+  })
+}
+
 async function restoreListScrollAndFocus(): Promise<void> {
+  cancelPendingScrollRestore()
   await nextTick()
   if (isDesktop.value) {
     if (nodeListEl.value && adminNodesViewState.value.listScrollTop !== null)
       nodeListEl.value.scrollTop = adminNodesViewState.value.listScrollTop
+    if (selected.value)
+      ensureNodeVisibleInDesktopList(selected.value.id)
     return
   }
+  if (selection.value.mode !== 'list')
+    return
   const scrollY = savedListScrollY.value ?? adminNodesViewState.value.listScrollY
-  if (scrollY !== null && typeof window !== 'undefined')
-    window.scrollTo({ top: scrollY, behavior: 'auto' })
   const targetId = lastInteractedNodeId.value
   const targetButton = targetId
     ? nodeButtonEls.get(targetId)
     : undefined
-  if (targetButton?.isConnected)
+  if (targetButton?.isConnected) {
+    scheduleMobileListScrollRestore((finalPass) => {
+      if (isDesktop.value || selection.value.mode !== 'list')
+        return
+      if (scrollY !== null && typeof window !== 'undefined') {
+        window.scrollTo({ top: scrollY, behavior: 'instant' })
+        if (finalPass && targetButton.isConnected && typeof targetButton.scrollIntoView === 'function') {
+          const rect = targetButton.getBoundingClientRect()
+          if (rect.bottom <= 0 || rect.top >= window.innerHeight)
+            targetButton.scrollIntoView({ block: 'center', behavior: 'instant' })
+        }
+      }
+      else if (typeof targetButton.scrollIntoView === 'function') {
+        targetButton.scrollIntoView({ block: 'center', behavior: 'instant' })
+      }
+    })
     targetButton.focus({ preventScroll: true })
-  else
+  }
+  else {
+    scheduleMobileListScrollRestore(() => {
+      if (isDesktop.value || selection.value.mode !== 'list')
+        return
+      if (nodeListSectionEl.value && typeof nodeListSectionEl.value.scrollIntoView === 'function')
+        nodeListSectionEl.value.scrollIntoView({ block: 'start', behavior: 'instant' })
+      else if (typeof window !== 'undefined')
+        window.scrollTo({ top: 0, behavior: 'instant' })
+    })
     searchInputRef.value?.focus({ preventScroll: true })
+  }
 }
 
 watch(
   () => selection.value.mode,
   async (mode, prevMode) => {
+    if (mode !== 'list')
+      cancelPendingScrollRestore()
     if (isDesktop.value)
       return
     if (mode === 'list' && (prevMode === 'selected' || prevMode === 'missing' || prevMode === 'removed')) {
@@ -657,8 +862,13 @@ onMounted(() => {
     isDesktop.value = desktopMediaQuery.matches
     desktopMediaQuery.addEventListener('change', handleViewportChange)
   }
-  if (showNodeList.value && (adminNodesViewState.value.listScrollY !== null || adminNodesViewState.value.listScrollTop !== null))
+  if (showNodeList.value && (
+    adminNodesViewState.value.listScrollY !== null
+    || adminNodesViewState.value.listScrollTop !== null
+    || (isDesktop.value && selected.value !== undefined)
+  )) {
     void restoreListScrollAndFocus()
+  }
 })
 
 function isStayingOnSameNode(to: RouteLocationNormalized): boolean {
@@ -776,6 +986,13 @@ const unregisterDraft = draftRegistry?.register({
 })
 
 onBeforeUnmount(() => {
+  cancelPendingScrollRestore()
+  if (isSameActiveSession(mountSessionGen, auth.loggedIn) && isDesktop.value && nodeListEl.value) {
+    adminNodesViewState.value = {
+      ...adminNodesViewState.value,
+      listScrollTop: nodeListEl.value.scrollTop,
+    }
+  }
   desktopMediaQuery?.removeEventListener('change', handleViewportChange)
   unregisterDraft?.()
 })
@@ -839,6 +1056,7 @@ function choose(id: string, event?: MouseEvent): void {
     pageStatusNotice.value = ''
   const fromMobileList = !isDesktop.value && selection.value.mode === 'list'
   if (fromMobileList) {
+    cancelPendingScrollRestore()
     const scrollY = typeof window !== 'undefined'
       ? window.scrollY
       : null
@@ -891,12 +1109,28 @@ function requestBackToList(event?: MouseEvent): void {
     )
     return
   }
-  // Prefer popping the known same-document list history entry instead of creating duplicate adjacent list entries.
-  if (!isDesktop.value && queryNodeId.value && typeof window !== 'undefined' && isNodesListHistoryEntry(window.history.state?.back)) {
-    router.back()
+  const navigateBackToList = (): void => {
+    // Prefer popping the known same-document list history entry instead of creating duplicate adjacent list entries.
+    if (!isDesktop.value && queryNodeId.value && typeof window !== 'undefined' && isNodesListHistoryEntry(window.history.state?.back)) {
+      router.back()
+      return
+    }
+    void clearNodeQuery()
+  }
+  if (hasUnsavedChanges.value) {
+    draftGuard.requestSwitch(
+      '__list__',
+      '节点列表',
+      () => {
+        loadDraftFromNode(undefined)
+        navigateBackToList()
+      },
+      triggerEl,
+      () => {},
+    )
     return
   }
-  void clearNodeQuery()
+  navigateBackToList()
 }
 
 function dismissRemovedNode(event?: MouseEvent): void {
@@ -988,6 +1222,7 @@ function viewMonitor(): void {
   adminNodesViewState.value = {
     ...adminNodesViewState.value,
     searchQuery: searchQuery.value,
+    regionFilter: regionFilter.value,
     statusFilter: statusFilter.value,
     lastNodeId: draft.value.id,
     listScrollTop: nodeListEl.value?.scrollTop ?? adminNodesViewState.value.listScrollTop,
@@ -1053,6 +1288,8 @@ async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: st
     pageStatusNotice.value = bannerMessage
   clearPendingSave(deletedId)
   clearPendingCommittedSave(deletedId)
+  if (pendingDangerRefreshNodeId.value === deletedId)
+    pendingDangerRefreshNodeId.value = null
   if (pinnedNodeId.value === deletedId)
     pinnedNodeId.value = null
   if (removedNodeLabel.value?.id === deletedId)
@@ -1237,6 +1474,12 @@ async function execute(): Promise<void> {
     )
     return
   }
+  if (result === 'refresh_failed' && isSameActiveSession(sessionGen, auth.loggedIn)) {
+    pendingDangerRefreshNodeId.value = id
+    return
+  }
+  if (result === 'saved')
+    pendingDangerRefreshNodeId.value = null
   if (result === 'uncertain') {
     setNodeDangerUncertainLock(sessionGen, auth.loggedIn, {
       key,
@@ -1327,7 +1570,9 @@ async function resyncSave(): Promise<void> {
 
 async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
   if (!entry) {
-    await dangerAction.resync('已重新同步最新状态')
+    const ok = await dangerAction.resync('已重新同步最新状态')
+    if (ok)
+      pendingDangerRefreshNodeId.value = null
     return
   }
   const sessionGen = getSessionGeneration()
@@ -1488,16 +1733,22 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
     </div>
 
     <div :class="isDesktop ? 'grid items-start gap-4 min-[1000px]:grid-cols-[280px_minmax(0,1fr)]' : 'space-y-4'">
-      <section v-if="showNodeList" aria-label="节点列表" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
-        <div class="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+      <section
+        v-if="showNodeList"
+        ref="nodeListSectionEl"
+        aria-label="节点列表"
+        class="scroll-mt-16 rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs"
+        :class="isDesktop ? 'min-[1000px]:sticky min-[1000px]:top-18' : ''"
+      >
+        <div class="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5 sm:px-4 sm:py-3">
           <h3 class="text-sm font-semibold">
             节点列表
           </h3>
-          <span class="text-xs text-muted-foreground">
+          <span role="status" aria-atomic="true" class="text-xs text-muted-foreground">
             {{ hasActiveFilter ? `显示 ${filteredNodes.length} / ${nodes.length} 台` : `共 ${nodes.length} 台` }}
           </span>
         </div>
-        <div class="space-y-3 p-4">
+        <div class="space-y-2.5 p-3 sm:space-y-3 sm:p-3.5">
           <div class="grid gap-1.5 text-sm">
             <label for="admin-nodes-search" class="text-xs font-medium text-muted-foreground">
               搜索节点
@@ -1508,32 +1759,48 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 :ref="setSearchInputRef"
                 v-model="searchQuery"
                 type="search"
-                class="h-10"
-                placeholder="名称、分组、地区、备注或 ID"
+                class="h-11 min-w-0"
+                placeholder="名称、地区、分组、备注或 ID"
                 autocomplete="off"
+                @keydown="handleSearchKeydown"
               />
               <Button
                 v-if="hasActiveFilter"
                 type="button"
                 variant="outline"
-                class="min-h-10"
+                class="min-h-11 shrink-0"
                 @click="clearFiltersAndFocusSearch"
               >
                 清空
               </Button>
             </div>
           </div>
-          <div class="grid gap-1.5 text-sm">
-            <label for="admin-nodes-filter" class="text-xs font-medium text-muted-foreground">
-              节点状态
-            </label>
-            <div class="grid">
-              <SelectControl
-                id="admin-nodes-filter"
-                v-model="statusFilter"
-                aria-label="节点状态"
-                :options="NODE_LIST_FILTER_OPTIONS"
-              />
+          <div class="grid grid-cols-2 gap-2 min-[1000px]:grid-cols-1 min-[1000px]:gap-2.5">
+            <div class="grid min-w-0 grid-cols-1 gap-1.5 text-sm">
+              <label for="admin-nodes-region-filter" class="text-xs font-medium text-muted-foreground">
+                地区
+              </label>
+              <div class="grid min-w-0 grid-cols-1 [&_button>span]:min-w-0 [&_button>span]:truncate [&_button>span]:text-left">
+                <SelectControl
+                  id="admin-nodes-region-filter"
+                  v-model="regionFilter"
+                  aria-label="地区"
+                  :options="regionFilterOptions"
+                />
+              </div>
+            </div>
+            <div class="grid min-w-0 grid-cols-1 gap-1.5 text-sm">
+              <label for="admin-nodes-filter" class="text-xs font-medium text-muted-foreground">
+                节点状态
+              </label>
+              <div class="grid min-w-0 grid-cols-1 [&_button>span]:min-w-0 [&_button>span]:truncate [&_button>span]:text-left">
+                <SelectControl
+                  id="admin-nodes-filter"
+                  v-model="statusFilter"
+                  aria-label="节点状态"
+                  :options="NODE_LIST_FILTER_OPTIONS"
+                />
+              </div>
             </div>
           </div>
 
@@ -1541,7 +1808,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
             <p>
               当前正在查看的节点「{{ selected.name }}」不在当前筛选结果中；筛选不会自动切换对象。
             </p>
-            <Button type="button" variant="outline" class="min-h-10 w-full" @click="clearFiltersAndFocusSearch">
+            <Button type="button" variant="outline" class="min-h-11 w-full" @click="clearFiltersAndFocusSearch">
               清除筛选并显示当前节点
             </Button>
           </div>
@@ -1549,59 +1816,76 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
           <div v-if="!nodes.length" class="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
             尚无节点。展开上方“接入节点”生成注册令牌并安装 Agent 后，节点会出现在这里。
           </div>
-          <div v-else-if="!filteredNodes.length" class="space-y-2 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+          <div v-else-if="!filteredNodes.length" class="space-y-2.5 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
             <p>
               没有符合当前搜索或筛选条件的节点。
             </p>
-            <Button type="button" variant="outline" class="min-h-10" @click="clearFiltersAndFocusSearch">
+            <p v-if="activeFilterCriteria.length" class="text-xs">
+              当前条件：{{ activeFilterCriteria.join(' · ') }}
+            </p>
+            <Button type="button" variant="outline" class="min-h-11" @click="clearFiltersAndFocusSearch">
               重置筛选
             </Button>
           </div>
-          <ul
-            v-else
-            ref="nodeListEl"
-            aria-label="可管理节点"
-            class="divide-y divide-border/60 rounded-lg border border-border/70"
-            :class="isDesktop ? 'max-h-[70vh] overflow-y-auto' : ''"
-          >
-            <li v-for="node in filteredNodes" :key="node.id">
-              <button
-                :ref="el => setNodeButtonRef(node.id, el)"
-                type="button"
-                :disabled="busy"
-                :aria-current="selected?.id === node.id ? 'true' : undefined"
-                :data-last-active="!selected && lastInteractedNodeId === node.id ? 'true' : undefined"
-                class="flex min-h-11 w-full flex-col items-start gap-1 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
-                :class="isNodeHighlighted(node.id)
-                  ? 'border-l-2 border-l-emerald-700 bg-emerald-500/10 text-foreground dark:border-l-emerald-400 dark:bg-emerald-500/15'
-                  : 'border-l-2 border-l-transparent bg-transparent hover:bg-accent/60'"
-                @click="choose(node.id, $event)"
-              >
-                <div class="flex w-full items-center justify-between gap-2">
-                  <span class="truncate text-sm font-medium">{{ node.name }}</span>
-                  <span v-if="node.hidden" class="shrink-0 text-xs text-muted-foreground">已隐藏</span>
-                  <span v-else-if="node.region" class="shrink-0 text-xs text-muted-foreground">{{ node.region }}</span>
-                </div>
-                <div class="flex w-full flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground">
-                  <span class="truncate">
-                    {{ [node.group, node.traffic_source === 'provider' ? '服务商流量' : '本地流量'].filter(Boolean).join(' · ') }}
-                  </span>
-                  <span class="shrink-0 font-mono text-[11px]">{{ node.id.slice(0, 8) }}</span>
-                </div>
-                <div v-if="node.disabled || (selected?.id === node.id && hasUnsavedChanges) || (!selected && lastInteractedNodeId === node.id)" class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
-                  <Badge v-if="node.disabled" variant="destructive">
-                    凭据已撤销
-                  </Badge>
-                  <Badge v-if="selected?.id === node.id && hasUnsavedChanges" variant="default">
-                    未保存
-                  </Badge>
-                  <Badge v-else-if="!selected && lastInteractedNodeId === node.id" variant="outline">
-                    上次查看
-                  </Badge>
-                </div>
-              </button>
-            </li>
-          </ul>
+          <template v-else>
+            <ul
+              ref="nodeListEl"
+              aria-label="可管理节点"
+              class="divide-y divide-border/60 rounded-lg border border-border/70"
+              :class="isDesktop ? 'max-h-[min(50vh,32rem)] overflow-y-auto' : ''"
+              @keydown="handleNodeListKeydown"
+            >
+              <li v-for="node in filteredNodes" :key="node.id">
+                <button
+                  :ref="el => setNodeButtonRef(node.id, el)"
+                  type="button"
+                  :disabled="busy"
+                  :aria-current="selected?.id === node.id ? 'true' : undefined"
+                  :data-last-active="!selected && lastInteractedNodeId === node.id ? 'true' : undefined"
+                  class="flex min-h-11 w-full flex-col justify-center gap-1 px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                  :class="isNodeHighlighted(node.id)
+                    ? 'border-l-2 border-l-emerald-700 bg-emerald-500/10 text-foreground dark:border-l-emerald-400 dark:bg-emerald-500/15'
+                    : 'border-l-2 border-l-transparent bg-transparent hover:bg-accent/60'"
+                  @click="choose(node.id, $event)"
+                >
+                  <div class="flex w-full min-w-0 items-center justify-between gap-2">
+                    <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ node.name }}</span>
+                    <span
+                      class="max-w-24 shrink-0 truncate text-xs"
+                      :class="hasNodeRegion(node.region)
+                        ? 'rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-medium text-foreground/80'
+                        : (isNodeHighlighted(node.id) ? 'text-foreground/80' : 'text-muted-foreground')"
+                    >
+                      {{ formatNodeRegionBadge(node.region) }}
+                    </span>
+                  </div>
+                  <div v-if="hasNodeRowStatuses(node)" class="flex w-full flex-wrap items-center gap-1.5 text-xs">
+                    <Badge v-if="node.disabled" variant="destructive">
+                      凭据已撤销
+                    </Badge>
+                    <Badge v-if="node.hidden" variant="secondary">
+                      已隐藏
+                    </Badge>
+                    <Badge v-if="selected?.id === node.id && hasUnsavedChanges" variant="default">
+                      未保存
+                    </Badge>
+                    <Badge v-if="hasPendingNodeSync(node.id)" variant="outline" class="border-amber-500/50 text-amber-800 dark:border-amber-400/50 dark:text-amber-300">
+                      待同步
+                    </Badge>
+                    <Badge v-if="!selected && lastInteractedNodeId === node.id" variant="outline">
+                      上次查看
+                    </Badge>
+                  </div>
+                </button>
+              </li>
+            </ul>
+            <div v-if="!isDesktop && filteredNodes.length > 10" class="flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
+              <span>{{ hasActiveFilter ? `已列出 ${filteredNodes.length} 台匹配节点` : `已列出全部 ${filteredNodes.length} 台节点` }}</span>
+              <Button type="button" variant="outline" size="sm" class="min-h-11 shrink-0" @click="scrollToListFilters">
+                返回顶部筛选
+              </Button>
+            </div>
+          </template>
         </div>
       </section>
 
