@@ -284,16 +284,29 @@ impl Storage {
         }
         let mut db = self.connection()?;
         let tx = db.transaction()?;
-        let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM return_route_collectors c JOIN nodes n ON n.id=c.node_id JOIN metrics.node_state s ON s.node_id=n.id WHERE n.id=?1 AND n.disabled_at_ms IS NULL AND c.available=1 AND c.agent_version=n.agent_version AND s.last_seen_at_ms>?2)",params![node,integer(now.saturating_sub(offline.max(60)*1000))],|r|r.get(0))?;
+        let offline_after_ms =
+            crate::control::effective_offline_ms(&tx, offline.saturating_mul(1_000))?;
+        let ready: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM return_route_collectors c
+             JOIN nodes n ON n.id=c.node_id
+             JOIN metrics.node_state s ON s.node_id=n.id
+             WHERE n.id=?1 AND n.disabled_at_ms IS NULL AND c.available=1
+             AND c.agent_version=n.agent_version AND s.last_seen_at_ms>=?2)",
+            params![node, integer(now.saturating_sub(offline_after_ms))],
+            |row| row.get(0),
+        )?;
         if !ready {
             return Err(StorageError::Conflict("route_collector_unavailable"));
         }
         let key = if family == 4 { "ipv4" } else { "ipv6" };
-        let raw: String = tx.query_row(
-            "SELECT data FROM node_options WHERE node_id=?1",
-            [node],
-            |r| r.get(0),
-        )?;
+        let raw: String = tx
+            .query_row(
+                "SELECT data FROM node_options WHERE node_id=?1",
+                [node],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::InvalidInput("route_address_unavailable"))?;
         let options: Value = serde_json::from_str(&raw)
             .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
         let address = options[key]
@@ -497,11 +510,11 @@ mod tests {
         assert_eq!(invalidated["return_routes"][0]["carriers"], json!([]));
     }
 
-    #[test]
-    fn finish_accepts_server_anchored_timestamp_and_enforces_lease_expiry() {
+    fn registered_collector(
+        now: u64,
+    ) -> (tempfile::TempDir, Storage, senlun_protocol::EnrollmentResponse) {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
-        let now = 1_800_000_000_000_u64;
         let secret = storage.create_enrollment(600, now).unwrap();
         let enrolled = storage
             .enroll(
@@ -525,28 +538,6 @@ mod tests {
                 params![enrolled.node_id, integer(now)],
             )
             .unwrap();
-        let mut options = NodeOptions {
-            id: enrolled.node_id.clone(),
-            name: "Route Lease QA".to_owned(),
-            currency: "CNY".to_owned(),
-            traffic_limit_type: "sum".to_owned(),
-            traffic_reset_day: 1,
-            ..NodeOptions::default()
-        };
-        storage
-            .save_node_options(&enrolled.node_id, &mut options)
-            .unwrap();
-        // Seed a synthetic RFC 5737 documentation IPv4 in the temp DB
-        // so the test never embeds a routable public IP address.
-        storage
-            .connection()
-            .unwrap()
-            .execute(
-                "UPDATE node_options SET data=json_set(data, '$.ipv4', ?2) WHERE node_id=?1",
-                params![enrolled.node_id, "198.51.100.10"],
-            )
-            .unwrap();
-
         let claim = ReturnRouteClaim {
             schema_version: RETURN_ROUTE_SCHEMA_VERSION,
             agent_version: "0.5.0".to_owned(),
@@ -558,6 +549,69 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        (dir, storage, enrolled)
+    }
+
+    fn save_route_address(storage: &Storage, node_id: &str) {
+        let mut options = NodeOptions {
+            name: "Route Lease QA".to_owned(),
+            currency: "CNY".to_owned(),
+            traffic_limit_type: "sum".to_owned(),
+            traffic_reset_day: 1,
+            ..NodeOptions::default()
+        };
+        storage.save_node_options(node_id, &mut options).unwrap();
+        // Seed a synthetic RFC 5737 documentation IPv4 in the temp DB
+        // so the test never embeds a routable public IP address.
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE node_options SET data=json_set(data, '$.ipv4', ?2) WHERE node_id=?1",
+                params![node_id, "198.51.100.10"],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn start_uses_the_effective_online_window_and_checks_for_a_saved_address() {
+        let now = 1_800_000_000_000_u64;
+        let (_dir, storage, enrolled) = registered_collector(now);
+        storage
+            .save_settings(&crate::control::Settings {
+                agent_interval_seconds: 300,
+                ..crate::control::Settings::default()
+            })
+            .unwrap();
+
+        assert!(matches!(
+            storage.start_route_check(&enrolled.node_id, 4, now, 90),
+            Err(StorageError::InvalidInput("route_address_unavailable"))
+        ));
+
+        save_route_address(&storage, &enrolled.node_id);
+        let last_online = now + 900_000;
+        let pending = storage
+            .start_route_check(&enrolled.node_id, 4, last_online, 90)
+            .unwrap();
+        assert_eq!(pending["return_route_checks"][0]["state"], "pending");
+        assert!(matches!(
+            storage.start_route_check(&enrolled.node_id, 4, last_online + 1, 90),
+            Err(StorageError::Conflict("route_collector_unavailable"))
+        ));
+    }
+
+    #[test]
+    fn finish_accepts_server_anchored_timestamp_and_enforces_lease_expiry() {
+        let now = 1_800_000_000_000_u64;
+        let (_dir, storage, enrolled) = registered_collector(now);
+        save_route_address(&storage, &enrolled.node_id);
+
+        let claim = ReturnRouteClaim {
+            schema_version: RETURN_ROUTE_SCHEMA_VERSION,
+            agent_version: "0.5.0".to_owned(),
+            available: true,
+        };
         storage
             .start_route_check(&enrolled.node_id, 4, now, 90)
             .unwrap();
