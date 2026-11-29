@@ -2028,6 +2028,7 @@ mod tests {
     async fn admin_theme_delete_protects_active_switches_deletes_and_audits() {
         let (_directory, state) = test_state();
         let (cookie, csrf) = initialize_admin(&state).await;
+        let before = state.storage.settings().unwrap();
         let origin = "http://127.0.0.1:8080";
         let alpha = synthetic_theme_zip("alpha", "Alpha");
         let beta = synthetic_theme_zip("beta", "Beta");
@@ -2096,7 +2097,9 @@ mod tests {
             .map(|event| event.subject.as_str())
             .collect();
         assert_eq!(deleted_subjects, vec!["alpha", "beta"]);
-        assert_eq!(state.storage.settings().unwrap().site_name, "Senlun");
+        let after = state.storage.settings().unwrap();
+        assert_eq!(after.site_name, before.site_name);
+        assert_eq!(after.private_site, before.private_site);
     }
 
     #[tokio::test]
