@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { Icon } from '@iconify/vue'
-import { computed, inject, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { computed, inject, provide, ref } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
-import { DataTooltip } from '@/components/ui/data-tooltip'
+import { DataTooltip, dataTooltipGroupKey } from '@/components/ui/data-tooltip'
 import { useAppStore } from '@/stores/app'
 
+const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
 
 const isScrolled = inject<ReturnType<typeof ref<boolean>>>('isScrolled', ref(false))
+
+provide(dataTooltipGroupKey, ref<string | null>(null))
 
 const siteFavicon = '/senlun-avatar.png'
 
@@ -66,7 +69,10 @@ const sitename = computed(() => appStore.publicSettings?.sitename || 'Senlun')
 <template>
   <header
     class="transition-all duration-200 top-0 sticky z-10 border-b border-transparent"
-    :class="isScrolled ? 'backdrop-blur-xl' : 'bg-transparent'"
+    :class="[
+      isScrolled ? 'backdrop-blur-xl' : 'bg-transparent',
+      route.name === 'admin' && 'after:block after:h-6',
+    ]"
   >
     <div class="px-4 flex-between h-14 max-w-[1280px] mx-auto">
       <RouterLink

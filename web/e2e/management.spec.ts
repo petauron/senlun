@@ -524,6 +524,7 @@ async function assertHeaderButtonUnobstructed(button: Locator): Promise<void> {
     const insetLeft = Math.min(rect.width / 3, Math.ceil(Number.parseFloat(style.borderBottomLeftRadius) || 0) + 1)
     const insetRight = Math.min(rect.width / 3, Math.ceil(Number.parseFloat(style.borderBottomRightRadius) || 0) + 1)
     const points = [
+      { label: 'top-center', x: rect.left + rect.width / 2, y: rect.top + 1 },
       { label: 'center', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
       { label: 'bottom-left', x: rect.left + insetLeft, y: rect.bottom - 1 },
       { label: 'bottom-center', x: rect.left + rect.width / 2, y: rect.bottom - 1 },
@@ -733,5 +734,58 @@ test('header action tooltips open below buttons without intercepting adjacent co
 
     await adminButton.tap()
     await expect(page).toHaveURL(/\/admin/)
+  }
+})
+
+test('admin header keeps only the latest tooltip open and clears the refresh and logout buttons', async ({ page }, testInfo) => {
+  await login(page, '/admin')
+
+  const banner = page.getByRole('banner')
+  const themeButton = banner.getByRole('button', { name: /^(?:自动|浅色|深色)主题$/ })
+  const adminButton = banner.getByRole('button', { name: '后台管理', exact: true })
+  const refresh = page.getByRole('button', { name: '刷新', exact: true })
+  const logout = page.getByRole('button', { name: '退出登录', exact: true })
+  const themeTooltip = await getAssociatedTooltip(themeButton, page)
+  const adminTooltip = await getAssociatedTooltip(adminButton, page)
+  const hasTouch = testInfo.project.use.hasTouch === true
+  const widths = hasTouch
+    ? [375]
+    : [1280, 375]
+
+  await expect(refresh).toBeEnabled()
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 812 })
+    if (!hasTouch)
+      await page.mouse.move(8, 8)
+
+    await themeButton.focus()
+    await expect(themeTooltip).toBeVisible()
+    await expect(page.getByRole('tooltip')).toHaveCount(1)
+
+    if (hasTouch) {
+      await adminButton.tap()
+    }
+    else {
+      await adminButton.hover()
+      await expect(themeButton).toBeFocused()
+    }
+
+    await assertTooltipBelowButtons(adminTooltip, [themeButton, adminButton], page)
+    await expect(themeTooltip).toBeHidden()
+    await expect(page.getByRole('tooltip')).toHaveCount(1)
+
+    const tooltip = await adminTooltip.boundingBox()
+    for (const button of [refresh, logout]) {
+      const target = await button.boundingBox()
+      expect(tooltip).not.toBeNull()
+      expect(target).not.toBeNull()
+      if (tooltip && target)
+        expect(tooltip.y + tooltip.height).toBeLessThanOrEqual(target.y)
+      await assertHeaderButtonUnobstructed(button)
+    }
+
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('tooltip')).toHaveCount(0)
+    await banner.getByRole('link', { name: /返回 .* 首页/ }).focus()
   }
 })
