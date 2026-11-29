@@ -4,6 +4,23 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.7.0](https://github.com/petauron/senlun/compare/v0.6.0...v0.7.0) (2026-11-29)
+
+
+### Features
+
+* **admin:** add region filtering and compact node selection rows in AdminNodes ([#359](https://github.com/petauron/senlun/issues/359)) ([a78f259](https://github.com/petauron/senlun/commit/a78f259a58438d0d4a9ade412189821224f3af76))
+* **themes:** support deleting unused installed third-party themes in admin ([#360](https://github.com/petauron/senlun/issues/360)) ([24ad6e0](https://github.com/petauron/senlun/commit/24ad6e018de99ccd52adcd2b91f33903ec98ddac))
+
+
+### Bug Fixes
+
+* **service:** align return-route checks with node online window ([#367](https://github.com/petauron/senlun/issues/367)) ([84d6df6](https://github.com/petauron/senlun/commit/84d6df643e1aec62f944368a3bf8b8ef108f6595)), closes [#365](https://github.com/petauron/senlun/issues/365)
+* **themes:** make deletion auditable and listings reliable ([#366](https://github.com/petauron/senlun/issues/366)) ([247b200](https://github.com/petauron/senlun/commit/247b2001b14a565a08b2a9d21995dff10e43f069)), closes [#362](https://github.com/petauron/senlun/issues/362)
+* **web:** preserve theme settings drafts during theme management ([#368](https://github.com/petauron/senlun/issues/368)) ([6afbda5](https://github.com/petauron/senlun/commit/6afbda597b2da98ee4b16581cd95de5754932725)), closes [#363](https://github.com/petauron/senlun/issues/363)
+* **web:** prevent overlapping header tooltips ([#353](https://github.com/petauron/senlun/issues/353)) ([dadaad6](https://github.com/petauron/senlun/commit/dadaad6e45830c81c22455f3864b61a52be61ae6)), closes [#352](https://github.com/petauron/senlun/issues/352)
+* **web:** show revoked nodes as read-only in admin ([#369](https://github.com/petauron/senlun/issues/369)) ([237af37](https://github.com/petauron/senlun/commit/237af37e46c72c95136c4e9af8cc313c444edefe)), closes [#364](https://github.com/petauron/senlun/issues/364)
+
 ## [0.6.0](https://github.com/petauron/senlun/compare/v0.5.1...v0.6.0) (2026-11-29)
 
 
