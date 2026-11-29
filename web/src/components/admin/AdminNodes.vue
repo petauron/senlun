@@ -89,14 +89,24 @@ const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const mountSessionGen = getSessionGeneration()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 
 const isDesktop = ref(typeof window !== 'undefined' && typeof window.matchMedia === 'function'
   ? window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY).matches
   : true)
 let desktopMediaQuery: MediaQueryList | null = null
+let pendingScrollRestoreFrame: number | null = null
+
+function cancelPendingScrollRestore(): void {
+  if (pendingScrollRestoreFrame !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function')
+    window.cancelAnimationFrame(pendingScrollRestoreFrame)
+  pendingScrollRestoreFrame = null
+}
 
 function handleViewportChange(event: MediaQueryListEvent): void {
+  if (event.matches)
+    cancelPendingScrollRestore()
   isDesktop.value = event.matches
 }
 
@@ -597,6 +607,7 @@ function handleSearchKeydown(event: KeyboardEvent): void {
 }
 
 function scrollToListFilters(): void {
+  cancelPendingScrollRestore()
   const reducedMotion = typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -763,7 +774,22 @@ watch(selected, (node, prevNode) => {
   loadDraftForSelectedNode(node)
 }, { immediate: true })
 
+function scheduleMobileListScrollRestore(apply: (finalPass: boolean) => void): void {
+  apply(false)
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function')
+    return
+  // Re-apply after layout/paint so Chromium's post-popstate native scroll restoration cannot clobber long-list scrollY.
+  pendingScrollRestoreFrame = window.requestAnimationFrame(() => {
+    apply(false)
+    pendingScrollRestoreFrame = window.requestAnimationFrame(() => {
+      pendingScrollRestoreFrame = null
+      apply(true)
+    })
+  })
+}
+
 async function restoreListScrollAndFocus(): Promise<void> {
+  cancelPendingScrollRestore()
   await nextTick()
   if (isDesktop.value) {
     if (nodeListEl.value && adminNodesViewState.value.listScrollTop !== null)
@@ -772,23 +798,40 @@ async function restoreListScrollAndFocus(): Promise<void> {
       ensureNodeVisibleInDesktopList(selected.value.id)
     return
   }
+  if (selection.value.mode !== 'list')
+    return
   const scrollY = savedListScrollY.value ?? adminNodesViewState.value.listScrollY
   const targetId = lastInteractedNodeId.value
   const targetButton = targetId
     ? nodeButtonEls.get(targetId)
     : undefined
   if (targetButton?.isConnected) {
-    if (scrollY !== null && typeof window !== 'undefined')
-      window.scrollTo({ top: scrollY, behavior: 'auto' })
-    else if (typeof targetButton.scrollIntoView === 'function')
-      targetButton.scrollIntoView({ block: 'center', behavior: 'auto' })
+    scheduleMobileListScrollRestore((finalPass) => {
+      if (isDesktop.value || selection.value.mode !== 'list')
+        return
+      if (scrollY !== null && typeof window !== 'undefined') {
+        window.scrollTo({ top: scrollY, behavior: 'instant' })
+        if (finalPass && targetButton.isConnected && typeof targetButton.scrollIntoView === 'function') {
+          const rect = targetButton.getBoundingClientRect()
+          if (rect.bottom <= 0 || rect.top >= window.innerHeight)
+            targetButton.scrollIntoView({ block: 'center', behavior: 'instant' })
+        }
+      }
+      else if (typeof targetButton.scrollIntoView === 'function') {
+        targetButton.scrollIntoView({ block: 'center', behavior: 'instant' })
+      }
+    })
     targetButton.focus({ preventScroll: true })
   }
   else {
-    if (nodeListSectionEl.value && typeof nodeListSectionEl.value.scrollIntoView === 'function')
-      nodeListSectionEl.value.scrollIntoView({ block: 'start', behavior: 'auto' })
-    else if (typeof window !== 'undefined')
-      window.scrollTo({ top: 0, behavior: 'auto' })
+    scheduleMobileListScrollRestore(() => {
+      if (isDesktop.value || selection.value.mode !== 'list')
+        return
+      if (nodeListSectionEl.value && typeof nodeListSectionEl.value.scrollIntoView === 'function')
+        nodeListSectionEl.value.scrollIntoView({ block: 'start', behavior: 'instant' })
+      else if (typeof window !== 'undefined')
+        window.scrollTo({ top: 0, behavior: 'instant' })
+    })
     searchInputRef.value?.focus({ preventScroll: true })
   }
 }
@@ -796,6 +839,8 @@ async function restoreListScrollAndFocus(): Promise<void> {
 watch(
   () => selection.value.mode,
   async (mode, prevMode) => {
+    if (mode !== 'list')
+      cancelPendingScrollRestore()
     if (isDesktop.value)
       return
     if (mode === 'list' && (prevMode === 'selected' || prevMode === 'missing' || prevMode === 'removed')) {
@@ -941,7 +986,8 @@ const unregisterDraft = draftRegistry?.register({
 })
 
 onBeforeUnmount(() => {
-  if (isDesktop.value && nodeListEl.value) {
+  cancelPendingScrollRestore()
+  if (isSameActiveSession(mountSessionGen, auth.loggedIn) && isDesktop.value && nodeListEl.value) {
     adminNodesViewState.value = {
       ...adminNodesViewState.value,
       listScrollTop: nodeListEl.value.scrollTop,
@@ -1010,6 +1056,7 @@ function choose(id: string, event?: MouseEvent): void {
     pageStatusNotice.value = ''
   const fromMobileList = !isDesktop.value && selection.value.mode === 'list'
   if (fromMobileList) {
+    cancelPendingScrollRestore()
     const scrollY = typeof window !== 'undefined'
       ? window.scrollY
       : null
@@ -1062,12 +1109,28 @@ function requestBackToList(event?: MouseEvent): void {
     )
     return
   }
-  // Prefer popping the known same-document list history entry instead of creating duplicate adjacent list entries.
-  if (!isDesktop.value && queryNodeId.value && typeof window !== 'undefined' && isNodesListHistoryEntry(window.history.state?.back)) {
-    router.back()
+  const navigateBackToList = (): void => {
+    // Prefer popping the known same-document list history entry instead of creating duplicate adjacent list entries.
+    if (!isDesktop.value && queryNodeId.value && typeof window !== 'undefined' && isNodesListHistoryEntry(window.history.state?.back)) {
+      router.back()
+      return
+    }
+    void clearNodeQuery()
+  }
+  if (hasUnsavedChanges.value) {
+    draftGuard.requestSwitch(
+      '__list__',
+      '节点列表',
+      () => {
+        loadDraftFromNode(undefined)
+        navigateBackToList()
+      },
+      triggerEl,
+      () => {},
+    )
     return
   }
-  void clearNodeQuery()
+  navigateBackToList()
 }
 
 function dismissRemovedNode(event?: MouseEvent): void {

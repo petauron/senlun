@@ -906,6 +906,12 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
       await discardDialog.getByRole('button', { name: '取消，继续编辑' }).click()
       await expect(backButton).toBeFocused()
 
+      // Native browser Back while dirty also guards edits without corrupting later list scroll restoration.
+      await page.evaluate(() => history.back())
+      await expect(discardDialog).toBeVisible()
+      await discardDialog.getByRole('button', { name: '取消，继续编辑' }).click()
+      await expect(page).toHaveURL(/section=nodes&node=30000024-/)
+
       failNextStateRefresh = true
       await page.getByRole('button', { name: '保存节点' }).click()
       await expect(page.getByRole('button', { name: '重新同步', exact: true })).toBeVisible()
@@ -916,7 +922,8 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
       await expect(returnedDe3).toHaveAttribute('data-last-active', 'true')
       await expect(returnedDe3.getByText('待同步', { exact: true })).toBeVisible()
       await expect(returnedDe3.getByText('上次查看', { exact: true })).toBeVisible()
-      await expect.poll(() => page.evaluate(() => Math.round(window.scrollY))).toBeGreaterThan(0)
+      await expect.poll(async () => Math.abs((await page.evaluate(() => Math.round(window.scrollY))) - scrollBeforeOpen)).toBeLessThanOrEqual(80)
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
       const scrollAfterReturn = await page.evaluate(() => Math.round(window.scrollY))
       expect(Math.abs(scrollAfterReturn - scrollBeforeOpen)).toBeLessThanOrEqual(80)
 

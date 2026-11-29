@@ -35,6 +35,7 @@ export interface NodeRegionFilterOption {
 
 const ISO_REGION_CODE_PATTERN = /^[a-z]{2}$/i
 const REGIONAL_INDICATOR_FLAG_PATTERN = /^[\u{1F1E6}-\u{1F1FF}]{2}$/u
+const EMOJI_TO_REGION = new Map(Object.entries(emojiToRegionMap))
 const REGION_CODE_TO_ZH = new Map<string, string>(
   Object.values(emojiToRegionMap).map(info => [info.code, info.zh]),
 )
@@ -112,7 +113,7 @@ export function resolveNodeRegion(region: string | undefined | null): NodeRegion
       filterValue: NODE_REGION_FILTER_UNASSIGNED,
     }
   }
-  const emojiInfo = emojiToRegionMap[trimmed]
+  const emojiInfo = EMOJI_TO_REGION.get(trimmed)
   if (emojiInfo) {
     return {
       key: emojiInfo.code,
