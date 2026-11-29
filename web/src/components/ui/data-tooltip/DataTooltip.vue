@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { CSSProperties, HTMLAttributes } from 'vue'
 import type { DataTooltipPlacement, TooltipBridgeInsets } from './position'
-import { computed, onBeforeUnmount, ref, useId, useSlots, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, useId, useSlots, watch } from 'vue'
 import { cn } from '@/lib/utils'
+import { dataTooltipGroupKey } from './group'
 import { computeTooltipBridgeInsets, computeTooltipPosition, isAnchorOutsideViewport } from './position'
 
 type BridgeCssVar = '--data-tooltip-bridge-size' | '--data-tooltip-bridge-start' | '--data-tooltip-bridge-end'
@@ -55,6 +56,7 @@ const slots = useSlots()
 const HOVER_CLOSE_DELAY_MS = 120
 
 const tooltipId = useId()
+const group = inject(dataTooltipGroupKey, null)
 const rootRef = ref<HTMLElement | null>(null)
 const tooltipRef = ref<HTMLElement | null>(null)
 const isTouchOpen = ref(false)
@@ -75,7 +77,8 @@ let positionFrame: number | null = null
 let isDisposed = false
 
 const hasTooltip = computed(() => !props.disabled && Boolean(props.content || slots.content))
-const isVisible = computed(() => hasTooltip.value && (isTouchOpen.value || isHoverOpen.value || isFocusOpen.value))
+const isGroupActive = computed(() => !group || group.value === tooltipId)
+const isVisible = computed(() => hasTooltip.value && isGroupActive.value && (isTouchOpen.value || isHoverOpen.value || isFocusOpen.value))
 const isRenderedOpen = computed(() => isVisible.value && !isAnchorOffscreen.value)
 const activeDescribedBy = computed(() => {
   if (!hasTooltip.value)
@@ -189,6 +192,11 @@ function scheduleFramePositionUpdate() {
   })
 }
 
+function activateInGroup() {
+  if (group)
+    group.value = tooltipId
+}
+
 function closeTooltip() {
   cancelScheduledHoverClose()
   isTouchOpen.value = false
@@ -231,6 +239,8 @@ function handlePointerDown(event: PointerEvent) {
   shouldStopNextClick = true
   cancelScheduledHoverClose()
   isTouchOpen.value = !isTouchOpen.value
+  if (isTouchOpen.value)
+    activateInGroup()
   isHoverOpen.value = false
   isFocusOpen.value = false
 }
@@ -245,6 +255,7 @@ function handleClick(event: MouseEvent) {
 function handleTriggerPointerEnter(event: PointerEvent) {
   if (!hasTooltip.value || event.pointerType === 'touch')
     return
+  activateInGroup()
   cancelScheduledHoverClose()
   isHoverOpen.value = true
 }
@@ -271,6 +282,7 @@ function handleTooltipPointerLeave(event: PointerEvent) {
 function handleFocusIn() {
   if (!hasTooltip.value)
     return
+  activateInGroup()
   isFocusOpen.value = true
 }
 
@@ -280,6 +292,11 @@ function handleFocusOut(event: FocusEvent) {
     return
   isFocusOpen.value = false
 }
+
+watch(isGroupActive, (active) => {
+  if (!active)
+    closeTooltip()
+}, { flush: 'sync' })
 
 watch(isVisible, (visible) => {
   if (typeof document === 'undefined' || typeof window === 'undefined')
