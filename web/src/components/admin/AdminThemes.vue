@@ -86,7 +86,9 @@ const themeRefresher = createSerializedRefresh<void, void>(
       settingsSyncMismatch.value = publicSettings.theme !== theme || (!builtin && !publicSettings.theme_settings)
       if (!settingsSyncMismatch.value) {
         const previous = savedSettingsBaseline.value
-        const next = builtin ? null : { theme, value: publicSettings.theme_settings ?? {} }
+        const next = builtin
+          ? null
+          : { theme, value: publicSettings.theme_settings ?? {} }
         const preserveDraft = previous?.theme === theme
           && isThemeSettingsDraftDirty(settingsDraft.value, previous)
           && isThemeSettingsDraftDirty(settingsDraft.value, next)
@@ -134,7 +136,10 @@ const {
 } = deleteAction
 
 watch(
-  [() => savedSettingsBaseline.value?.theme ?? '', settingsSyncMismatch],
+  [
+    () => savedSettingsBaseline.value?.theme ?? '',
+    settingsSyncMismatch,
+  ],
   ([nextTheme, nextMismatch], [prevTheme, prevMismatch]) => {
     if (settingsBusy.value)
       return

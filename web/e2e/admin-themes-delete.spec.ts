@@ -416,20 +416,26 @@ test('unrelated theme deletion and an uncertain settings save preserve the activ
       private_site: true,
       sitename: 'Senlun',
       theme: publicTheme,
-      theme_settings: publicTheme === active ? themeSettings : { title: 'Other Theme' },
+      theme_settings: publicTheme === active
+        ? themeSettings
+        : { title: 'Other Theme' },
     }),
   }))
   await page.route('**/api/admin/theme/delete', async (route) => {
     const { theme } = route.request().postDataJSON()
     themes = themes.filter(item => item.short !== theme)
-    await route.fulfill({ json: response({ theme }) })
+    await route.fulfill({
+      json: response({ theme }),
+    })
   })
   await page.route(/\/api\/admin\/theme\/settings\?/, async (route) => {
     saveCalls++
     expect(new URL(route.request().url()).searchParams.get('theme')).toBe(active)
     await route.fulfill({
       status: 502,
-      json: { error: { message: 'Synthetic settings save uncertainty' } },
+      json: {
+        error: { message: 'Synthetic settings save uncertainty' },
+      },
     })
   })
 
