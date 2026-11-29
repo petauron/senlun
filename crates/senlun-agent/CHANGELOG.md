@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.2](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.1...senlun-agent-v0.2.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **agent:** cache return-route availability, verify egress in Rust, and match Service parser rules ([#349](https://github.com/petauron/senlun/issues/349)) ([3125b03](https://github.com/petauron/senlun/commit/3125b032913171618f593e739b40d97b8efac8c3))
+* **agent:** enforce monotonic v1 task leases and server-anchored report timestamps ([#345](https://github.com/petauron/senlun/issues/345)) ([3e0fe2f](https://github.com/petauron/senlun/commit/3e0fe2f091e4a4a9a2666cfa841aec5bc2ad9f05))
+* **agent:** enforce shared TCP probe deadline and clamp probe latencies ([#338](https://github.com/petauron/senlun/issues/338)) ([6101232](https://github.com/petauron/senlun/commit/6101232efb94b7bf16c2a9209358226907491a2e))
+* **agent:** harden netflix/tiktok unlock parsing and short-lived pid scans ([#347](https://github.com/petauron/senlun/issues/347)) ([bc39fd1](https://github.com/petauron/senlun/commit/bc39fd1de673f90f3b4046d0d631444bfdaf8bd3))
+* **agent:** isolate and clean up return-route child process group ([#350](https://github.com/petauron/senlun/issues/350)) ([7067df9](https://github.com/petauron/senlun/commit/7067df9af885b096cfb5b5539d247ee4162f53e4))
+* **agent:** isolate blocking host collection and clamp snapshot bounds ([#346](https://github.com/petauron/senlun/issues/346)) ([0730f31](https://github.com/petauron/senlun/commit/0730f311e7c438483f613a9b1f1f38dbe08bf93c))
+* **agent:** recover valid sibling probe samples after atomic batch rejection ([#344](https://github.com/petauron/senlun/issues/344)) ([71f9d75](https://github.com/petauron/senlun/commit/71f9d753e4e28942e92317353113e8dab78ec289))
+* **agent:** stop peer latency worker on HTTP 401 and log bounded failures ([#348](https://github.com/petauron/senlun/issues/348)) ([5f7885a](https://github.com/petauron/senlun/commit/5f7885a2639b95e5d9f1f54373486acd3774f1e9))
+
 ## [0.2.1](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.0...senlun-agent-v0.2.1) (2026-11-24)
 
 

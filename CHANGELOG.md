@@ -4,6 +4,23 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.5.1](https://github.com/petauron/senlun/compare/v0.5.0...v0.5.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **agent:** cache return-route availability, verify egress in Rust, and match Service parser rules ([#349](https://github.com/petauron/senlun/issues/349)) ([3125b03](https://github.com/petauron/senlun/commit/3125b032913171618f593e739b40d97b8efac8c3))
+* **agent:** enforce monotonic v1 task leases and server-anchored report timestamps ([#345](https://github.com/petauron/senlun/issues/345)) ([3e0fe2f](https://github.com/petauron/senlun/commit/3e0fe2f091e4a4a9a2666cfa841aec5bc2ad9f05))
+* **agent:** enforce shared TCP probe deadline and clamp probe latencies ([#338](https://github.com/petauron/senlun/issues/338)) ([6101232](https://github.com/petauron/senlun/commit/6101232efb94b7bf16c2a9209358226907491a2e))
+* **agent:** harden netflix/tiktok unlock parsing and short-lived pid scans ([#347](https://github.com/petauron/senlun/issues/347)) ([bc39fd1](https://github.com/petauron/senlun/commit/bc39fd1de673f90f3b4046d0d631444bfdaf8bd3))
+* **agent:** isolate and clean up return-route child process group ([#350](https://github.com/petauron/senlun/issues/350)) ([7067df9](https://github.com/petauron/senlun/commit/7067df9af885b096cfb5b5539d247ee4162f53e4))
+* **agent:** isolate blocking host collection and clamp snapshot bounds ([#346](https://github.com/petauron/senlun/issues/346)) ([0730f31](https://github.com/petauron/senlun/commit/0730f311e7c438483f613a9b1f1f38dbe08bf93c))
+* **agent:** recover valid sibling probe samples after atomic batch rejection ([#344](https://github.com/petauron/senlun/issues/344)) ([71f9d75](https://github.com/petauron/senlun/commit/71f9d753e4e28942e92317353113e8dab78ec289))
+* **agent:** stop peer latency worker on HTTP 401 and log bounded failures ([#348](https://github.com/petauron/senlun/issues/348)) ([5f7885a](https://github.com/petauron/senlun/commit/5f7885a2639b95e5d9f1f54373486acd3774f1e9))
+* **service:** pause external traffic login retries on 2xx non-JSON responses ([#337](https://github.com/petauron/senlun/issues/337)) ([4082023](https://github.com/petauron/senlun/commit/40820237878adad2f5eb684751e7a2d106de5c59))
+* **web:** keep LoadChart realtime poll single-flight across slow ticks ([#343](https://github.com/petauron/senlun/issues/343)) ([06d6353](https://github.com/petauron/senlun/commit/06d6353df4284c60cb2979b445e659364ab07024))
+* **web:** keep original currency in InstanceDetail when exchange rate is missing ([#342](https://github.com/petauron/senlun/issues/342)) ([4012c0b](https://github.com/petauron/senlun/commit/4012c0b9788c036630cf8edb969f0b8488aa241f))
+
 ## [0.5.0](https://github.com/petauron/senlun/compare/v0.4.0...v0.5.0) (2026-11-28)
 
 
