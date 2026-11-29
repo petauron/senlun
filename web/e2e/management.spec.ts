@@ -44,7 +44,7 @@ test('public mode still hides hidden nodes and never exposes administrator write
     expect((await request.get('/api/v1/nodes')).status()).toBe(200)
 
     await page.goto(`/admin?section=nodes&node=${id}`)
-    if (await page.evaluate(() => innerWidth >= 1024))
+    if (await page.evaluate(() => innerWidth >= 1000))
       await page.getByRole('button', { name: '编辑节点' }).click()
     await page.getByLabel('从监控视图隐藏（管理列表保留）').check()
     await page.getByRole('button', { name: '保存节点' }).click()
@@ -219,7 +219,7 @@ test('local traffic correction previews units, requires confirmation and preserv
   let correctionApplied = false
   page.on('pageerror', error => errors.push(error.message))
   try {
-    if (await page.evaluate(() => innerWidth < 1024))
+    if (await page.evaluate(() => innerWidth < 1000))
       await page.getByRole('button', { name: /高级配置/ }).click()
     await page.getByRole('button', { name: '校正本周期本地流量', exact: true }).click()
     const dialog = page.getByRole('dialog')
@@ -307,7 +307,7 @@ test('local traffic correction shows readable approximate summaries with expanda
   })
 
   await page.goto(`/admin?section=nodes&node=${id}`)
-  if (await page.evaluate(() => innerWidth < 1024))
+  if (await page.evaluate(() => innerWidth < 1000))
     await page.getByRole('button', { name: /高级配置/ }).click()
   await page.getByRole('button', { name: '校正本周期本地流量', exact: true }).click()
   const dialog = page.getByRole('dialog')

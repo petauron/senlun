@@ -92,7 +92,7 @@ test('node management supports searchable/filterable workflows, context restorat
   })
 
   await page.goto('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
 
   // Enrollment panel exists in DOM for aria-controls and starts hidden when nodes exist.
   const enrollToggle = page.getByRole('button', { name: '展开接入节点' })
@@ -284,7 +284,7 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('dirty default desktop edit survives viewport narrowing across 1024px and slow GET removal preserves draft without switching target', async ({ page }) => {
+test('dirty default desktop edit survives viewport narrowing across 1000px and slow GET removal preserves draft without switching target', async ({ page }) => {
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -334,7 +334,7 @@ test('dirty default desktop edit survives viewport narrowing across 1024px and s
     const remarkInput = page.getByLabel('公开备注')
     await remarkInput.fill('Dirty before viewport resize')
 
-    // Narrowing viewport across 1024px must keep Alpha SG selected and preserve dirty draft under guard.
+    // Narrowing viewport across 1000px must keep Alpha SG selected and preserve dirty draft under guard.
     await page.setViewportSize({ width: 412, height: 915 })
     await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
     await expect(remarkInput).toHaveValue('Dirty before viewport resize')
@@ -444,7 +444,7 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
     })
   })
 
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
 
   // Revoked node disables rotate & revoke, scopes guidance to danger region, and offers direct enroll access on mobile.
   await page.goto('/admin?section=nodes&node=cc778899-0000-0000-0000-000000000003')
@@ -542,7 +542,7 @@ test('401 session expiry while saving a dirty node exits cleanly to login withou
   }))
 
   await page.goto('/admin?section=nodes&node=aa112233-0000-0000-0000-000000000001')
-  if (await page.evaluate(() => innerWidth >= 1024))
+  if (await page.evaluate(() => innerWidth >= 1000))
     await page.getByRole('button', { name: '编辑节点' }).click()
   await page.getByLabel('公开备注').fill('Dirty before 401 expiry')
   await page.getByRole('button', { name: '保存节点' }).click()

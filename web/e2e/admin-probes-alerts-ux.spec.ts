@@ -195,8 +195,10 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
   await expect(page.getByRole('alert').filter({ hasText: '至少选择 1 台活动节点' })).toBeVisible()
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
   await expect(page.getByLabel('确认改为应用于所有活动节点')).toBeVisible()
-  await page.getByRole('button', { name: '保存任务' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大探测范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeDisabled()
+  expect(probeSavePosts).toBe(0)
 
   // Dirty guard: cancel restores trigger focus; section & browser Back guarded; confirm focuses form heading!
   const nameInput = page.getByLabel('名称', { exact: true })
@@ -240,20 +242,22 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
 
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
   await nameInput.fill('Global Ping Newer Edit')
-  await page.getByRole('button', { name: '保存任务' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大探测范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeDisabled()
   expect(probeSavePosts).toBe(postsAfter502)
 
   await page.getByRole('button', { name: '重新同步', exact: true }).click()
   await expect(page.getByRole('status').filter({ hasText: '您之后的新修改已保留' })).toBeVisible()
   await expect(nameInput).toHaveValue('Global Ping Newer Edit')
   await expect(page.getByLabel('确认改为应用于所有活动节点')).toBeVisible()
-  await page.getByRole('button', { name: '保存任务' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeDisabled()
   expect(probeSavePosts).toBe(postsAfter502)
 
   // Confirmed top refresh locks inputs while pending; failed refresh preserves dirty draft; succeeded refresh resets cleanly.
   await page.getByLabel('确认改为应用于所有活动节点').check()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeEnabled()
   holdNextStateGet = true
   failHeldStateGet = true
   await page.getByRole('button', { name: '刷新', exact: true }).click()
@@ -292,7 +296,7 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
   await page.getByRole('button', { name: '取消编辑' }).click()
   await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
   await expect(page.getByRole('heading', { name: '编辑探测任务' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '新增任务' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '新增任务' })).toBeFocused()
 
   // Confirmed delete with post-delete GET 503 hides deleted probe immediately and resyncs read-only without replaying DELETE.
   await globalRow.getByRole('button', { name: '删除' }).click()
@@ -476,8 +480,9 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   expect(submittedProbeIds).toHaveLength(2)
 
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
-  await page.getByRole('button', { name: '保存任务' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大探测范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeDisabled()
   expect(submittedProbeIds).toHaveLength(2)
 
   await page.getByRole('radio', { name: '指定节点', exact: true }).check()
@@ -528,8 +533,9 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   expect(submittedRuleIds).toHaveLength(1)
 
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
-  await page.getByRole('button', { name: '保存规则' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大告警范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存规则' })).toBeDisabled()
   expect(submittedRuleIds).toHaveLength(1)
 
   await channelsTab.click()
@@ -838,15 +844,16 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
 
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
   await ruleNameInput.fill('In-App Global Rule Newer')
-  await page.getByRole('button', { name: '保存规则' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大告警范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存规则' })).toBeDisabled()
   expect(ruleSavePosts).toBe(rulePostsAfter502)
 
   await page.getByRole('button', { name: '重新同步', exact: true }).click()
   await expect(page.getByRole('status').filter({ hasText: '您之后的新修改已保留' })).toBeVisible()
   await expect(page.getByLabel('确认改为应用于所有活动节点')).toBeVisible()
-  await page.getByRole('button', { name: '保存规则' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存规则' })).toBeDisabled()
   expect(ruleSavePosts).toBe(rulePostsAfter502)
 
   // 8. Uncertain channel delete 502 -> edit channel dirty -> read-only resync verifies deletion WITHOUT wiping dirty channel draft (and leaves dirty rule untouched)!
@@ -868,7 +875,9 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   // 9. 401 session expiry while saving a dirty rule exits cleanly to /login without a discard prompt.
   await rulesTab.click()
   await expect(ruleNameInput).toHaveValue('In-App Global Rule Newer')
+  await expect(page.getByRole('button', { name: '保存规则' })).toBeDisabled()
   await page.getByLabel('确认改为应用于所有活动节点').check()
+  await expect(page.getByRole('button', { name: '保存规则' })).toBeEnabled()
   expireRuleSaveWith401 = true
   await page.getByRole('button', { name: '保存规则' }).click()
   await expect(page).toHaveURL(/\/login\?redirect=/)
@@ -1076,10 +1085,12 @@ test('shared node scope selector preserves hidden selections across filters, sup
   await expect(page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true })).toBeChecked()
   await page.getByLabel('启用任务').check()
   await expect(page.getByLabel('确认改为应用于所有活动节点')).toBeVisible()
-  await page.getByRole('button', { name: '保存任务' }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
+  await expect(page.getByText('为避免静默扩大探测范围')).toBeVisible()
+  await expect(page.getByText('请先勾选上方范围扩大确认')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeDisabled()
   expect(probePayloads).toHaveLength(2)
   await page.getByLabel('确认改为应用于所有活动节点').check()
+  await expect(page.getByRole('button', { name: '保存任务' })).toBeEnabled()
   await page.getByRole('button', { name: '保存任务' }).click()
   await expect(page.getByRole('status').filter({ hasText: '已保存探测任务' })).toBeVisible()
   expect(probePayloads[2]!.enabled).toBe(true)

@@ -491,7 +491,7 @@ test('node and site drafts guard switch/refresh/same-document history, survive l
 
   await nodesLink.click()
   await expect(page).toHaveURL('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
   if (!isDesktop) {
     await page.getByRole('button', { name: /Guard Node A/ }).click()
     await expect(page).toHaveURL('/admin?section=nodes&node=guard-node-a')
@@ -707,7 +707,7 @@ test('high-risk node uncertain locks persist across section remounts and disting
   }))
 
   await page.goto('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
   const navigation = page.getByRole('navigation', { name: '管理页面' })
   const siteLink = navigation.getByRole('link', { name: '站点设置', exact: true })
   const nodesLink = navigation.getByRole('link', { name: '节点', exact: true })
