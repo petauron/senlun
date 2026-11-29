@@ -97,7 +97,9 @@ describe('admin theme helpers', () => {
   it('verifies post-resync theme delete status accurately', () => {
     const afterDelete: ThemeListing = {
       active: 'emerald',
-      themes: [makeTheme('emerald', 'Emerald', '0.6.0')],
+      themes: [
+        makeTheme('emerald', 'Emerald', '0.6.0'),
+      ],
     }
     expect(verifyThemeDeleteResync('example-beta', 'Example Beta', afterDelete)).toEqual({
       deleted: true,

@@ -2035,7 +2035,10 @@ mod tests {
         state.themes.install(&beta).unwrap();
         let alpha_settings = json!({"title": "Custom Alpha"});
         let beta_settings = json!({"title": "Custom Beta"});
-        state.themes.save_settings("alpha", &alpha_settings).unwrap();
+        state
+            .themes
+            .save_settings("alpha", &alpha_settings)
+            .unwrap();
         state.themes.save_settings("beta", &beta_settings).unwrap();
         state.themes.activate("alpha").unwrap();
 

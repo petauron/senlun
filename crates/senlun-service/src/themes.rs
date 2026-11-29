@@ -183,10 +183,7 @@ fn verified_theme_dir(root: &Path, short: &str) -> Result<(PathBuf, ThemeManifes
         .canonicalize()
         .map_err(|_| ThemeError::unavailable("cannot resolve theme directory"))?;
     if canonical_target.parent() != Some(canonical_root.as_path())
-        || canonical_target
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(short)
+        || canonical_target.file_name().and_then(|name| name.to_str()) != Some(short)
     {
         return Err(ThemeError::not_found("theme not installed"));
     }
@@ -199,8 +196,8 @@ fn verified_theme_dir(root: &Path, short: &str) -> Result<(PathBuf, ThemeManifes
     if manifest_meta.len() > MAX_SETTINGS_BYTES as u64 {
         return Err(ThemeError::invalid("theme manifest too large"));
     }
-    let bytes = fs::read(&manifest_path)
-        .map_err(|_| ThemeError::invalid("theme manifest unavailable"))?;
+    let bytes =
+        fs::read(&manifest_path).map_err(|_| ThemeError::invalid("theme manifest unavailable"))?;
     if bytes.len() > MAX_SETTINGS_BYTES {
         return Err(ThemeError::invalid("theme manifest too large"));
     }
@@ -240,10 +237,7 @@ fn cleanup_stale_deletions(root: &Path) {
             continue;
         };
         if canonical_entry.parent() != Some(canonical_root.as_path())
-            || canonical_entry
-                .file_name()
-                .and_then(|value| value.to_str())
-                != Some(name)
+            || canonical_entry.file_name().and_then(|value| value.to_str()) != Some(name)
         {
             continue;
         }

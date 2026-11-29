@@ -26,7 +26,12 @@ function buildSyntheticThemeZip(short: string, name: string): Buffer {
         description: `Synthetic package ${name}`,
         configuration: {
           type: 'managed',
-          data: [{ key: 'title', default: `Default ${name}` }],
+          data: [
+            {
+              key: 'title',
+              default: `Default ${name}`,
+            },
+          ],
         },
       }), 'utf8'),
     },
@@ -213,7 +218,11 @@ test('admin themes handles definite conflict, uncertain 503/502 resync recovery,
     if (failPostDeleteRefresh) {
       await route.fulfill({
         status: 503,
-        json: { error: { message: 'Synthetic post-delete theme refresh failure' } },
+        json: {
+          error: {
+            message: 'Synthetic post-delete theme refresh failure',
+          },
+        },
       })
       return
     }
@@ -272,7 +281,11 @@ test('admin themes handles definite conflict, uncertain 503/502 resync recovery,
       themes = themes.filter(item => item.short !== 'example-cleanup')
       await route.fulfill({
         status: 503,
-        json: { error: { message: 'theme was removed from the installed list, but file cleanup did not finish; refresh the list' } },
+        json: {
+          error: {
+            message: 'theme was removed from the installed list, but file cleanup did not finish; refresh the list',
+          },
+        },
       })
       return
     }
@@ -280,7 +293,11 @@ test('admin themes handles definite conflict, uncertain 503/502 resync recovery,
       gatewayConflictOnce = false
       await route.fulfill({
         status: 409,
-        json: { error: { message: 'cannot delete the active theme; switch to another theme first' } },
+        json: {
+          error: {
+            message: 'cannot delete the active theme; switch to another theme first',
+          },
+        },
       })
       return
     }
@@ -289,7 +306,11 @@ test('admin themes handles definite conflict, uncertain 503/502 resync recovery,
       // Simulate upstream 502 where theme still exists on disk.
       await route.fulfill({
         status: 502,
-        json: { error: { message: 'Synthetic theme delete 502' } },
+        json: {
+          error: {
+            message: 'Synthetic theme delete 502',
+          },
+        },
       })
       return
     }
