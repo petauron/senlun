@@ -80,6 +80,7 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
   ]
   let nodeSavePosts = 0
   let failNextNodeStateRefresh = false
+  let failNextNodeSave400 = false
   let failNextNodeSave502 = false
   let totpSetupCalls = 0
 
@@ -106,12 +107,21 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
   })
   await page.route('**/api/admin/nodes/*', async (route) => {
     nodeSavePosts++
+    if (failNextNodeSave400) {
+      failNextNodeSave400 = false
+      await route.fulfill({
+        status: 400,
+        json: { error: 'Invalid IPv4 address' },
+      })
+      return
+    }
     const body = route.request().postDataJSON()
     const idx = nodes.findIndex(item => item.id === body.id)
     if (idx >= 0) {
       nodes[idx] = {
         ...nodes[idx],
         ...body,
+        traffic_next_reset_unix_ms: Date.UTC(2026, 11, Number(body.traffic_reset_day) || 1, 0, 0, 0),
       }
     }
     if (failNextNodeSave502) {
@@ -227,26 +237,55 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       await expect(page.getByRole('button', { name: '编辑节点' })).toBeVisible()
       await expect(page.getByRole('button', { name: '保存节点' })).toHaveCount(0)
 
-      // POST 200 + GET 503 preserves committed state & reachable resync across return-to-summary and re-edit without replaying POST.
+      // POST 200 + GET 503 (A) -> definite 400 rejection (B) -> discard B -> read-only resync keeps A, hides stale derived traffic details until synced, and never replays POST.
       await page.getByRole('button', { name: '编辑节点' }).click()
       await page.getByLabel('公开备注').fill('Committed remark awaiting refresh')
+      await page.getByRole('combobox', { name: '流量数据来源' }).click()
+      await page.getByRole('option', { name: '服务商记录流量', exact: true }).click()
+      await page.getByLabel('每月重置日（1–31，UTC）').fill('20')
       failNextNodeStateRefresh = true
       await page.getByRole('button', { name: '保存节点' }).click()
       await expect(page.getByRole('alert').filter({ hasText: 'Synthetic node save refresh failure' })).toBeVisible()
       expect(nodeSavePosts).toBe(1)
+      await expect(page.getByText('当前流量状态：尚未重新同步')).toBeVisible()
+      await expect(page.getByText('下次重置：待重新同步后由服务端计算')).toBeVisible()
+
       await page.getByRole('button', { name: '返回摘要' }).click()
       await expect(page.getByRole('button', { name: '编辑节点' })).toBeVisible()
       await expect(page.getByText('Committed remark awaiting refresh')).toBeVisible()
+      await expect(page.getByText('服务商记录流量', { exact: true })).toBeVisible()
+      await expect(page.getByText('状态尚未重新同步')).toBeVisible()
+      await expect(page.getByText('本地下次重置：待重新同步后由服务端计算')).toBeVisible()
+      await expect(page.getByText('本地下次重置：2026-12-01 00:00:00 UTC')).toHaveCount(0)
       await expect(page.getByRole('alert').filter({ hasText: 'Synthetic node save refresh failure' })).toBeVisible()
       await expect(page.getByRole('button', { name: '重新同步', exact: true })).toBeVisible()
+
+      // Second save B fails definitively with HTTP 400: B error is visible while A's committed snapshot and resync stay intact after discarding B.
       await page.getByRole('button', { name: '编辑节点' }).click()
       await expect(page.getByLabel('公开备注')).toHaveValue('Committed remark awaiting refresh')
+      await page.getByLabel('公开备注').fill('Rejected B remark')
+      await page.getByLabel('公网 IPv4（可选）').fill('999.999.999.999')
+      failNextNodeSave400 = true
+      await page.getByRole('button', { name: '保存节点' }).click()
+      await expect(page.getByRole('alert').filter({ hasText: 'Invalid IPv4 address' })).toBeVisible()
+      await expect(page.getByRole('alert').filter({ hasText: 'Synthetic node save refresh failure' })).toBeVisible()
       await expect(page.getByRole('button', { name: '重新同步', exact: true })).toBeVisible()
+      expect(nodeSavePosts).toBe(2)
+
       await page.getByRole('button', { name: '返回摘要' }).click()
+      await expect(discardDialog).toBeVisible()
+      await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
+      await expect(page.getByRole('button', { name: '编辑节点' })).toBeVisible()
+      await expect(page.getByText('Committed remark awaiting refresh')).toBeVisible()
+      await expect(page.getByText('Rejected B remark')).toHaveCount(0)
+      await expect(page.getByRole('alert').filter({ hasText: 'Synthetic node save refresh failure' })).toBeVisible()
+      await expect(page.getByRole('alert').filter({ hasText: 'Invalid IPv4 address' })).toHaveCount(0)
+
       await page.getByRole('button', { name: '重新同步', exact: true }).click()
       await expect(page.getByRole('status').filter({ hasText: '已重新同步最新状态' })).toBeVisible()
       await expect(page.getByText('Committed remark awaiting refresh')).toBeVisible()
-      expect(nodeSavePosts).toBe(1)
+      await expect(page.getByText('本地下次重置：2026-12-20 00:00:00 UTC')).toBeVisible()
+      expect(nodeSavePosts).toBe(2)
 
       // Pending uncertain save (POST 502) remains visible and resyncable from summary after discarding back to summary.
       await page.getByRole('button', { name: '编辑节点' }).click()
@@ -254,7 +293,7 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       failNextNodeSave502 = true
       await page.getByRole('button', { name: '保存节点' }).click()
       await expect(page.getByRole('alert').filter({ hasText: 'Synthetic node save 502' })).toBeVisible()
-      expect(nodeSavePosts).toBe(2)
+      expect(nodeSavePosts).toBe(3)
       await page.getByRole('button', { name: '返回摘要' }).click()
       await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
       await expect(page.getByRole('button', { name: '编辑节点' })).toBeVisible()
@@ -262,7 +301,7 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       await page.getByRole('button', { name: '重新同步', exact: true }).click()
       await expect(page.getByRole('status').filter({ hasText: '已在服务端生效' })).toBeVisible()
       await expect(page.getByText('Uncertain 502 remark')).toBeVisible()
-      expect(nodeSavePosts).toBe(2)
+      expect(nodeSavePosts).toBe(3)
     }
     else {
       await expect(page.getByRole('button', { name: '编辑节点' })).toHaveCount(0)
@@ -457,4 +496,197 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
     if (originalViewport)
       await page.setViewportSize(originalViewport)
   }
+})
+
+test('on-demand editors reveal offscreen trigger buttons on close and restore focus after read-only create resync without stealing focus across tabs', async ({ page }) => {
+  await login(page, '/admin')
+  await waitForNode(page.request)
+  const initialState = await (await page.request.get('/api/admin/state')).json()
+  const baseNode = initialState.nodes[0]
+  const nodes = [
+    {
+      ...baseNode,
+      id: '10000001-0000-0000-0000-000000000001',
+      name: 'Edge SG 01',
+      region: 'SG',
+      group: 'Asia',
+      hidden: false,
+      disabled: false,
+    },
+  ]
+  const probes: Array<Record<string, unknown>> = Array.from({ length: 18 }, (_, index) => ({
+    id: `200000${String(index + 1).padStart(2, '0')}-0000-0000-0000-000000000001`,
+    name: `Probe Task ${String(index + 1).padStart(2, '0')}`,
+    weight: index,
+    kind: 'tcp',
+    target: 'example.com:443',
+    interval_seconds: 60,
+    timeout_seconds: 5,
+    enabled: true,
+    node_ids: ['10000001-0000-0000-0000-000000000001'],
+  }))
+  const rules: Array<Record<string, unknown>> = []
+  const channels: Array<Record<string, unknown>> = []
+  let probeSave502 = false
+  let ruleSave502 = false
+  let channelSave502 = false
+  let holdNextStateGet = false
+  let releaseHeldStateGet: (() => void) | null = null
+
+  await page.route('**/api/v1/nodes/*/probes*', route => route.fulfill({
+    json: EMPTY_PROBE_HISTORY,
+  }))
+  await page.route('**/api/admin/state', async (route) => {
+    if (holdNextStateGet) {
+      holdNextStateGet = false
+      await new Promise<void>((resolve) => {
+        releaseHeldStateGet = resolve
+      })
+    }
+    await route.fulfill({
+      json: {
+        ...initialState,
+        nodes,
+        probes,
+        alert_rules: rules,
+        channels,
+        incidents: [],
+        notification_failures: [],
+      },
+    })
+  })
+  await page.route('**/api/admin/probes', async (route) => {
+    const body = route.request().postDataJSON()
+    probes.push(body)
+    if (probeSave502) {
+      probeSave502 = false
+      await route.fulfill({
+        status: 502,
+        json: { error: 'Synthetic probe create 502' },
+      })
+      return
+    }
+    await route.fulfill({
+      json: { ok: true },
+    })
+  })
+  await page.route('**/api/admin/alert-rules', async (route) => {
+    const body = route.request().postDataJSON()
+    rules.push(body)
+    if (ruleSave502) {
+      ruleSave502 = false
+      await route.fulfill({
+        status: 502,
+        json: { error: 'Synthetic rule create 502' },
+      })
+      return
+    }
+    await route.fulfill({
+      json: { ok: true },
+    })
+  })
+  await page.route('**/api/admin/channels', async (route) => {
+    const body = route.request().postDataJSON()
+    channels.push(body)
+    if (channelSave502) {
+      channelSave502 = false
+      await route.fulfill({
+        status: 502,
+        json: { error: 'Synthetic channel create 502' },
+      })
+      return
+    }
+    await route.fulfill({
+      json: { ok: true },
+    })
+  })
+
+  // 1. Long probe list: opening top item scrolls down to editor; closing reveals focused trigger button back inside viewport.
+  await page.goto('/admin?section=probes')
+  const probeList = page.getByRole('list', { name: '探测任务列表' })
+  const firstEditButton = probeList.getByRole('listitem').filter({ hasText: 'Probe Task 01' }).getByRole('button', { name: '编辑' })
+  await firstEditButton.click()
+  await expect(page.getByRole('heading', { name: '编辑探测任务', exact: true })).toBeFocused()
+  await expect.poll(() => firstEditButton.evaluate(el => el.getBoundingClientRect().top)).toBeLessThan(0)
+
+  await page.getByLabel('名称', { exact: true }).fill('Probe Task 01 Dirty')
+  const cancelProbeButton = page.getByRole('button', { name: '取消编辑' })
+  await cancelProbeButton.click()
+  const discardDialog = page.getByRole('dialog', { name: '放弃未保存修改？' })
+  await discardDialog.getByRole('button', { name: '取消，继续编辑' }).click()
+  await expect(cancelProbeButton).toBeFocused()
+  await cancelProbeButton.click()
+  await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
+  await expect(firstEditButton).toBeFocused()
+  const revealedProbeBox = await firstEditButton.evaluate((el) => {
+    const rect = el.getBoundingClientRect()
+    return {
+      top: rect.top,
+      bottom: rect.bottom,
+      viewportHeight: window.innerHeight,
+    }
+  })
+  expect(revealedProbeBox.top).toBeGreaterThanOrEqual(0)
+  expect(revealedProbeBox.bottom).toBeLessThanOrEqual(revealedProbeBox.viewportHeight)
+
+  // 2. Probes POST 502 -> read-only GET resync confirms new task created & closes editor -> restores focus into viewport.
+  const createProbeButton = page.getByRole('button', { name: '新增任务' })
+  await createProbeButton.click()
+  await page.getByLabel('名称', { exact: true }).fill('Resync Created Probe')
+  await page.getByLabel('目标', { exact: true }).fill('example.com')
+  await page.getByLabel('Edge SG 01', { exact: true }).check()
+  probeSave502 = true
+  await page.getByRole('button', { name: '保存任务' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Synthetic probe create 502' })).toBeVisible()
+  await page.getByRole('button', { name: '重新同步', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已在服务端创建' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存任务' })).toHaveCount(0)
+  await expect(createProbeButton).toBeFocused()
+  const revealedCreateProbeBox = await createProbeButton.evaluate((el) => {
+    const rect = el.getBoundingClientRect()
+    return {
+      top: rect.top,
+      bottom: rect.bottom,
+      viewportHeight: window.innerHeight,
+    }
+  })
+  expect(revealedCreateProbeBox.top).toBeGreaterThanOrEqual(0)
+  expect(revealedCreateProbeBox.bottom).toBeLessThanOrEqual(revealedCreateProbeBox.viewportHeight)
+
+  // 3. Alerts POST 502 -> read-only GET resync confirms new creation: restores focus on same tab, does NOT steal focus after switching tabs.
+  await page.goto('/admin?section=alerts')
+  const rulesTab = page.getByRole('tab', { name: /告警规则/ })
+  const channelsTab = page.getByRole('tab', { name: /通知渠道/ })
+  const createRuleButton = page.getByRole('button', { name: '新增规则' })
+  await createRuleButton.click()
+  await page.getByLabel('规则名称', { exact: true }).fill('Resync Created Rule')
+  await page.getByLabel('Edge SG 01', { exact: true }).check()
+  ruleSave502 = true
+  await page.getByRole('button', { name: '保存规则' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Synthetic rule create 502' })).toBeVisible()
+  await page.getByRole('button', { name: '重新同步', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已在服务端创建' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存规则' })).toHaveCount(0)
+  await expect(createRuleButton).toBeFocused()
+
+  await channelsTab.click()
+  await page.getByRole('button', { name: '新增渠道' }).click()
+  await page.getByLabel('渠道名称', { exact: true }).fill('Resync Slow Channel')
+  await page.getByLabel('Webhook URL', { exact: true }).fill('https://example.invalid/slow-hook')
+  channelSave502 = true
+  await page.getByRole('button', { name: '保存渠道' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Synthetic channel create 502' })).toBeVisible()
+  holdNextStateGet = true
+  await page.getByRole('button', { name: '重新同步', exact: true }).click()
+  await expect.poll(() => releaseHeldStateGet !== null).toBe(true)
+  await rulesTab.click()
+  await expect(rulesTab).toBeFocused()
+  releaseHeldStateGet?.()
+  releaseHeldStateGet = null
+  await expect(channelsTab).toContainText('1')
+  await expect(page.locator('#alerts-panel-channels button[type="submit"]')).toHaveCount(0)
+  await expect(rulesTab).toBeFocused()
+  await channelsTab.click()
+  await expect(page.getByRole('button', { name: '保存渠道' })).toHaveCount(0)
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
