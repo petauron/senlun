@@ -512,7 +512,11 @@ mod tests {
 
     fn registered_collector(
         now: u64,
-    ) -> (tempfile::TempDir, Storage, senlun_protocol::EnrollmentResponse) {
+    ) -> (
+        tempfile::TempDir,
+        Storage,
+        senlun_protocol::EnrollmentResponse,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
         let secret = storage.create_enrollment(600, now).unwrap();
