@@ -44,6 +44,8 @@ test('public mode still hides hidden nodes and never exposes administrator write
     expect((await request.get('/api/v1/nodes')).status()).toBe(200)
 
     await page.goto(`/admin?section=nodes&node=${id}`)
+    if (await page.evaluate(() => innerWidth >= 1024))
+      await page.getByRole('button', { name: '编辑节点' }).click()
     await page.getByLabel('从监控视图隐藏（管理列表保留）').check()
     await page.getByRole('button', { name: '保存节点' }).click()
     await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
@@ -120,6 +122,7 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
   const name = `e2e-health-${testInfo.project.name}-${testInfo.retry}`
   let taskId = ''
   try {
+    await page.getByRole('button', { name: '新增任务' }).click()
     await page.getByLabel('名称', { exact: true }).fill(name)
     await page.getByLabel('显示顺序', { exact: true }).fill('-1')
     await page.getByRole('combobox', { name: '类型', exact: true }).click()
@@ -216,6 +219,8 @@ test('local traffic correction previews units, requires confirmation and preserv
   let correctionApplied = false
   page.on('pageerror', error => errors.push(error.message))
   try {
+    if (await page.evaluate(() => innerWidth < 1024))
+      await page.getByRole('button', { name: /高级配置/ }).click()
     await page.getByRole('button', { name: '校正本周期本地流量', exact: true }).click()
     const dialog = page.getByRole('dialog')
     await expect(dialog.getByText(/最后采样/)).toBeVisible()
@@ -302,6 +307,8 @@ test('local traffic correction shows readable approximate summaries with expanda
   })
 
   await page.goto(`/admin?section=nodes&node=${id}`)
+  if (await page.evaluate(() => innerWidth < 1024))
+    await page.getByRole('button', { name: /高级配置/ }).click()
   await page.getByRole('button', { name: '校正本周期本地流量', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText('上传 约 122.60 GiB / 下载 约 184.62 GiB')
@@ -342,6 +349,8 @@ test('notification channels require an explicit opt-in and remain disabled when 
   const name = `e2e-disabled-${testInfo.project.name}`
   let channelId = ''
   try {
+    await page.getByRole('tab', { name: /通知渠道/ }).click()
+    await page.getByRole('button', { name: '新增渠道' }).click()
     const enabled = page.getByLabel('启用渠道并允许发送上述告警信息')
     await expect(enabled).not.toBeChecked()
     await page.getByLabel('渠道名称', { exact: true }).fill(name)

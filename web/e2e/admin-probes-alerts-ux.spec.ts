@@ -291,7 +291,8 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
 
   await page.getByRole('button', { name: '取消编辑' }).click()
   await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
-  await expect(page.getByRole('heading', { name: '新增探测任务' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '编辑探测任务' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '新增任务' })).toBeVisible()
 
   // Confirmed delete with post-delete GET 503 hides deleted probe immediately and resyncs read-only without replaying DELETE.
   await globalRow.getByRole('button', { name: '删除' }).click()
@@ -452,6 +453,7 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
 
   // 1. New probe targeting Alpha SG -> 502 -> stale GET resync (new ID not visible yet) conservatively keeps guard -> retry gets 400 -> unchecking Alpha SG STILL blocks global POST -> re-checking & retrying upserts SAME UUID!
   await page.goto('/admin?section=probes')
+  await page.getByRole('button', { name: '新增任务' }).click()
   await page.getByLabel('名称', { exact: true }).fill('Idempotent Probe')
   await page.getByLabel('目标', { exact: true }).fill('example.com')
   await page.getByLabel('Alpha SG', { exact: true }).check()
@@ -489,6 +491,10 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
 
   // 2. New channel duplicate-name / different-URL MUST NOT false-positive on resync or wipe URL; retry uses same client UUID.
   await page.goto('/admin?section=alerts')
+  const rulesTab = page.getByRole('tab', { name: /告警规则/ })
+  const channelsTab = page.getByRole('tab', { name: /通知渠道/ })
+  await channelsTab.click()
+  await page.getByRole('button', { name: '新增渠道' }).click()
   const channelNameInput = page.getByLabel('渠道名称', { exact: true })
   const webhookUrlInput = page.getByLabel('Webhook URL', { exact: true })
   const ruleNameInput = page.getByLabel('规则名称', { exact: true })
@@ -508,6 +514,8 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   expect(channels.some(item => item.id === submittedChannelIds[0] && item.url === 'https://example.invalid/my-intended-hook')).toBe(true)
 
   // 3. New alert rule targeting Alpha SG -> 502 (persisted) -> unchecking Alpha SG before resync MUST NOT send global POST -> sibling channel save loads it into list while Rule form stays in new-draft state -> uncertain delete 502 + resync preserves dirty draft & blocks resurrecting deleted UUID!
+  await rulesTab.click()
+  await page.getByRole('button', { name: '新增规则' }).click()
   await ruleNameInput.fill('Idempotent Rule')
   await page.getByLabel('Alpha SG', { exact: true }).check()
   await page.getByRole('button', { name: '保存规则' }).click()
@@ -524,11 +532,14 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   await expect(page.getByRole('alert').filter({ hasText: '静默扩大到所有活动节点' })).toBeVisible()
   expect(submittedRuleIds).toHaveLength(1)
 
+  await channelsTab.click()
+  await page.getByRole('button', { name: '新增渠道' }).click()
   await channelNameInput.fill('Sibling Channel Trigger')
   await webhookUrlInput.fill('https://example.invalid/sibling-hook')
   await page.getByRole('button', { name: '保存渠道' }).click()
   await expect(page.getByRole('status').filter({ hasText: '已保存通知渠道' })).toBeVisible()
 
+  await rulesTab.click()
   const ruleList = page.getByRole('list', { name: '告警规则列表' })
   const pendingRuleRow = ruleList.getByRole('listitem').filter({ hasText: 'Idempotent Rule' })
   await expect(pendingRuleRow).toHaveCount(1)
@@ -551,16 +562,21 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   await page.getByRole('button', { name: '取消编辑' }).click()
   await page.getByRole('dialog', { name: '放弃未保存修改？' }).getByRole('button', { name: '放弃修改并切换' }).click()
   failSecondChannelSave = true
+  await channelsTab.click()
+  await page.getByRole('button', { name: '新增渠道' }).click()
   await channelNameInput.fill('Ephemeral Hook')
   await webhookUrlInput.fill('https://example.invalid/ephemeral-hook')
   await page.getByRole('button', { name: '保存渠道' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Second channel created before 502' })).toBeVisible()
 
+  await rulesTab.click()
+  await page.getByRole('button', { name: '新增规则' }).click()
   await ruleNameInput.fill('Sibling Rule Refresh')
   await page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true }).check()
   await page.getByRole('button', { name: '保存规则' }).click()
   await expect(page.getByRole('status').filter({ hasText: '已保存告警规则' })).toBeVisible()
 
+  await channelsTab.click()
   const channelList = page.getByRole('list', { name: '通知渠道列表' })
   const ephemeralChannelRow = channelList.getByRole('listitem').filter({ hasText: 'Ephemeral Hook' })
   await expect(ephemeralChannelRow).toHaveCount(1)
@@ -570,6 +586,7 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   await channelDeleteDialog.getByRole('button', { name: '确认删除通知渠道' }).click()
   await expect(channelDeleteDialog).toBeHidden()
   await expect(ephemeralChannelRow).toHaveCount(0)
+  await page.getByRole('button', { name: '新增渠道' }).click()
   await expect(channelNameInput).toHaveValue('')
   await expect(webhookUrlInput).toHaveValue('')
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
@@ -718,6 +735,8 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   expect(overflow).toBeLessThanOrEqual(0)
 
+  const rulesTab = page.getByRole('tab', { name: /告警规则/ })
+  const channelsTab = page.getByRole('tab', { name: /通知渠道/ })
   const channelList = page.getByRole('list', { name: '通知渠道列表' })
   const ruleList = page.getByRole('list', { name: '告警规则列表' })
   const primaryChannelRow = channelList.getByRole('listitem').filter({ hasText: 'Primary Hook' })
@@ -727,7 +746,6 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   const scopedRuleRow = ruleList.getByRole('listitem').filter({ hasText: 'Scoped Stale Rule' })
 
   // List summaries show scope, revoked nodes, channel info, zero-delivery in-app-only wording, and never expose webhook URLs in rows.
-  await expect(primaryChannelRow).not.toContainText('synthetic-hook-1')
   await expect(globalRuleRow).toContainText('全部活动节点')
   await expect(globalRuleRow).toContainText('仅站内记录')
   await expect(disabledOnlyRuleRow).toContainText('仅站内记录（无启用外发渠道）')
@@ -737,19 +755,21 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   await expect(scopedRuleRow).toContainText('通知渠道：Primary Hook 等 2 个')
   await expect(scopedRuleRow).toContainText('含 1 个已失效渠道')
 
-  // 1. Edit Primary Hook dirty, then edit Scoped Stale Rule: zero discard dialog and channel draft stays intact.
+  // 1. Edit Primary Hook dirty on Channels tab, switch to Rules tab & edit Scoped Stale Rule: zero discard dialog and channel draft stays intact.
+  await channelsTab.click()
+  await expect(primaryChannelRow).not.toContainText('synthetic-hook-1')
   await primaryChannelRow.getByRole('button', { name: '编辑' }).click()
   await expect(primaryChannelRow).toHaveAttribute('data-editing', 'true')
   await expect(page.getByRole('heading', { name: '编辑渠道' })).toBeFocused()
   const channelNameInput = page.getByLabel('渠道名称', { exact: true })
   await channelNameInput.fill('Primary Hook Dirty')
 
+  await rulesTab.click()
   await scopedRuleRow.getByRole('button', { name: '编辑' }).click()
   const discardDialog = page.getByRole('dialog', { name: '放弃未保存修改？' })
   await expect(discardDialog).toHaveCount(0)
   await expect(scopedRuleRow).toHaveAttribute('data-editing', 'true')
   await expect(page.getByRole('heading', { name: '编辑规则' })).toBeFocused()
-  await expect(channelNameInput).toHaveValue('Primary Hook Dirty')
 
   // 2. Make rule dirty too, verify #312 revoked node + stale channel pruning.
   const ruleNameInput = page.getByLabel('规则名称', { exact: true })
@@ -761,22 +781,25 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   await expect(page.getByRole('alert').filter({ hasText: '已失效的通知渠道' })).toBeVisible()
   await page.getByRole('button', { name: '移除失效渠道' }).click()
 
-  // 3. Confirmed channel switch while BOTH dirty: only resets channel, focuses 编辑渠道 heading, preserves dirty rule!
+  // 3. Confirmed channel switch while BOTH dirty: only resets channel, focuses 编辑渠道 heading, preserves dirty rule across tabs!
+  await channelsTab.click()
+  await expect(channelNameInput).toHaveValue('Primary Hook Dirty')
   await backupChannelRow.getByRole('button', { name: '编辑' }).click()
   await expect(discardDialog).toBeVisible()
-  await expect(discardDialog).toContainText('不会影响下方告警规则草稿')
+  await expect(discardDialog).toContainText('不会影响告警规则草稿')
   await discardDialog.getByRole('button', { name: '放弃修改并切换' }).click()
   await expect(backupChannelRow).toHaveAttribute('data-editing', 'true')
   await expect(page.getByRole('heading', { name: '编辑渠道' })).toBeFocused()
   await expect(channelNameInput).toHaveValue('Backup Hook')
-  await expect(ruleNameInput).toHaveValue('Scoped Rule Dirty')
 
   // 4. Dirty Backup Hook too: rule switch cancel restores focus, section switch names both drafts.
   await channelNameInput.fill('Backup Hook Saved Later')
+  await rulesTab.click()
+  await expect(ruleNameInput).toHaveValue('Scoped Rule Dirty')
   const globalRuleEditButton = globalRuleRow.getByRole('button', { name: '编辑' })
   await globalRuleEditButton.click()
   await expect(discardDialog).toBeVisible()
-  await expect(discardDialog).toContainText('不会影响上方通知渠道草稿')
+  await expect(discardDialog).toContainText('不会影响通知渠道草稿')
   await discardDialog.getByRole('button', { name: '取消，继续编辑' }).click()
   await expect(globalRuleEditButton).toBeFocused()
 
@@ -789,7 +812,7 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   // 5. Save RULE: resets ONLY rule baseline while preserving dirty Backup Hook channel draft.
   await page.getByRole('button', { name: '保存规则' }).click()
   await expect(page.getByRole('status').filter({ hasText: '已保存告警规则' })).toBeVisible()
-  await expect(ruleNameInput).toHaveValue('')
+  await channelsTab.click()
   await expect(channelNameInput).toHaveValue('Backup Hook Saved Later')
 
   // 6. Save CHANNEL: resets ONLY channel baseline.
@@ -799,6 +822,7 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   await expect(updatedBackupChannelRow).toBeVisible()
 
   // 7. Dynamic #312 rule scope sync after 502: In-App Global Rule starts in 'all' mode -> narrowed to Alpha SG -> 502 (applied) -> uncheck Alpha SG blocks empty scoped save AND switching to global BEFORE resync MUST NOT send global POST -> resync preserves edit AND still blocks silent widening!
+  await rulesTab.click()
   await globalRuleRow.getByRole('button', { name: '编辑' }).click()
   await expect(page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true })).toBeChecked()
   await page.getByRole('radio', { name: '指定节点', exact: true }).check()
@@ -826,6 +850,7 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   expect(ruleSavePosts).toBe(rulePostsAfter502)
 
   // 8. Uncertain channel delete 502 -> edit channel dirty -> read-only resync verifies deletion WITHOUT wiping dirty channel draft (and leaves dirty rule untouched)!
+  await channelsTab.click()
   await updatedBackupChannelRow.getByRole('button', { name: '删除' }).click()
   const deleteDialog = page.getByRole('dialog', { name: '删除通知渠道' })
   await deleteDialog.getByRole('button', { name: '确认删除通知渠道' }).click()
@@ -839,9 +864,10 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   await expect(channelNameInput).toHaveValue('Dirty channel kept after delete resync')
   await expect(page.getByRole('alert').filter({ hasText: '在最新同步中已不存在' })).toBeVisible()
   await expect(page.getByRole('button', { name: '保存渠道' })).toBeDisabled()
-  await expect(ruleNameInput).toHaveValue('In-App Global Rule Newer')
 
   // 9. 401 session expiry while saving a dirty rule exits cleanly to /login without a discard prompt.
+  await rulesTab.click()
+  await expect(ruleNameInput).toHaveValue('In-App Global Rule Newer')
   await page.getByLabel('确认改为应用于所有活动节点').check()
   expireRuleSaveWith401 = true
   await page.getByRole('button', { name: '保存规则' }).click()
@@ -970,6 +996,7 @@ test('shared node scope selector preserves hidden selections across filters, sup
   await page.goto('/admin?section=probes')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 
+  await page.getByRole('button', { name: '新增任务' }).click()
   await expect(page.getByRole('radio', { name: '指定节点', exact: true })).toBeChecked()
   await page.getByLabel('名称', { exact: true }).fill('Filtered Scope Probe')
   await page.getByLabel('目标', { exact: true }).fill('example.com')
@@ -1061,6 +1088,7 @@ test('shared node scope selector preserves hidden selections across filters, sup
   // 4. Alerts reuses the same selector cleanly on both desktop and mobile without horizontal overflow.
   await page.goto('/admin?section=alerts')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
+  await page.getByRole('button', { name: '新增规则' }).click()
   await expect(page.getByRole('radio', { name: '指定节点', exact: true })).toBeChecked()
   await page.getByLabel('规则名称', { exact: true }).fill('Filtered Alert Rule')
   await page.getByLabel('Tokyo-Edge-01', { exact: true }).check()
