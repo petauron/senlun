@@ -444,9 +444,12 @@ impl ThemeStore {
         }];
         for (scanned, entry) in entries.enumerate() {
             if scanned >= MAX_SCAN_ENTRIES {
-                return Err(ThemeError::unavailable("theme directory exceeds scan limit"));
+                return Err(ThemeError::unavailable(
+                    "theme directory exceeds scan limit",
+                ));
             }
-            let entry = entry.map_err(|_| ThemeError::unavailable("cannot read theme directory"))?;
+            let entry =
+                entry.map_err(|_| ThemeError::unavailable("cannot read theme directory"))?;
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else {
                 continue;
@@ -463,7 +466,9 @@ impl ThemeStore {
             let manifest = inspect_listed_theme(&self.root, &canonical_root, &entry.path(), name)?;
             if let Some(manifest) = manifest {
                 if themes.len() >= MAX_THEMES {
-                    return Err(ThemeError::unavailable("installed theme count exceeds limit"));
+                    return Err(ThemeError::unavailable(
+                        "installed theme count exceeds limit",
+                    ));
                 }
                 themes.push(manifest);
             }
@@ -1559,8 +1564,14 @@ mod tests {
                 .collect();
             assert_eq!(shorts, vec!["Active", "emerald"]);
 
-            assert!(matches!(reopened.delete("Active"), Err(ThemeError::Conflict(_))));
-            assert!(matches!(reopened.delete("active"), Err(ThemeError::InvalidInput(_))));
+            assert!(matches!(
+                reopened.delete("Active"),
+                Err(ThemeError::Conflict(_))
+            ));
+            assert!(matches!(
+                reopened.delete("active"),
+                Err(ThemeError::InvalidInput(_))
+            ));
 
             reopened.activate("emerald").unwrap();
             reopened.delete("Active").unwrap();
@@ -1568,7 +1579,10 @@ mod tests {
                 fs::read_to_string(themes_root.join(ACTIVE_SELECTOR_FILE)).unwrap(),
                 "emerald"
             );
-            assert!(matches!(reopened.delete("active"), Err(ThemeError::InvalidInput(_))));
+            assert!(matches!(
+                reopened.delete("active"),
+                Err(ThemeError::InvalidInput(_))
+            ));
 
             let active_archive = synthetic_theme_archive("Active", "Active");
             assert_eq!(reopened.install(&active_archive).unwrap().short, "Active");
@@ -1576,7 +1590,10 @@ mod tests {
             assert_eq!(reopened.active(), "Active");
         } else {
             store.activate("emerald").unwrap();
-            assert!(matches!(store.delete("Active"), Err(ThemeError::NotFound(_))));
+            assert!(matches!(
+                store.delete("Active"),
+                Err(ThemeError::NotFound(_))
+            ));
             let active_archive = synthetic_theme_archive("Active", "Active");
             assert!(store.install(&active_archive).is_err());
             assert_eq!(
@@ -1624,10 +1641,16 @@ mod tests {
         assert!(!valid_stage.exists());
         assert!(reopened.installed("keep-theme"));
         assert_eq!(fs::read(notes_dir.join("note.txt")).unwrap(), b"keep-note");
-        assert_eq!(fs::read(upper_stage.join("keep.txt")).unwrap(), b"keep-upper");
+        assert_eq!(
+            fs::read(upper_stage.join("keep.txt")).unwrap(),
+            b"keep-upper"
+        );
         assert_eq!(fs::read(&stage_file).unwrap(), b"keep-file");
         assert!(fs::symlink_metadata(&stage_link).is_ok());
-        assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(), b"keep-outside");
+        assert_eq!(
+            fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"keep-outside"
+        );
         let shorts: Vec<String> = reopened
             .list()
             .unwrap()
