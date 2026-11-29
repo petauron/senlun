@@ -550,11 +550,12 @@ test('revocation during a node refresh keeps the draft but prevents saving', asy
   await page.goto(`/admin?section=nodes&node=${node.id}`)
   if (await page.evaluate(() => innerWidth >= 1000))
     await page.getByRole('button', { name: '编辑节点' }).click()
+  const remark = page.getByLabel('公开备注')
+  await expect(remark).toBeEnabled()
 
   revokeOnRefresh = true
   await page.getByRole('button', { name: '刷新', exact: true }).click()
   await expect.poll(() => Boolean(refreshGate.release)).toBe(true)
-  const remark = page.getByLabel('公开备注')
   await remark.fill('Draft preserved after revocation')
   refreshGate.release?.()
 
