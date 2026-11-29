@@ -534,7 +534,13 @@ test('revocation during a node refresh keeps the draft but prevents saving', asy
         refreshGate.release = resolve
       })
     }
-    await route.fulfill({ json: { ...state, nodes: [{ ...node, disabled: revokeOnRefresh }] } })
+    const currentNode = { ...node, disabled: revokeOnRefresh }
+    await route.fulfill({
+      json: {
+        ...state,
+        nodes: [currentNode],
+      },
+    })
   })
   await page.route(/\/api\/admin\/nodes\/[^/]+$/, async (route) => {
     saveRequests++
