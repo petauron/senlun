@@ -208,6 +208,7 @@ const tagsEditorExpanded = ref(false)
 const dangerExpanded = ref(false)
 const pendingUncertainSaves = ref<Record<string, PendingUncertainNodeSave>>({})
 const pendingCommittedSaves = ref<Record<string, PendingCommittedNodeSave>>({})
+const saveValidationError = ref('')
 const pendingUncertainDangers = nodeDangerUncertainLocks
 let forceResetNextSync = false
 
@@ -235,6 +236,24 @@ const summaryNode = computed<ManagedNode | undefined>(() => {
     ...node,
     ...committed.submitted.draft,
   }
+})
+const hasStaleDerivedTrafficDetails = computed(() => {
+  const node = selected.value
+  const committed = currentPendingCommittedSave.value
+  if (!node || !committed)
+    return false
+  const next = committed.submitted.draft
+  return (next.traffic_source ?? 'local') !== (node.traffic_source ?? 'local')
+    || next.traffic_limit_bytes !== node.traffic_limit_bytes
+    || next.traffic_limit_type !== node.traffic_limit_type
+    || next.traffic_reset_day !== node.traffic_reset_day
+})
+const hasStaleDerivedNextReset = computed(() => {
+  const node = selected.value
+  const committed = currentPendingCommittedSave.value
+  if (!node || !committed)
+    return false
+  return committed.submitted.draft.traffic_reset_day !== node.traffic_reset_day
 })
 const selectedTagPreview = computed(() => parseTags(summaryNode.value?.tags))
 const selectedSummarySubtitle = computed(() => {
@@ -332,19 +351,28 @@ const hasUnsavedChanges = computed(() => isNodeDraftDirty({
 }, savedBaseline.value))
 
 const saveAlert = computed(() => {
+  let definiteFailure = saveValidationError.value
+  if (!definiteFailure && saveOutcome.value === 'failed')
+    definiteFailure = saveError.value
   const pending = currentPendingSave.value
   if (pending) {
-    return pending.resyncError
+    const pendingText = pending.resyncError
       ? `${pending.message}（重新同步失败：${pending.resyncError}）`
       : pending.message
+    return definiteFailure
+      ? `${definiteFailure}；${pendingText}`
+      : pendingText
   }
   const committed = currentPendingCommittedSave.value
   if (committed) {
-    return committed.resyncError
+    const committedText = committed.resyncError
       ? `${committed.message}（重新同步失败：${committed.resyncError}）`
       : committed.message
+    return definiteFailure
+      ? `${definiteFailure}；${committedText}`
+      : committedText
   }
-  return saveError.value
+  return definiteFailure || saveError.value
 })
 const showSaveResync = computed(() => saveNeedsResync.value || Boolean(currentPendingSave.value) || Boolean(currentPendingCommittedSave.value))
 
@@ -465,6 +493,7 @@ function loadDraftFromSnapshot(nodeId: string, snapshot: NodeDraftSnapshot): voi
   quotaGiB.value = snapshot.quotaGiB
   newTagText.value = ''
   tagError.value = ''
+  saveValidationError.value = ''
 }
 
 function loadDraftFromNode(node: ManagedNode | undefined): void {
@@ -476,6 +505,7 @@ function loadDraftFromNode(node: ManagedNode | undefined): void {
     quotaGiB.value = 0
     newTagText.value = ''
     tagError.value = ''
+    saveValidationError.value = ''
     return
   }
   loadDraftFromSnapshot(node.id, createNodeDraftSnapshot(node))
@@ -545,6 +575,7 @@ watch(selected, (node, prevNode) => {
     if (issuedSecret.value?.kind === 'rotate' && issuedSecret.value.nodeId !== nextId)
       issuedSecret.value = null
     if (prevId !== null) {
+      saveValidationError.value = ''
       saveAction.clearFeedback()
       if (dangerOutcome.value !== 'refresh_failed')
         dangerAction.clearFeedback()
@@ -940,7 +971,8 @@ function requestExitDesktopEdit(event?: MouseEvent): void {
       advancedExpanded.value = false
       tagsEditorExpanded.value = false
       loadDraftForSelectedNode(selected.value)
-      if (!currentPendingSave.value && !currentPendingCommittedSave.value && !saveNeedsResync.value && saveOutcome.value === 'failed')
+      saveValidationError.value = ''
+      if (saveOutcome.value === 'failed')
         saveAction.clearFeedback()
     },
     triggerEl,
@@ -1044,9 +1076,10 @@ async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: st
 async function save(): Promise<void> {
   if (!draft.value)
     return
+  saveValidationError.value = ''
   const remarkError = validatePublicRemark(draft.value.public_remark)
   if (remarkError) {
-    saveError.value = remarkError
+    saveValidationError.value = remarkError
     saveSuccess.value = ''
     return
   }
@@ -1067,13 +1100,13 @@ async function save(): Promise<void> {
     quotaGiB: numericQuota,
   }
   pageStatusNotice.value = ''
-  clearPendingSave(node.id)
-  clearPendingCommittedSave(node.id)
   const result = await saveAction.run(async () => {
     await getSharedApi().post(`admin/nodes/${encodeURIComponent(node.id)}`, node)
   }, {
     message: '已保存',
     onCommitted: () => {
+      clearPendingSave(node.id)
+      clearPendingCommittedSave(node.id)
       lastSavedNodeSummary.value = {
         nodeId: node.id,
         nodeName: node.name,
@@ -1218,6 +1251,7 @@ async function execute(): Promise<void> {
 }
 
 async function resyncSave(): Promise<void> {
+  saveValidationError.value = ''
   const pending = currentPendingSave.value
   if (!pending) {
     const committed = currentPendingCommittedSave.value
@@ -1244,6 +1278,7 @@ async function resyncSave(): Promise<void> {
     verify: () => {
       const freshNode = props.nodes.find(item => item.id === pending.nodeId)
       clearPendingSave(pending.nodeId)
+      clearPendingCommittedSave(pending.nodeId)
       if (!freshNode) {
         return {
           resolved: true,
@@ -1709,7 +1744,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   <p class="font-medium text-foreground">
                     {{ summaryNode.traffic_source === 'provider' ? '服务商记录流量' : '本地网卡周期流量' }}
                   </p>
-                  <p class="text-xs text-muted-foreground">
+                  <p v-if="hasStaleDerivedTrafficDetails" class="text-xs text-muted-foreground">
+                    状态尚未重新同步；请点击上方“重新同步”获取新配置对应的服务端流量明细。
+                  </p>
+                  <p v-else class="text-xs text-muted-foreground">
                     {{ trafficSelectionDetails(summaryNode.selected_traffic) }}
                   </p>
                 </dd>
@@ -1725,7 +1763,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   <p v-if="summaryNode.traffic_source === 'provider'" class="text-xs text-muted-foreground">
                     仅用于本地统计，不代表服务商额度或计费周期
                   </p>
-                  <p v-if="summaryNode.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground">
+                  <p v-if="hasStaleDerivedNextReset" class="text-xs text-muted-foreground">
+                    本地下次重置：待重新同步后由服务端计算
+                  </p>
+                  <p v-else-if="summaryNode.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground">
                     本地下次重置：{{ utcTime(summaryNode.traffic_next_reset_unix_ms) }}
                   </p>
                 </dd>
@@ -1965,7 +2006,12 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                         保存后同时应用于此节点的流量显示与额度告警。服务商未配置、过期或失败时不会切回本地；下列额度、计数方式及重置日只用于本地统计。切换会结束旧来源的阈值评估，不发送恢复通知。
                       </p>
                       <p role="status" class="text-xs text-muted-foreground sm:col-span-3">
-                        当前流量状态：{{ trafficSelectionDetails(selected.selected_traffic) }}
+                        <template v-if="hasStaleDerivedTrafficDetails">
+                          当前流量状态：尚未重新同步；请点击“重新同步”获取新配置对应的服务端明细。
+                        </template>
+                        <template v-else>
+                          当前流量状态：{{ trafficSelectionDetails(selected.selected_traffic) }}
+                        </template>
                       </p>
                       <label class="grid gap-1.5 text-sm">每周期额度（GiB；0 为不限）<Input v-model="quotaGiB" class="h-11" type="number" min="0" :max="Number.MAX_SAFE_INTEGER / 1024 ** 3" step="any" required /></label>
                       <label class="grid gap-1.5 text-sm">流量计数方式<SelectControl v-model="draft.traffic_limit_type" aria-label="流量计数方式" :disabled="busy" :options="[{ value: 'sum', label: '上传 + 下载' }, { value: 'max', label: '上传、下载中较大值' }, { value: 'min', label: '上传、下载中较小值' }, { value: 'up', label: '仅上传' }, { value: 'down', label: '仅下载' }]" /></label>
@@ -1973,7 +2019,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       <p class="text-xs text-muted-foreground sm:col-span-3">
                         按 UTC 00:00 重置；当月没有所选日期时，在该月最后一天重置。新日期立即生效，现有计数保留至下一个新日期。流量是近似统计，账单以服务商为准。
                       </p>
-                      <p v-if="selected.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground sm:col-span-3">
+                      <p v-if="hasStaleDerivedNextReset" class="text-xs text-muted-foreground sm:col-span-3">
+                        下次重置：待重新同步后由服务端计算
+                      </p>
+                      <p v-else-if="selected.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground sm:col-span-3">
                         下次重置：{{ utcTime(selected.traffic_next_reset_unix_ms) }}
                       </p>
                     </div>

@@ -21,11 +21,14 @@ import {
   cloneProbeTask,
   createClientUuid,
   effectiveScopedNodeIds,
+  focusAndRevealElement,
   initialNodeScopeMode,
+  isEditorFocusActive,
   isProbeDraftDirty,
   requiresGlobalScopeConfirmation,
   scrollAndFocusHeading,
   shouldGuardGlobalScope,
+  shouldRestoreClosedEditorFocus,
   summarizeNodeTargetScope,
   validateScopedNodeSelection,
 } from '@/utils/adminEditing'
@@ -89,6 +92,7 @@ const refreshBusy = ref(false)
 const removingTarget = ref<PendingProbeRemoveTarget | null>(null)
 const sectionHeadingRef = ref<HTMLElement | null>(null)
 const createTaskButtonRef = ref<HTMLElement | null>(null)
+const editorSectionRef = ref<HTMLElement | null>(null)
 const formHeadingRef = ref<HTMLElement | null>(null)
 const taskEditButtonEls = new Map<string, HTMLElement>()
 let editorReturnOrigin: ProbeEditorFocusOrigin | null = null
@@ -265,14 +269,14 @@ function focusAfterEditorClose(): void {
     else if (origin?.kind === 'create')
       candidate = createTaskButtonRef.value
     if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
-      candidate.focus({ preventScroll: true })
+      focusAndRevealElement(candidate)
       return
     }
     if (createTaskButtonRef.value?.isConnected && !(createTaskButtonRef.value instanceof HTMLButtonElement && createTaskButtonRef.value.disabled)) {
-      createTaskButtonRef.value.focus({ preventScroll: true })
+      focusAndRevealElement(createTaskButtonRef.value)
       return
     }
-    sectionHeadingRef.value?.focus({ preventScroll: true })
+    focusAndRevealElement(sectionHeadingRef.value)
   })
 }
 
@@ -602,6 +606,8 @@ async function save(): Promise<void> {
     node_ids: effectiveScopedNodeIds(scopeMode.value, draft.value.node_ids),
   })
   const submittedRevision = editRevision.value
+  const editorEl = editorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl)
   pendingUncertainSave.value = null
   let closedEditor = false
   const result = await saveAction.run(async () => {
@@ -614,8 +620,12 @@ async function save(): Promise<void> {
       closedEditor = true
     },
   })
-  if (closedEditor && !editorOpen.value)
-    focusAfterEditorClose()
+  if (closedEditor && !editorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl))
+      focusAfterEditorClose()
+    else
+      editorReturnOrigin = null
+  }
   if (result === 'uncertain') {
     if (shouldGuardGlobalScope(submitted)) {
       unverifiedScopedTarget.value = {
@@ -636,13 +646,19 @@ async function save(): Promise<void> {
   }
 }
 
-async function resyncSave(): Promise<void> {
+async function resyncSave(event?: MouseEvent): Promise<void> {
   saveValidationError.value = ''
   const pending = pendingUncertainSave.value
   if (!pending) {
     await saveAction.resync('已重新同步最新状态')
     return
   }
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  const editorEl = editorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl, triggerEl)
+  let closedEditor = false
   pending.resyncError = ''
   const ok = await saveAction.resync({
     verify: () => {
@@ -679,6 +695,7 @@ async function resyncSave(): Promise<void> {
           else {
             applyResetDraft(false)
             editorOpen.value = false
+            closedEditor = true
           }
         }
         if (pending.wasExisting) {
@@ -708,6 +725,12 @@ async function resyncSave(): Promise<void> {
       }
     },
   })
+  if (closedEditor && !editorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl))
+      focusAfterEditorClose()
+    else
+      editorReturnOrigin = null
+  }
   if (!ok && pendingUncertainSave.value)
     pendingUncertainSave.value.resyncError = saveResyncError.value
 }
@@ -950,7 +973,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
       按显示顺序升序排列，同值按创建顺序；历史延迟趋势图按需通过「查看历史结果」打开，避免首屏过长。
     </p>
 
-    <section v-if="editorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+    <section v-if="editorOpen" ref="editorSectionRef" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-3">
         <div class="flex flex-wrap items-center gap-2">
           <Button
@@ -1053,7 +1076,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
               <span v-if="needsGlobalConfirmation && !confirmGlobalScope" class="text-xs text-amber-800 dark:text-amber-300">
                 请先勾选上方范围扩大确认
               </span>
-              <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave">
+              <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave($event)">
                 重新同步
               </Button>
               <Button type="submit" class="min-h-11" :disabled="busy || editingTaskMissing || (needsGlobalConfirmation && !confirmGlobalScope)">

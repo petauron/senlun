@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { useAdminAction } from '@/composables/useAdminAction'
 import { useAuthStore } from '@/stores/auth'
+import { focusAndRevealElement } from '@/utils/adminEditing'
 import { getSharedApi } from '@/utils/api'
 import { destroyInitManager } from '@/utils/init'
 
@@ -85,10 +86,10 @@ function closeFlow(): void {
       ? passwordTriggerRef.value
       : totpTriggerRef.value
     if (target?.isConnected && !(target instanceof HTMLButtonElement && target.disabled)) {
-      target.focus({ preventScroll: true })
+      focusAndRevealElement(target)
       return
     }
-    overviewHeadingRef.value?.focus({ preventScroll: true })
+    focusAndRevealElement(overviewHeadingRef.value)
   })
 }
 

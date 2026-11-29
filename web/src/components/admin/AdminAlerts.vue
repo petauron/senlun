@@ -22,13 +22,16 @@ import {
   cloneNotificationChannel,
   createClientUuid,
   effectiveScopedNodeIds,
+  focusAndRevealElement,
   initialNodeScopeMode,
   isAlertRuleDraftDirty,
   isChannelDraftDirty,
+  isEditorFocusActive,
   pruneMissingChannels,
   requiresGlobalScopeConfirmation,
   scrollAndFocusHeading,
   shouldGuardGlobalScope,
+  shouldRestoreClosedEditorFocus,
   summarizeAlertChannels,
   summarizeNodeTargetScope,
   validateAlertDraftChannels,
@@ -108,6 +111,8 @@ const channelEditorOpen = ref(false)
 const sectionHeadingRef = ref<HTMLElement | null>(null)
 const createRuleButtonRef = ref<HTMLElement | null>(null)
 const createChannelButtonRef = ref<HTMLElement | null>(null)
+const ruleEditorSectionRef = ref<HTMLElement | null>(null)
+const channelEditorSectionRef = ref<HTMLElement | null>(null)
 const ruleEditButtonEls = new Map<string, HTMLElement>()
 const channelEditButtonEls = new Map<string, HTMLElement>()
 let ruleReturnOrigin: AlertsEditorFocusOrigin | null = null
@@ -460,14 +465,14 @@ function focusAfterRuleEditorClose(): void {
     else if (origin?.kind === 'create')
       candidate = createRuleButtonRef.value
     if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
-      candidate.focus({ preventScroll: true })
+      focusAndRevealElement(candidate)
       return
     }
     if (createRuleButtonRef.value?.isConnected && !(createRuleButtonRef.value instanceof HTMLButtonElement && createRuleButtonRef.value.disabled)) {
-      createRuleButtonRef.value.focus({ preventScroll: true })
+      focusAndRevealElement(createRuleButtonRef.value)
       return
     }
-    sectionHeadingRef.value?.focus({ preventScroll: true })
+    focusAndRevealElement(sectionHeadingRef.value)
   })
 }
 
@@ -481,14 +486,14 @@ function focusAfterChannelEditorClose(): void {
     else if (origin?.kind === 'create')
       candidate = createChannelButtonRef.value
     if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
-      candidate.focus({ preventScroll: true })
+      focusAndRevealElement(candidate)
       return
     }
     if (createChannelButtonRef.value?.isConnected && !(createChannelButtonRef.value instanceof HTMLButtonElement && createChannelButtonRef.value.disabled)) {
-      createChannelButtonRef.value.focus({ preventScroll: true })
+      focusAndRevealElement(createChannelButtonRef.value)
       return
     }
-    sectionHeadingRef.value?.focus({ preventScroll: true })
+    focusAndRevealElement(sectionHeadingRef.value)
   })
 }
 
@@ -1018,6 +1023,8 @@ async function saveChannel(): Promise<void> {
   })
   const submittedRevision = channelEditRevision.value
   const urlChanged = payload.url !== channelBaseline.value.url
+  const editorEl = channelEditorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl)
   pendingUncertainChannelSave.value = null
   let closedChannelEditor = false
   const result = await channelAction.run(async () => {
@@ -1030,8 +1037,12 @@ async function saveChannel(): Promise<void> {
       closedChannelEditor = true
     },
   })
-  if (closedChannelEditor && !channelEditorOpen.value)
-    focusAfterChannelEditorClose()
+  if (closedChannelEditor && !channelEditorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl, activeTab.value === 'channels'))
+      focusAfterChannelEditorClose()
+    else
+      channelReturnOrigin = null
+  }
   if (result === 'uncertain') {
     // Store minimal metadata only (never copy webhook URL / tokens into secondary state, shared locks, or alerts).
     pendingUncertainChannelSave.value = {
@@ -1047,12 +1058,18 @@ async function saveChannel(): Promise<void> {
   }
 }
 
-async function resyncChannel(): Promise<void> {
+async function resyncChannel(event?: MouseEvent): Promise<void> {
   const pending = pendingUncertainChannelSave.value
   if (!pending) {
     await channelAction.resync('已重新同步最新状态')
     return
   }
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  const editorEl = channelEditorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl, triggerEl)
+  let closedChannelEditor = false
   pending.resyncError = ''
   const ok = await channelAction.resync({
     verify: () => {
@@ -1083,6 +1100,7 @@ async function resyncChannel(): Promise<void> {
         else {
           applyResetChannel(false)
           channelEditorOpen.value = false
+          closedChannelEditor = true
         }
         return {
           resolved: true,
@@ -1115,6 +1133,12 @@ async function resyncChannel(): Promise<void> {
       }
     },
   })
+  if (closedChannelEditor && !channelEditorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl, activeTab.value === 'channels'))
+      focusAfterChannelEditorClose()
+    else
+      channelReturnOrigin = null
+  }
   if (!ok && pendingUncertainChannelSave.value)
     pendingUncertainChannelSave.value.resyncError = channelResyncError.value
 }
@@ -1154,6 +1178,8 @@ async function saveRule(): Promise<void> {
     node_ids: effectiveScopedNodeIds(ruleScopeMode.value, rule.value.node_ids),
   })
   const submittedRevision = ruleEditRevision.value
+  const editorEl = ruleEditorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl)
   pendingUncertainRuleSave.value = null
   let closedRuleEditor = false
   const result = await ruleAction.run(async () => {
@@ -1166,8 +1192,12 @@ async function saveRule(): Promise<void> {
       closedRuleEditor = true
     },
   })
-  if (closedRuleEditor && !ruleEditorOpen.value)
-    focusAfterRuleEditorClose()
+  if (closedRuleEditor && !ruleEditorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl, activeTab.value === 'rules'))
+      focusAfterRuleEditorClose()
+    else
+      ruleReturnOrigin = null
+  }
   if (result === 'uncertain') {
     if (shouldGuardGlobalScope(submitted)) {
       unverifiedScopedRuleTarget.value = {
@@ -1188,13 +1218,19 @@ async function saveRule(): Promise<void> {
   }
 }
 
-async function resyncRule(): Promise<void> {
+async function resyncRule(event?: MouseEvent): Promise<void> {
   ruleValidationError.value = ''
   const pending = pendingUncertainRuleSave.value
   if (!pending) {
     await ruleAction.resync('已重新同步最新状态')
     return
   }
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  const editorEl = ruleEditorSectionRef.value
+  const startedInsideEditor = isEditorFocusActive(editorEl, triggerEl)
+  let closedRuleEditor = false
   pending.resyncError = ''
   const ok = await ruleAction.resync({
     verify: () => {
@@ -1231,6 +1267,7 @@ async function resyncRule(): Promise<void> {
           else {
             applyResetRule(false)
             ruleEditorOpen.value = false
+            closedRuleEditor = true
           }
         }
         if (pending.wasExisting) {
@@ -1260,6 +1297,12 @@ async function resyncRule(): Promise<void> {
       }
     },
   })
+  if (closedRuleEditor && !ruleEditorOpen.value) {
+    if (shouldRestoreClosedEditorFocus(startedInsideEditor, editorEl, activeTab.value === 'rules'))
+      focusAfterRuleEditorClose()
+    else
+      ruleReturnOrigin = null
+  }
   if (!ok && pendingUncertainRuleSave.value)
     pendingUncertainRuleSave.value.resyncError = ruleResyncError.value
 }
@@ -1556,7 +1599,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
         切换页签保留规则与渠道各自的未保存草稿；Webhook 渠道默认关闭，启用后仅发送节点名、ID 与状态摘要，不含 IP 或凭据。流量告警使用每个节点已保存的流量来源，服务商数据过期、失败或额度缺失时暂停判定，不切回本地，也不将缺数据当作恢复。
       </p>
 
-      <section v-if="ruleEditorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+      <section v-if="ruleEditorOpen" ref="ruleEditorSectionRef" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
         <div class="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3">
           <Button
             type="button"
@@ -1653,7 +1696,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
                 <span v-if="needsGlobalConfirmation && !confirmGlobalScope" class="text-xs text-amber-800 dark:text-amber-300">
                   请先勾选上方范围扩大确认
                 </span>
-                <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule">
+                <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule($event)">
                   重新同步
                 </Button>
                 <Button type="submit" class="min-h-11" :disabled="busy || editingRuleMissing || (needsGlobalConfirmation && !confirmGlobalScope)">
@@ -1763,7 +1806,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
         </ul>
       </div>
 
-      <section v-if="channelEditorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+      <section v-if="channelEditorOpen" ref="channelEditorSectionRef" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
         <div class="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3">
           <Button
             type="button"
@@ -1809,7 +1852,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
                 取消编辑
               </Button>
               <div class="flex flex-wrap items-center gap-2">
-                <Button v-if="showChannelResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncChannel">
+                <Button v-if="showChannelResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncChannel($event)">
                   重新同步
                 </Button>
                 <Button type="submit" class="min-h-11" :disabled="busy || editingChannelMissing">
