@@ -2,6 +2,8 @@ import type { ManagedNode } from '../admin'
 import { describe, expect, it } from 'vitest'
 import {
   filterManagedNodes,
+  formatNodePeerProbeSummary,
+  formatNodeQuotaSummary,
   NODE_DANGER_ACTION_ORDER,
   NODE_DANGER_ACTIONS,
   NODE_LIST_FILTER_OPTIONS,
@@ -194,5 +196,32 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     }
     expect(NODE_DANGER_ACTIONS.revoke.description('Alpha SG')).toContain('独立新节点')
     expect(NODE_DANGER_ACTIONS.revoke.description('Alpha SG')).toContain('不会因重新注册恢复')
+  })
+
+  it('formats node peer probe and traffic quota summaries from ManagedNode fields', () => {
+    expect(formatNodePeerProbeSummary(makeNode())).toBe('TCP 443 · 自动（优先 IPv4）')
+    expect(formatNodePeerProbeSummary(makeNode({
+      peer_probe: {
+        kind: 'icmp',
+        family: 'ipv6',
+        disabled: false,
+      },
+    }))).toBe('ICMP Ping · IPv6')
+    expect(formatNodePeerProbeSummary(makeNode({
+      peer_probe: {
+        kind: 'tcp',
+        family: 'ipv4',
+        disabled: true,
+      },
+    }))).toBe('已停用')
+
+    expect(formatNodeQuotaSummary(makeNode({
+      traffic_limit_bytes: 0,
+      traffic_reset_day: 1,
+    }))).toBe('不限 · 每月 1 日 UTC 重置')
+    expect(formatNodeQuotaSummary(makeNode({
+      traffic_limit_bytes: 500 * 1024 ** 3,
+      traffic_reset_day: 15,
+    }))).toBe('500 GiB / 周期 · 每月 15 日 UTC 重置')
   })
 })

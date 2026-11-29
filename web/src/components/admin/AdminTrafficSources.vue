@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import type { RouteLocationNormalized } from 'vue-router'
 import type { ExternalTrafficConfig, ExternalTrafficSource, ManagedNode } from '@/utils/admin'
+import { Icon } from '@iconify/vue'
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { Button } from '@/components/ui/button'
-import { CardX } from '@/components/ui/card-x'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -38,8 +38,10 @@ const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 const selectedId = ref(props.nodes[0]?.id ?? '')
 const sources = ref<ExternalTrafficSource[]>([])
 const keyReady = ref(false)
+const lockedConfigExpanded = ref(false)
 const loading = ref(false)
 const loadError = ref('')
+const showConfigForm = computed(() => keyReady.value || lockedConfigExpanded.value)
 const username = ref('')
 const password = ref('')
 const bearerToken = ref('')
@@ -581,102 +583,213 @@ const statusText: Record<string, string> = {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div v-if="pageAlert || pageNeedsResync" class="flex flex-wrap items-center gap-2">
+  <section aria-labelledby="traffic-sources-title" class="space-y-4">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 space-y-1">
+        <h2 id="traffic-sources-title" class="text-lg font-semibold tracking-tight">
+          外部流量
+        </h2>
+        <p class="text-sm text-muted-foreground">
+          仅 Service 定时读取管理员指定的 HTTPS JSON 接口；外部快照与 Agent 本地流量分别保存，不会相互覆盖。默认每 30 分钟同步，失败时保留上次值并显示过期状态。
+        </p>
+      </div>
+      <Button type="button" variant="outline" class="min-h-11 shrink-0" :disabled="loading || busy" @click="load()">
+        {{ loading ? '正在刷新…' : '刷新同步状态' }}
+      </Button>
+    </div>
+
+    <div v-if="pageAlert || pageNeedsResync" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
       <p v-if="pageAlert" role="alert" class="text-sm text-destructive">
         {{ pageAlert }}
       </p>
-      <Button v-if="pageNeedsResync" type="button" variant="outline" size="sm" :disabled="busy" @click="resyncPage">
+      <Button v-if="pageNeedsResync" type="button" variant="outline" size="sm" class="min-h-10" :disabled="busy" @click="resyncPage">
         重新同步
       </Button>
     </div>
-    <p v-if="pageSuccess" role="status" class="text-sm text-success">
+    <p v-if="pageSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
       {{ pageSuccess }}
     </p>
-    <CardX title="外部流量源" content-class="space-y-4">
-      <p class="text-sm text-muted-foreground">
-        仅 Service 定时读取管理员指定的 HTTPS JSON 接口；外部快照与 Agent 本地流量分别保存，不会相互覆盖。默认每 30 分钟同步，失败时保留上次值并显示过期状态。
-      </p>
-      <p v-if="!keyReady" role="alert" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive">
-        尚未配置 SENLUN_TRAFFIC_KEY_FILE。请在 Service 上提供权限为 0600 的 32 字节随机密钥文件后重启，才能保存登录凭据。
-      </p>
-      <Button type="button" variant="outline" :disabled="loading || busy" @click="load()">
-        {{ loading ? '正在刷新…' : '刷新同步状态' }}
-      </Button>
-      <label class="grid gap-2 text-sm">关联节点
-        <SelectControl id="traffic-source-node" aria-label="关联节点" :model-value="selectedId" :options="nodes.map(node => ({ value: node.id, label: node.name }))" :disabled="busy || loading" @update:model-value="requestNodeChange" />
-      </label>
-      <p v-if="hasUnsavedChanges" role="status" class="text-sm text-muted-foreground">
-        有未保存修改；刷新同步状态不会清空输入。凭据只保留在当前页面内存中。
-      </p>
-      <p v-if="!nodes.length" class="text-sm text-muted-foreground">
-        请先注册节点。
-      </p>
-      <div v-if="current" class="rounded-md border p-3 text-sm">
-        <p>状态：{{ statusText[current.status] ?? current.status }}</p>
-        <p v-if="current.last_success_unix_ms">
-          上次成功：{{ new Date(current.last_success_unix_ms).toLocaleString() }}
+
+    <div class="divide-y divide-border/70 rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+      <div class="flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+        <label for="traffic-source-node" class="text-sm font-medium">
+          关联节点
+        </label>
+        <div v-if="nodes.length" class="grid w-full sm:w-64">
+          <SelectControl
+            id="traffic-source-node"
+            aria-label="关联节点"
+            :model-value="selectedId"
+            :options="nodes.map(node => ({ value: node.id, label: node.name }))"
+            :disabled="busy || loading"
+            @update:model-value="requestNodeChange"
+          />
+        </div>
+        <p v-else class="text-sm text-muted-foreground">
+          请先注册节点。
         </p>
-        <p v-if="current.snapshot">
-          上次已用：{{ (current.snapshot.used_bytes / 1024 ** 3).toFixed(2) }} GiB
-        </p>
-        <p v-if="current.status !== 'ok' && current.snapshot" class="text-amber-600">
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+        <span class="text-muted-foreground">同步状态</span>
+        <span class="inline-flex items-center gap-2 font-medium">
+          <span
+            class="size-2 shrink-0 rounded-full"
+            :class="current?.status === 'ok' ? 'bg-emerald-600 dark:bg-emerald-400' : current ? 'bg-amber-500' : 'bg-muted-foreground/50'"
+            aria-hidden="true"
+          />
+          {{ current ? (statusText[current.status] ?? current.status) : '尚未配置流量源' }}
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+        <span class="text-muted-foreground">上次成功</span>
+        <span class="text-foreground">
+          {{ current?.last_success_unix_ms ? new Date(current.last_success_unix_ms).toLocaleString() : '暂无记录' }}
+        </span>
+      </div>
+      <div v-if="current?.snapshot" class="space-y-1 px-4 py-3 text-sm">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-muted-foreground">上次已用</span>
+          <span class="font-medium text-foreground">{{ (current.snapshot.used_bytes / 1024 ** 3).toFixed(2) }} GiB</span>
+        </div>
+        <p v-if="current.status !== 'ok'" class="text-xs text-amber-800 dark:text-amber-300">
           该数值为上次成功快照，不代表当前流量。
         </p>
       </div>
-      <form v-if="selectedId" class="space-y-5" :aria-busy="busy" @submit.prevent="save">
-        <fieldset :disabled="busy || !keyReady" class="grid gap-4 sm:grid-cols-2">
-          <legend class="mb-3 font-medium">
+    </div>
+
+    <div v-if="!keyReady" role="alert" class="space-y-1 rounded-xl border border-amber-500/40 bg-amber-50/70 px-4 py-3.5 text-sm text-amber-950 dark:bg-amber-500/10 dark:text-amber-200">
+      <p class="font-semibold">
+        Service 未配置凭据密钥（已锁定写入）
+      </p>
+      <p class="text-xs leading-relaxed">
+        尚未配置 <code class="rounded bg-amber-500/15 px-1 py-0.5 font-mono">SENLUN_TRAFFIC_KEY_FILE</code>。请为 <code class="rounded bg-amber-500/15 px-1 py-0.5 font-mono">SENLUN_TRAFFIC_KEY_FILE</code> 指定权限为 <code class="rounded bg-amber-500/15 px-1 py-0.5 font-mono">0600</code> 的 32 字节随机密钥文件，重启 Service 后点击「刷新同步状态」解锁配置，才能保存登录凭据。
+      </p>
+    </div>
+
+    <div v-if="selectedId" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+      <button
+        v-if="!keyReady"
+        type="button"
+        class="flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        :aria-expanded="lockedConfigExpanded"
+        aria-controls="traffic-source-config-panel"
+        @click="lockedConfigExpanded = !lockedConfigExpanded"
+      >
+        <span class="flex items-center gap-2 text-sm font-medium">
+          <Icon
+            icon="lucide:chevron-down"
+            class="size-4 text-muted-foreground transition-transform"
+            :class="lockedConfigExpanded ? 'rotate-0' : '-rotate-90'"
+            aria-hidden="true"
+          />
+          {{ lockedConfigExpanded ? '流量源配置（只读）' : '查看流量源配置（只读）' }}
+        </span>
+        <span class="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+          密钥未就绪 · 禁止保存
+        </span>
+      </button>
+      <div v-else class="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+        <h3 class="text-sm font-semibold">
+          流量源配置
+        </h3>
+        <span v-if="current?.has_credential" class="text-xs text-muted-foreground">
+          已保存登录凭据
+        </span>
+      </div>
+
+      <form
+        v-show="showConfigForm"
+        id="traffic-source-config-panel"
+        class="divide-y divide-border/70"
+        :class="!keyReady ? 'border-t border-border/70' : ''"
+        :aria-busy="busy"
+        @submit.prevent="save"
+      >
+        <fieldset :disabled="busy || !keyReady" class="m-0 space-y-3 border-0 p-4">
+          <legend class="sr-only">
             查询配置
           </legend>
-          <label class="grid gap-2 text-sm">来源名称（必填）<Input v-model="draft.name" required maxlength="128" placeholder="例如：我的服务商" /></label>
-          <label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="draft.enabled" type="checkbox" class="size-4 accent-primary">启用定时同步</label>
-          <label class="grid gap-2 text-sm sm:col-span-2">流量查询网址（HTTPS，GET，必填）<Input v-model="draft.traffic_url" type="url" required maxlength="2048" autocomplete="off" placeholder="https://example.com/api/usage" /></label>
-          <label class="grid gap-2 text-sm">登录方式
-            <SelectControl v-model="draft.auth_mode" aria-label="登录方式" :disabled="busy || !keyReady" :options="[{ value: 'none', label: '无需认证' }, { value: 'bearer', label: '固定 Bearer Token' }, { value: 'login_refresh', label: '登录 + Refresh Token' }]" />
-          </label>
-          <label v-if="draft.auth_mode === 'bearer'" class="grid gap-2 text-sm">Bearer Token（留空保留已存凭据）<Input v-model="bearerToken" type="password" autocomplete="new-password" :required="!canReuseCredential" /></label>
+          <h4 class="text-sm font-semibold">
+            查询配置
+          </h4>
+          <div class="grid gap-4 sm:grid-cols-2">
+            <label class="grid gap-1.5 text-sm">来源名称（必填）<Input v-model="draft.name" class="h-11" required maxlength="128" placeholder="例如：我的服务商" /></label>
+            <label class="flex min-h-11 items-center gap-2 self-end text-sm"><input v-model="draft.enabled" type="checkbox" class="size-4 accent-primary">启用定时同步</label>
+            <label class="grid gap-1.5 text-sm sm:col-span-2">流量查询网址（HTTPS，GET，必填）<Input v-model="draft.traffic_url" class="h-11" type="url" required maxlength="2048" autocomplete="off" placeholder="https://example.com/api/usage" /></label>
+            <label class="grid gap-1.5 text-sm">登录方式
+              <SelectControl v-model="draft.auth_mode" aria-label="登录方式" :disabled="busy || !keyReady" :options="[{ value: 'none', label: '无需认证' }, { value: 'bearer', label: '固定 Bearer Token' }, { value: 'login_refresh', label: '登录 + Refresh Token' }]" />
+            </label>
+            <label v-if="draft.auth_mode === 'bearer'" class="grid gap-1.5 text-sm">Bearer Token（留空保留已存凭据）<Input v-model="bearerToken" class="h-11" type="password" autocomplete="new-password" :required="!canReuseCredential" /></label>
+          </div>
         </fieldset>
-        <fieldset v-if="draft.auth_mode === 'login_refresh'" :disabled="busy || !keyReady" class="grid gap-4 sm:grid-cols-2">
-          <legend class="mb-3 font-medium">
+
+        <fieldset v-if="draft.auth_mode === 'login_refresh'" :disabled="busy || !keyReady" class="m-0 space-y-3 border-0 p-4">
+          <legend class="sr-only">
             登录与令牌刷新
           </legend>
-          <label class="grid gap-2 text-sm sm:col-span-2">登录网址（HTTPS，POST，必填）<Input v-model="draft.login_url" type="url" required maxlength="2048" autocomplete="off" /></label>
-          <label class="grid gap-2 text-sm sm:col-span-2">刷新网址（HTTPS，POST，必填）<Input v-model="draft.refresh_url" type="url" required maxlength="2048" autocomplete="off" /></label>
-          <label class="grid gap-2 text-sm">账号字段名<Input v-model="draft.username_field" required maxlength="64" /></label>
-          <label class="grid gap-2 text-sm">密码字段名<Input v-model="draft.password_field" required maxlength="64" /></label>
-          <label class="grid gap-2 text-sm">刷新令牌字段名<Input v-model="draft.refresh_token_field" required maxlength="64" /></label>
-          <label class="grid gap-2 text-sm">账号（更新时与密码一同填写）<Input v-model="username" autocomplete="off" :required="!canReuseCredential" /></label>
-          <label class="grid gap-2 text-sm">密码（留空保留已存凭据）<Input v-model="password" type="password" autocomplete="new-password" :required="!canReuseCredential" /></label>
-          <label class="grid gap-2 text-sm">访问令牌 JSON Pointer<Input v-model="draft.access_pointer" required placeholder="/data/access_token" /></label>
-          <label class="grid gap-2 text-sm">刷新令牌 JSON Pointer<Input v-model="draft.refresh_pointer" required placeholder="/data/refresh_token" /></label>
+          <h4 class="text-sm font-semibold">
+            登录与令牌刷新
+          </h4>
+          <div class="grid gap-4 sm:grid-cols-2">
+            <label class="grid gap-1.5 text-sm sm:col-span-2">登录网址（HTTPS，POST，必填）<Input v-model="draft.login_url" class="h-11" type="url" required maxlength="2048" autocomplete="off" /></label>
+            <label class="grid gap-1.5 text-sm sm:col-span-2">刷新网址（HTTPS，POST，必填）<Input v-model="draft.refresh_url" class="h-11" type="url" required maxlength="2048" autocomplete="off" /></label>
+            <label class="grid gap-1.5 text-sm">账号字段名<Input v-model="draft.username_field" class="h-11" required maxlength="64" /></label>
+            <label class="grid gap-1.5 text-sm">密码字段名<Input v-model="draft.password_field" class="h-11" required maxlength="64" /></label>
+            <label class="grid gap-1.5 text-sm">刷新令牌字段名<Input v-model="draft.refresh_token_field" class="h-11" required maxlength="64" /></label>
+            <label class="grid gap-1.5 text-sm">账号（更新时与密码一同填写）<Input v-model="username" class="h-11" autocomplete="off" :required="!canReuseCredential" /></label>
+            <label class="grid gap-1.5 text-sm">密码（留空保留已存凭据）<Input v-model="password" class="h-11" type="password" autocomplete="new-password" :required="!canReuseCredential" /></label>
+            <label class="grid gap-1.5 text-sm">访问令牌 JSON Pointer<Input v-model="draft.access_pointer" class="h-11" required placeholder="/data/access_token" /></label>
+            <label class="grid gap-1.5 text-sm">刷新令牌 JSON Pointer<Input v-model="draft.refresh_pointer" class="h-11" required placeholder="/data/refresh_token" /></label>
+          </div>
         </fieldset>
-        <fieldset :disabled="busy || !keyReady" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <legend class="mb-3 font-medium">
+
+        <fieldset :disabled="busy || !keyReady" class="m-0 space-y-3 border-0 p-4">
+          <legend class="sr-only">
             流量字段映射
           </legend>
-          <p class="text-sm text-muted-foreground sm:col-span-2 lg:col-span-3">
+          <h4 class="text-sm font-semibold">
+            流量字段映射
+          </h4>
+          <p class="text-xs text-muted-foreground">
             字段路径使用 JSON Pointer，例如 /data/usage/in。上行、下行及已用量均为原始字节整数；已用量路径留空时按上行加下行计算。
           </p>
-          <label class="grid gap-2 text-sm">上行字节路径（必填）<Input v-model="draft.up_pointer" required /></label>
-          <label class="grid gap-2 text-sm">下行字节路径（必填）<Input v-model="draft.down_pointer" required /></label>
-          <label class="grid gap-2 text-sm">计费已用路径（可选）<Input v-model="draft.used_pointer" /></label>
-          <label class="grid gap-2 text-sm">额度路径（可选）<Input v-model="draft.limit_pointer" /></label>
-          <label class="grid gap-2 text-sm">额度单位
-            <SelectControl v-model="draft.limit_unit" aria-label="额度单位" :disabled="busy || !keyReady" :options="[{ value: 'bytes', label: '字节' }, { value: 'gb', label: 'GB（1000³）' }, { value: 'gib', label: 'GiB（1024³）' }]" />
-          </label>
-          <label class="grid gap-2 text-sm">周期重置时间路径（可选）<Input v-model="draft.reset_pointer" /></label>
+          <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <label class="grid gap-1.5 text-sm">上行字节路径（必填）<Input v-model="draft.up_pointer" class="h-11" required /></label>
+            <label class="grid gap-1.5 text-sm">下行字节路径（必填）<Input v-model="draft.down_pointer" class="h-11" required /></label>
+            <label class="grid gap-1.5 text-sm">计费已用路径（可选）<Input v-model="draft.used_pointer" class="h-11" /></label>
+            <label class="grid gap-1.5 text-sm">额度路径（可选）<Input v-model="draft.limit_pointer" class="h-11" /></label>
+            <label class="grid gap-1.5 text-sm">额度单位
+              <SelectControl v-model="draft.limit_unit" aria-label="额度单位" :disabled="busy || !keyReady" :options="[{ value: 'bytes', label: '字节' }, { value: 'gb', label: 'GB（1000³）' }, { value: 'gib', label: 'GiB（1024³）' }]" />
+            </label>
+            <label class="grid gap-1.5 text-sm">周期重置时间路径（可选）<Input v-model="draft.reset_pointer" class="h-11" /></label>
+          </div>
         </fieldset>
-        <div class="flex flex-wrap gap-2">
-          <Button type="submit" class="min-h-11" :disabled="busy || loading || !keyReady">
-            {{ saveBusy ? '正在保存…' : '保存外部流量源' }}
-          </Button>
-          <Button v-if="current" type="button" variant="outline" class="min-h-11 text-destructive" :disabled="busy || loading" @click="openRemove">
-            移除流量源
-          </Button>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <div class="min-w-0">
+            <p v-if="hasUnsavedChanges" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+              <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+              有未保存修改；刷新同步状态不会清空输入。凭据只保留在当前页面内存中。
+            </p>
+            <p v-else-if="!keyReady" class="text-xs text-muted-foreground">
+              路径采用 JSON Pointer，配置密钥后可编辑与保存。
+            </p>
+            <p v-else class="text-xs text-muted-foreground">
+              凭据仅用于服务端加密存储，不会回显到前端。
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button v-if="current" type="button" variant="outline" class="min-h-11 text-destructive" :disabled="busy || loading" @click="openRemove">
+              移除流量源
+            </Button>
+            <Button type="submit" class="min-h-11" :disabled="busy || loading || !keyReady">
+              {{ saveBusy ? '正在保存…' : '保存外部流量源' }}
+            </Button>
+          </div>
         </div>
       </form>
-    </CardX>
+    </div>
+
     <Dialog :open="pendingNodeId !== null || pendingLeave" @update:open="value => { if (!value) cancelDiscard() }">
       <DialogContent @close-auto-focus="restoreDiscardFocus">
         <DialogHeader>
@@ -728,5 +841,5 @@ const statusText: Record<string, string> = {
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  </div>
+  </section>
 </template>

@@ -13,7 +13,6 @@ import AdminTrafficCorrection from '@/components/admin/AdminTrafficCorrection.vu
 import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { CardX } from '@/components/ui/card-x'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -30,6 +29,8 @@ import {
 import { normalizePublicRemark, validatePublicRemark } from '@/utils/adminEditing'
 import {
   filterManagedNodes,
+  formatNodePeerProbeSummary,
+  formatNodeQuotaSummary,
   NODE_DANGER_ACTION_ORDER,
   NODE_DANGER_ACTIONS,
   NODE_LIST_FILTER_OPTIONS,
@@ -56,6 +57,14 @@ interface PendingUncertainNodeSave {
   resyncError: string
 }
 
+interface PendingCommittedNodeSave {
+  nodeId: string
+  nodeName: string
+  submitted: NodeDraftSnapshot
+  message: string
+  resyncError: string
+}
+
 interface PendingDangerConfirm {
   action: NodeDangerActionKind
   nodeId: string
@@ -71,13 +80,14 @@ interface IssuedSecretNotice {
 
 const props = defineProps<{ nodes: ManagedNode[], refresh: () => Promise<void> }>()
 const emit = defineEmits<{ nodeDeleted: [id: string] }>()
+const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 
 const isDesktop = ref(typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-  ? window.matchMedia('(min-width: 1024px)').matches
+  ? window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY).matches
   : true)
 let desktopMediaQuery: MediaQueryList | null = null
 
@@ -192,9 +202,70 @@ const pageStatusNotice = ref('')
 const lastSavedNodeSummary = ref<{ nodeId: string, nodeName: string } | null>(null)
 const enrollUncertain = enrollUncertainLock
 const enrollExpanded = ref(props.nodes.length === 0 || Boolean(enrollUncertain.value))
+const isDesktopEditing = ref(false)
+const advancedExpanded = ref(false)
+const tagsEditorExpanded = ref(false)
+const dangerExpanded = ref(false)
 const pendingUncertainSaves = ref<Record<string, PendingUncertainNodeSave>>({})
+const pendingCommittedSaves = ref<Record<string, PendingCommittedNodeSave>>({})
+const saveValidationError = ref('')
 const pendingUncertainDangers = nodeDangerUncertainLocks
 let forceResetNextSync = false
+
+const showEditForm = computed(() => !isDesktop.value || isDesktopEditing.value)
+const currentPendingSave = computed(() => {
+  const id = selected.value?.id
+  if (!id)
+    return null
+  return pendingUncertainSaves.value[id] ?? null
+})
+const currentPendingCommittedSave = computed(() => {
+  const id = selected.value?.id
+  if (!id)
+    return null
+  return pendingCommittedSaves.value[id] ?? null
+})
+const summaryNode = computed<ManagedNode | undefined>(() => {
+  const node = selected.value
+  if (!node)
+    return undefined
+  const committed = currentPendingCommittedSave.value
+  if (!committed)
+    return node
+  return {
+    ...node,
+    ...committed.submitted.draft,
+  }
+})
+const hasStaleDerivedTrafficDetails = computed(() => {
+  const node = selected.value
+  const committed = currentPendingCommittedSave.value
+  if (!node || !committed)
+    return false
+  const next = committed.submitted.draft
+  return (next.traffic_source ?? 'local') !== (node.traffic_source ?? 'local')
+    || next.traffic_limit_bytes !== node.traffic_limit_bytes
+    || next.traffic_limit_type !== node.traffic_limit_type
+    || next.traffic_reset_day !== node.traffic_reset_day
+})
+const hasStaleDerivedNextReset = computed(() => {
+  const node = selected.value
+  const committed = currentPendingCommittedSave.value
+  if (!node || !committed)
+    return false
+  return committed.submitted.draft.traffic_reset_day !== node.traffic_reset_day
+})
+const selectedTagPreview = computed(() => parseTags(summaryNode.value?.tags))
+const selectedSummarySubtitle = computed(() => {
+  const node = summaryNode.value
+  if (!node)
+    return ''
+  return [
+    node.region,
+    node.group,
+    `排序权重 ${node.weight}`,
+  ].filter(Boolean).join(' · ')
+})
 
 const disappearedNode = computed<{ id: string, name: string } | null>(() => {
   if (selection.value.mode === 'removed') {
@@ -259,6 +330,7 @@ const {
   error: saveError,
   resyncError: saveResyncError,
   success: saveSuccess,
+  outcome: saveOutcome,
   needsResync: saveNeedsResync,
 } = saveAction
 const {
@@ -278,23 +350,31 @@ const hasUnsavedChanges = computed(() => isNodeDraftDirty({
   newTagText: newTagText.value,
 }, savedBaseline.value))
 
-const currentPendingSave = computed(() => {
-  const id = selected.value?.id
-  if (!id)
-    return null
-  return pendingUncertainSaves.value[id] ?? null
-})
-
 const saveAlert = computed(() => {
+  let definiteFailure = saveValidationError.value
+  if (!definiteFailure && saveOutcome.value === 'failed')
+    definiteFailure = saveError.value
   const pending = currentPendingSave.value
   if (pending) {
-    return pending.resyncError
+    const pendingText = pending.resyncError
       ? `${pending.message}（重新同步失败：${pending.resyncError}）`
       : pending.message
+    return definiteFailure
+      ? `${definiteFailure}；${pendingText}`
+      : pendingText
   }
-  return saveError.value
+  const committed = currentPendingCommittedSave.value
+  if (committed) {
+    const committedText = committed.resyncError
+      ? `${committed.message}（重新同步失败：${committed.resyncError}）`
+      : committed.message
+    return definiteFailure
+      ? `${definiteFailure}；${committedText}`
+      : committedText
+  }
+  return definiteFailure || saveError.value
 })
-const showSaveResync = computed(() => saveNeedsResync.value || Boolean(currentPendingSave.value))
+const showSaveResync = computed(() => saveNeedsResync.value || Boolean(currentPendingSave.value) || Boolean(currentPendingCommittedSave.value))
 
 const activeConfirmMeta = computed(() => confirmTarget.value
   ? NODE_DANGER_ACTIONS[confirmTarget.value.action]
@@ -401,6 +481,21 @@ function clearFiltersAndFocusSearch(): void {
   })
 }
 
+function loadDraftFromSnapshot(nodeId: string, snapshot: NodeDraftSnapshot): void {
+  draft.value = cloneNodeDraft(snapshot.draft)
+  savedBaseline.value = {
+    draft: cloneNodeDraft(snapshot.draft),
+    expires: snapshot.expires,
+    quotaGiB: snapshot.quotaGiB,
+  }
+  loadedNodeId.value = nodeId
+  expires.value = snapshot.expires
+  quotaGiB.value = snapshot.quotaGiB
+  newTagText.value = ''
+  tagError.value = ''
+  saveValidationError.value = ''
+}
+
 function loadDraftFromNode(node: ManagedNode | undefined): void {
   if (!node) {
     draft.value = null
@@ -410,17 +505,51 @@ function loadDraftFromNode(node: ManagedNode | undefined): void {
     quotaGiB.value = 0
     newTagText.value = ''
     tagError.value = ''
+    saveValidationError.value = ''
     return
   }
-  const snapshot = createNodeDraftSnapshot(node)
-  draft.value = cloneNodeDraft(snapshot.draft)
-  savedBaseline.value = snapshot
-  loadedNodeId.value = node.id
-  expires.value = snapshot.expires
-  quotaGiB.value = snapshot.quotaGiB
-  newTagText.value = ''
-  tagError.value = ''
+  loadDraftFromSnapshot(node.id, createNodeDraftSnapshot(node))
 }
+
+function loadDraftForSelectedNode(node: ManagedNode | undefined): void {
+  if (!node) {
+    loadDraftFromNode(undefined)
+    return
+  }
+  const committed = pendingCommittedSaves.value[node.id]
+  if (committed) {
+    loadDraftFromSnapshot(node.id, committed.submitted)
+    return
+  }
+  loadDraftFromNode(node)
+}
+
+watch(
+  () => props.nodes,
+  (nextNodes, prevNodes) => {
+    const entries = Object.keys(pendingCommittedSaves.value)
+    if (!entries.length)
+      return
+    const prevById = new Map((prevNodes ?? []).map(item => [item.id, item]))
+    const nextById = new Map(nextNodes.map(item => [item.id, item]))
+    let changed = false
+    const remaining: Record<string, PendingCommittedNodeSave> = {}
+    for (const id of entries) {
+      const nextNode = nextById.get(id)
+      const prevNode = prevById.get(id)
+      if (!nextNode || (prevNode && nextNode !== prevNode)) {
+        changed = true
+        continue
+      }
+      remaining[id] = pendingCommittedSaves.value[id]!
+    }
+    if (changed) {
+      pendingCommittedSaves.value = remaining
+      if (!saveBusy.value && saveOutcome.value === 'refresh_failed' && !currentPendingCommittedSave.value)
+        saveAction.clearFeedback()
+    }
+  },
+)
 
 watch(selected, (node, prevNode) => {
   const nextId = node?.id ?? null
@@ -435,9 +564,18 @@ watch(selected, (node, prevNode) => {
     }
   }
   if (nextId !== prevId) {
+    if (prevId !== null) {
+      isDesktopEditing.value = false
+      advancedExpanded.value = false
+      tagsEditorExpanded.value = false
+      dangerExpanded.value = Boolean(
+        nextId && Object.values(pendingUncertainDangers.value).some(item => item.nodeId === nextId),
+      )
+    }
     if (issuedSecret.value?.kind === 'rotate' && issuedSecret.value.nodeId !== nextId)
       issuedSecret.value = null
     if (prevId !== null) {
+      saveValidationError.value = ''
       saveAction.clearFeedback()
       if (dangerOutcome.value !== 'refresh_failed')
         dangerAction.clearFeedback()
@@ -472,7 +610,7 @@ watch(selected, (node, prevNode) => {
     return
   }
   forceResetNextSync = false
-  loadDraftFromNode(node)
+  loadDraftForSelectedNode(node)
 }, { immediate: true })
 
 async function restoreListScrollAndFocus(): Promise<void> {
@@ -515,7 +653,7 @@ watch(
 
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    desktopMediaQuery = window.matchMedia('(min-width: 1024px)')
+    desktopMediaQuery = window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY)
     isDesktop.value = desktopMediaQuery.matches
     desktopMediaQuery.addEventListener('change', handleViewportChange)
   }
@@ -617,6 +755,7 @@ const unregisterDraft = draftRegistry?.register({
     pageStatusNotice.value = ''
     try {
       await props.refresh()
+      pendingCommittedSaves.value = {}
       if (activeId && pendingUncertainSaves.value[activeId]) {
         const nextSaves = { ...pendingUncertainSaves.value }
         delete nextSaves[activeId]
@@ -792,8 +931,59 @@ async function openEnrollFromEditor(): Promise<void> {
     document.getElementById('admin-node-enroll-panel')?.scrollIntoView({ behavior: 'auto', block: 'nearest' })
 }
 
+watch(
+  [
+    selectedNodePendingDangers,
+    () => dangerOutcome.value,
+  ],
+  ([locks, outcome]) => {
+    if (locks.length > 0 || outcome === 'refresh_failed')
+      dangerExpanded.value = true
+  },
+  { immediate: true },
+)
+
+watch(isDesktop, (desktop, prevDesktop) => {
+  if (desktop && !prevDesktop && (hasUnsavedChanges.value || Boolean(currentPendingSave.value) || Boolean(currentPendingCommittedSave.value) || saveNeedsResync.value))
+    isDesktopEditing.value = true
+})
+
+function enterDesktopEdit(): void {
+  if (busy.value)
+    return
+  isDesktopEditing.value = true
+  void nextTick(() => editorHeadingRef.value?.focus({ preventScroll: true }))
+}
+
+function requestExitDesktopEdit(event?: MouseEvent): void {
+  if (busy.value)
+    return
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  if (triggerEl)
+    triggerEl.focus()
+  draftGuard.requestSwitch(
+    '__summary__',
+    '节点摘要',
+    () => {
+      isDesktopEditing.value = false
+      advancedExpanded.value = false
+      tagsEditorExpanded.value = false
+      loadDraftForSelectedNode(selected.value)
+      saveValidationError.value = ''
+      if (saveOutcome.value === 'failed')
+        saveAction.clearFeedback()
+    },
+    triggerEl,
+    () => {
+      void nextTick(() => editorHeadingRef.value?.focus({ preventScroll: true }))
+    },
+  )
+}
+
 function viewMonitor(): void {
-  if (!draft.value || selected.value?.hidden)
+  if (!draft.value || summaryNode.value?.hidden)
     return
   adminNodesViewState.value = {
     ...adminNodesViewState.value,
@@ -850,9 +1040,19 @@ function clearPendingSave(nodeId: string): void {
   pendingUncertainSaves.value = next
 }
 
+function clearPendingCommittedSave(nodeId: string): void {
+  if (!pendingCommittedSaves.value[nodeId])
+    return
+  const next = { ...pendingCommittedSaves.value }
+  delete next[nodeId]
+  pendingCommittedSaves.value = next
+}
+
 async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: string): Promise<void> {
   if (bannerMessage)
     pageStatusNotice.value = bannerMessage
+  clearPendingSave(deletedId)
+  clearPendingCommittedSave(deletedId)
   if (pinnedNodeId.value === deletedId)
     pinnedNodeId.value = null
   if (removedNodeLabel.value?.id === deletedId)
@@ -876,9 +1076,10 @@ async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: st
 async function save(): Promise<void> {
   if (!draft.value)
     return
+  saveValidationError.value = ''
   const remarkError = validatePublicRemark(draft.value.public_remark)
   if (remarkError) {
-    saveError.value = remarkError
+    saveValidationError.value = remarkError
     saveSuccess.value = ''
     return
   }
@@ -899,12 +1100,13 @@ async function save(): Promise<void> {
     quotaGiB: numericQuota,
   }
   pageStatusNotice.value = ''
-  clearPendingSave(node.id)
   const result = await saveAction.run(async () => {
     await getSharedApi().post(`admin/nodes/${encodeURIComponent(node.id)}`, node)
   }, {
     message: '已保存',
     onCommitted: () => {
+      clearPendingSave(node.id)
+      clearPendingCommittedSave(node.id)
       lastSavedNodeSummary.value = {
         nodeId: node.id,
         nodeName: node.name,
@@ -922,7 +1124,19 @@ async function save(): Promise<void> {
       }
     },
   })
-  if (result === 'uncertain') {
+  if (result === 'refresh_failed') {
+    pendingCommittedSaves.value = {
+      ...pendingCommittedSaves.value,
+      [node.id]: {
+        nodeId: node.id,
+        nodeName: node.name,
+        submitted: submittedSnapshot,
+        message: saveError.value,
+        resyncError: '',
+      },
+    }
+  }
+  else if (result === 'uncertain') {
     pendingUncertainSaves.value = {
       ...pendingUncertainSaves.value,
       [node.id]: {
@@ -1037,8 +1251,25 @@ async function execute(): Promise<void> {
 }
 
 async function resyncSave(): Promise<void> {
+  saveValidationError.value = ''
   const pending = currentPendingSave.value
   if (!pending) {
+    const committed = currentPendingCommittedSave.value
+    if (committed) {
+      committed.resyncError = ''
+      const ok = await saveAction.resync({
+        verify: () => {
+          clearPendingCommittedSave(committed.nodeId)
+          return {
+            resolved: true,
+            message: '已重新同步最新状态',
+          }
+        },
+      })
+      if (!ok && pendingCommittedSaves.value[committed.nodeId])
+        pendingCommittedSaves.value[committed.nodeId]!.resyncError = saveResyncError.value
+      return
+    }
     await saveAction.resync('已重新同步最新状态')
     return
   }
@@ -1047,6 +1278,7 @@ async function resyncSave(): Promise<void> {
     verify: () => {
       const freshNode = props.nodes.find(item => item.id === pending.nodeId)
       clearPendingSave(pending.nodeId)
+      clearPendingCommittedSave(pending.nodeId)
       if (!freshNode) {
         return {
           resolved: true,
@@ -1063,13 +1295,18 @@ async function resyncSave(): Promise<void> {
       if (applied) {
         let editedAfterSubmit = false
         if (selected.value?.id === pending.nodeId) {
-          savedBaseline.value = serverSnapshot
-          editedAfterSubmit = isNodeDraftDirty({
-            draft: draft.value,
-            expires: expires.value,
-            quotaGiB: quotaGiB.value,
-            newTagText: newTagText.value,
-          }, serverSnapshot)
+          if (!showEditForm.value || !hasUnsavedChanges.value) {
+            loadDraftFromNode(freshNode)
+          }
+          else {
+            savedBaseline.value = serverSnapshot
+            editedAfterSubmit = isNodeDraftDirty({
+              draft: draft.value,
+              expires: expires.value,
+              quotaGiB: quotaGiB.value,
+              newTagText: newTagText.value,
+            }, serverSnapshot)
+          }
         }
         return {
           resolved: true,
@@ -1171,7 +1408,24 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
 
 <template>
   <div class="space-y-4">
-    <div v-if="showTopDangerRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-card p-3">
+    <div v-if="showNodeList || enrollExpanded" class="flex flex-wrap items-center justify-between gap-2">
+      <h2 class="text-lg font-semibold tracking-tight">
+        节点管理
+      </h2>
+      <Button
+        type="button"
+        variant="outline"
+        class="min-h-11"
+        :aria-expanded="enrollExpanded"
+        aria-controls="admin-node-enroll-panel"
+        @click="enrollExpanded = !enrollExpanded"
+      >
+        <Icon icon="lucide:chevron-down" class="size-4 transition-transform" :class="enrollExpanded ? 'rotate-180' : ''" aria-hidden="true" />
+        {{ enrollExpanded ? '收起接入节点' : '展开接入节点' }}
+      </Button>
+    </div>
+
+    <div v-if="showTopDangerRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
       <p role="alert" class="text-sm text-destructive">
         {{ dangerError }}
       </p>
@@ -1179,63 +1433,48 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
         重新同步
       </Button>
     </div>
-    <p v-if="topStatusMessage" role="status" class="rounded-lg border border-border bg-card px-3 py-2 text-sm text-success">
+    <p v-if="topStatusMessage" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
       {{ topStatusMessage }}
     </p>
 
-    <section v-if="showNodeList || enrollExpanded" class="rounded-xl border bg-card text-card-foreground shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-        <div class="space-y-0.5">
-          <h2 class="text-base font-semibold">
-            接入节点
-          </h2>
-          <p class="text-xs text-muted-foreground">
-            生成一次性注册令牌，仅保留在当前页面内存中。
-          </p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          class="min-h-11"
-          :aria-expanded="enrollExpanded"
-          aria-controls="admin-node-enroll-panel"
-          @click="enrollExpanded = !enrollExpanded"
-        >
-          <Icon icon="lucide:chevron-down" class="size-4 transition-transform" :class="enrollExpanded ? 'rotate-180' : ''" aria-hidden="true" />
-          {{ enrollExpanded ? '收起接入节点' : '展开接入节点' }}
+    <section v-if="showNodeList || enrollExpanded" v-show="enrollExpanded" id="admin-node-enroll-panel" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+      <div class="space-y-0.5">
+        <h3 class="text-sm font-semibold">
+          接入节点
+        </h3>
+        <p class="text-xs text-muted-foreground">
+          生成一次性注册令牌，仅保留在当前页面内存中。
+        </p>
+      </div>
+      <form class="flex flex-wrap items-end gap-3" @submit.prevent="enroll">
+        <label class="grid gap-2 text-sm">
+          注册令牌有效期（小时）
+          <Input v-model="ttlHours" type="number" min="1" max="24" required class="h-11 max-w-48" :disabled="busy" />
+        </label>
+        <Button type="submit" class="min-h-11" :disabled="busy || Boolean(enrollUncertain)">
+          {{ enrollBusy ? '正在生成…' : '生成一次性注册令牌' }}
+        </Button>
+      </form>
+      <p class="text-xs text-muted-foreground">
+        令牌仅用于注册一个独立新节点，请通过受保护的配置文件交给对应服务器。
+      </p>
+      <div v-if="enrollUncertain" class="flex flex-wrap items-center gap-2">
+        <p role="alert" class="text-sm text-destructive">
+          {{ enrollUncertain }}
+        </p>
+        <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="acknowledgeEnrollUncertain">
+          已知悉，允许重新生成
         </Button>
       </div>
-      <div v-show="enrollExpanded" id="admin-node-enroll-panel" class="space-y-4 border-t px-4 py-4">
-        <form class="flex flex-wrap items-end gap-3" @submit.prevent="enroll">
-          <label class="grid gap-2 text-sm">
-            注册令牌有效期（小时）
-            <Input v-model="ttlHours" type="number" min="1" max="24" required class="h-11 max-w-48" :disabled="busy" />
-          </label>
-          <Button type="submit" class="min-h-11" :disabled="busy || Boolean(enrollUncertain)">
-            {{ enrollBusy ? '正在生成…' : '生成一次性注册令牌' }}
-          </Button>
-        </form>
-        <p class="text-sm text-muted-foreground">
-          令牌仅用于注册一个独立新节点，请通过受保护的配置文件交给对应服务器。
-        </p>
-        <div v-if="enrollUncertain" class="flex flex-wrap items-center gap-2">
-          <p role="alert" class="text-sm text-destructive">
-            {{ enrollUncertain }}
-          </p>
-          <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="acknowledgeEnrollUncertain">
-            已知悉，允许重新生成
-          </Button>
-        </div>
-        <p v-else-if="enrollError" role="alert" class="text-sm text-destructive">
-          {{ enrollError }}
-        </p>
-        <p v-if="enrollSuccess" role="status" class="text-sm text-success">
-          {{ enrollSuccess }}
-        </p>
-      </div>
+      <p v-else-if="enrollError" role="alert" class="text-sm text-destructive">
+        {{ enrollError }}
+      </p>
+      <p v-if="enrollSuccess" role="status" class="text-sm text-success">
+        {{ enrollSuccess }}
+      </p>
     </section>
 
-    <div v-if="issuedSecret" class="space-y-2 rounded-xl border bg-card p-4 text-card-foreground shadow-sm">
+    <div v-if="issuedSecret" class="space-y-2 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
       <div class="space-y-0.5">
         <label for="agent-secret" class="text-sm font-medium">新令牌（离开页面后清除）</label>
         <p class="text-xs text-muted-foreground">
@@ -1248,11 +1487,19 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
       </Button>
     </div>
 
-    <div :class="isDesktop ? 'grid items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]' : 'space-y-4'">
-      <CardX v-if="showNodeList" title="节点列表" content-class="space-y-3">
-        <div class="space-y-2">
+    <div :class="isDesktop ? 'grid items-start gap-4 min-[1000px]:grid-cols-[280px_minmax(0,1fr)]' : 'space-y-4'">
+      <section v-if="showNodeList" aria-label="节点列表" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+        <div class="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+          <h3 class="text-sm font-semibold">
+            节点列表
+          </h3>
+          <span class="text-xs text-muted-foreground">
+            {{ hasActiveFilter ? `显示 ${filteredNodes.length} / ${nodes.length} 台` : `共 ${nodes.length} 台` }}
+          </span>
+        </div>
+        <div class="space-y-3 p-4">
           <div class="grid gap-1.5 text-sm">
-            <label for="admin-nodes-search" class="font-medium">
+            <label for="admin-nodes-search" class="text-xs font-medium text-muted-foreground">
               搜索节点
             </label>
             <div class="flex items-center gap-2">
@@ -1261,101 +1508,108 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 :ref="setSearchInputRef"
                 v-model="searchQuery"
                 type="search"
-                class="h-11"
-                placeholder="按名称、分组、地区、备注或 ID 前缀"
+                class="h-10"
+                placeholder="名称、分组、地区、备注或 ID"
                 autocomplete="off"
               />
               <Button
                 v-if="hasActiveFilter"
                 type="button"
                 variant="outline"
-                class="min-h-11"
+                class="min-h-10"
                 @click="clearFiltersAndFocusSearch"
               >
                 清空
               </Button>
             </div>
           </div>
-          <div role="group" aria-label="按节点状态筛选" class="flex flex-wrap gap-1.5">
-            <Button
-              v-for="option in NODE_LIST_FILTER_OPTIONS"
-              :key="option.value"
-              type="button"
-              :variant="statusFilter === option.value ? 'default' : 'outline'"
-              class="min-h-11"
-              :aria-pressed="statusFilter === option.value"
-              @click="statusFilter = option.value"
-            >
-              {{ option.label }}
+          <div class="grid gap-1.5 text-sm">
+            <label for="admin-nodes-filter" class="text-xs font-medium text-muted-foreground">
+              节点状态
+            </label>
+            <div class="grid">
+              <SelectControl
+                id="admin-nodes-filter"
+                v-model="statusFilter"
+                aria-label="节点状态"
+                :options="NODE_LIST_FILTER_OPTIONS"
+              />
+            </div>
+          </div>
+
+          <div v-if="isSelectedFilteredOut && selected" role="status" class="space-y-2 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+            <p>
+              当前正在查看的节点「{{ selected.name }}」不在当前筛选结果中；筛选不会自动切换对象。
+            </p>
+            <Button type="button" variant="outline" class="min-h-10 w-full" @click="clearFiltersAndFocusSearch">
+              清除筛选并显示当前节点
             </Button>
           </div>
-          <p class="text-xs text-muted-foreground">
-            共 {{ nodes.length }} 台节点，当前显示 {{ filteredNodes.length }} 台
-          </p>
-        </div>
 
-        <div v-if="isSelectedFilteredOut && selected" role="status" class="space-y-2 rounded-md border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
-          <p>
-            当前正在编辑的节点「{{ selected.name }}」不在当前筛选结果中；筛选不会自动切换编辑对象。
-          </p>
-          <Button type="button" variant="outline" class="min-h-11 w-full" @click="clearFiltersAndFocusSearch">
-            清除筛选并显示当前节点
-          </Button>
+          <div v-if="!nodes.length" class="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+            尚无节点。展开上方“接入节点”生成注册令牌并安装 Agent 后，节点会出现在这里。
+          </div>
+          <div v-else-if="!filteredNodes.length" class="space-y-2 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+            <p>
+              没有符合当前搜索或筛选条件的节点。
+            </p>
+            <Button type="button" variant="outline" class="min-h-10" @click="clearFiltersAndFocusSearch">
+              重置筛选
+            </Button>
+          </div>
+          <ul
+            v-else
+            ref="nodeListEl"
+            aria-label="可管理节点"
+            class="divide-y divide-border/60 rounded-lg border border-border/70"
+            :class="isDesktop ? 'max-h-[70vh] overflow-y-auto' : ''"
+          >
+            <li v-for="node in filteredNodes" :key="node.id">
+              <button
+                :ref="el => setNodeButtonRef(node.id, el)"
+                type="button"
+                :disabled="busy"
+                :aria-current="selected?.id === node.id ? 'true' : undefined"
+                :data-last-active="!selected && lastInteractedNodeId === node.id ? 'true' : undefined"
+                class="flex min-h-11 w-full flex-col items-start gap-1 px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                :class="isNodeHighlighted(node.id)
+                  ? 'border-l-2 border-l-emerald-700 bg-emerald-500/10 text-foreground dark:border-l-emerald-400 dark:bg-emerald-500/15'
+                  : 'border-l-2 border-l-transparent bg-transparent hover:bg-accent/60'"
+                @click="choose(node.id, $event)"
+              >
+                <div class="flex w-full items-center justify-between gap-2">
+                  <span class="truncate text-sm font-medium">{{ node.name }}</span>
+                  <span v-if="node.hidden" class="shrink-0 text-xs text-muted-foreground">已隐藏</span>
+                  <span v-else-if="node.region" class="shrink-0 text-xs text-muted-foreground">{{ node.region }}</span>
+                </div>
+                <div class="flex w-full flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground">
+                  <span class="truncate">
+                    {{ [node.group, node.traffic_source === 'provider' ? '服务商流量' : '本地流量'].filter(Boolean).join(' · ') }}
+                  </span>
+                  <span class="shrink-0 font-mono text-[11px]">{{ node.id.slice(0, 8) }}</span>
+                </div>
+                <div v-if="node.disabled || (selected?.id === node.id && hasUnsavedChanges) || (!selected && lastInteractedNodeId === node.id)" class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+                  <Badge v-if="node.disabled" variant="destructive">
+                    凭据已撤销
+                  </Badge>
+                  <Badge v-if="selected?.id === node.id && hasUnsavedChanges" variant="default">
+                    未保存
+                  </Badge>
+                  <Badge v-else-if="!selected && lastInteractedNodeId === node.id" variant="outline">
+                    上次查看
+                  </Badge>
+                </div>
+              </button>
+            </li>
+          </ul>
         </div>
+      </section>
 
-        <div v-if="!nodes.length" class="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-          尚无节点。展开上方“接入节点”生成注册令牌并安装 Agent 后，节点会出现在这里。
-        </div>
-        <div v-else-if="!filteredNodes.length" class="space-y-2 rounded-md border border-dashed p-4 text-sm text-muted-foreground">
-          <p>
-            没有符合当前搜索或筛选条件的节点。
-          </p>
-          <Button type="button" variant="outline" class="min-h-11" @click="clearFiltersAndFocusSearch">
-            重置筛选
-          </Button>
-        </div>
-        <ul v-else ref="nodeListEl" aria-label="可管理节点" class="space-y-1.5" :class="isDesktop ? 'max-h-[70vh] overflow-y-auto pr-1' : ''">
-          <li v-for="node in filteredNodes" :key="node.id">
-            <button
-              :ref="el => setNodeButtonRef(node.id, el)"
-              type="button"
-              :disabled="busy"
-              :aria-current="selected?.id === node.id ? 'true' : undefined"
-              :data-last-active="!selected && lastInteractedNodeId === node.id ? 'true' : undefined"
-              class="flex min-h-11 w-full flex-col items-start gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
-              :class="isNodeHighlighted(node.id) ? 'border-primary bg-primary/10 text-foreground' : 'border-border bg-background/60 hover:bg-accent'"
-              @click="choose(node.id, $event)"
-            >
-              <div class="flex w-full items-center justify-between gap-2">
-                <span class="truncate text-sm font-medium">{{ node.name }}</span>
-                <span class="shrink-0 font-mono text-xs text-muted-foreground">{{ node.id.slice(0, 8) }}</span>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                <span v-if="node.group">{{ node.group }}</span>
-                <span v-if="node.region">{{ node.region }}</span>
-                <Badge v-if="node.hidden" variant="secondary">
-                  已隐藏
-                </Badge>
-                <Badge v-if="node.disabled" variant="destructive">
-                  凭据已撤销
-                </Badge>
-                <Badge v-if="node.traffic_source === 'provider'" variant="outline">
-                  服务商流量
-                </Badge>
-                <Badge v-if="selected?.id === node.id && hasUnsavedChanges" variant="default">
-                  未保存
-                </Badge>
-                <Badge v-else-if="!selected && lastInteractedNodeId === node.id" variant="outline">
-                  上次查看
-                </Badge>
-              </div>
-            </button>
-          </li>
-        </ul>
-      </CardX>
-
-      <div v-if="showEditorPane" class="space-y-4">
-        <CardX v-if="disappearedNode" title="节点已被移除" content-class="space-y-4">
+      <div v-if="showEditorPane" class="min-w-0 space-y-4">
+        <section v-if="disappearedNode" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+          <h3 class="text-base font-semibold">
+            节点已被移除
+          </h3>
           <p role="alert" class="text-sm text-destructive">
             节点「{{ disappearedNode.name }}」（ID：{{ disappearedNode.id }}）在最新同步中已不存在，无法继续保存。为避免误改其他节点，已暂停自动切换编辑对象{{ hasUnsavedChanges ? '；下方已以只读方式完整保留您的未保存草稿供复制。' : '。' }}
           </p>
@@ -1379,9 +1633,12 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               {{ isDesktop ? '关闭提示并查看当前节点' : '返回节点列表' }}
             </Button>
           </div>
-        </CardX>
+        </section>
 
-        <CardX v-else-if="selection.mode === 'missing'" title="未找到该节点" content-class="space-y-4">
+        <section v-else-if="selection.mode === 'missing'" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+          <h3 class="text-base font-semibold">
+            未找到该节点
+          </h3>
           <p role="alert" class="text-sm text-destructive">
             未找到节点 ID「{{ missingRequestedId }}」，可能已被删除或链接无效。为避免误改其他节点，已暂停加载编辑表单。
           </p>
@@ -1390,225 +1647,503 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               返回节点列表
             </Button>
           </div>
-        </CardX>
+        </section>
 
-        <CardX v-else-if="selection.mode === 'empty'" title="节点配置" content-class="space-y-2">
+        <section v-else-if="selection.mode === 'empty'" class="space-y-2 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+          <h3 class="text-base font-semibold">
+            节点配置
+          </h3>
           <p class="text-sm text-muted-foreground">
             尚无已注册节点。请先在上方生成一次性注册令牌并安装 Agent。
           </p>
-        </CardX>
+        </section>
 
-        <CardX v-else-if="selection.mode === 'selected' && draft && selected" title="节点配置" content-class="space-y-5">
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
-            <div class="space-y-1">
-              <div v-if="!isDesktop" class="pb-1">
-                <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="requestBackToList">
-                  <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
-                  返回节点列表
+        <template v-else-if="selection.mode === 'selected' && draft && selected && summaryNode">
+          <section v-if="!showEditForm" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+            <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 px-4 py-4">
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h2 ref="editorHeadingRef" tabindex="-1" class="text-lg font-semibold outline-none">
+                    {{ summaryNode.name }}
+                  </h2>
+                  <Badge v-if="summaryNode.disabled" variant="destructive">
+                    凭据已撤销
+                  </Badge>
+                  <Badge v-else variant="secondary">
+                    凭据未撤销
+                  </Badge>
+                  <Badge v-if="summaryNode.hidden" variant="secondary">
+                    已隐藏
+                  </Badge>
+                  <span class="font-mono text-xs text-muted-foreground">{{ summaryNode.id.slice(0, 8) }}</span>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  {{ selectedSummarySubtitle }}
+                </p>
+              </div>
+              <Button type="button" class="min-h-11" :disabled="busy" @click="enterDesktopEdit">
+                编辑节点
+              </Button>
+            </div>
+
+            <div v-if="saveAlert || showSaveResync || saveSuccess" class="space-y-2 border-b border-border/70 px-4 py-3">
+              <div v-if="saveAlert || showSaveResync" class="flex flex-wrap items-center justify-between gap-2">
+                <p v-if="saveAlert" role="alert" class="text-sm text-destructive">
+                  {{ saveAlert }}
+                </p>
+                <Button v-if="showSaveResync" variant="outline" type="button" class="min-h-11 shrink-0" :disabled="busy" @click="resyncSave">
+                  重新同步
                 </Button>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <h2 ref="editorHeadingRef" tabindex="-1" class="text-lg font-semibold outline-none">
-                  {{ selected.name }}
-                </h2>
-                <span class="font-mono text-xs text-muted-foreground">{{ selected.id.slice(0, 8) }}</span>
-                <Badge v-if="selected.hidden" variant="secondary">
-                  已隐藏
-                </Badge>
-                <Badge v-if="selected.disabled" variant="destructive">
-                  凭据已撤销
-                </Badge>
-                <Badge v-if="selected.traffic_source === 'provider'" variant="outline">
-                  服务商流量
-                </Badge>
-              </div>
-              <p v-if="hasUnsavedChanges" role="status" class="text-sm text-muted-foreground">
-                有未保存修改；后台状态刷新不会覆盖未保存的节点输入。
+              <p v-if="saveSuccess" role="status" class="text-sm text-success">
+                {{ saveSuccess }}
               </p>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button variant="outline" type="button" class="min-h-11" :disabled="selected.hidden" @click="viewMonitor">
+
+            <dl class="divide-y divide-border/70 text-sm">
+              <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  监控可见性
+                </dt>
+                <dd class="font-medium text-foreground">
+                  {{ summaryNode.hidden ? '已隐藏（管理列表保留）' : '未隐藏' }}
+                </dd>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  小面板标签
+                </dt>
+                <dd v-if="selectedTagPreview.length" class="flex flex-wrap justify-end gap-1.5">
+                  <NodeTagBadge v-for="(tag, index) in selectedTagPreview" :key="index" :text="tag.text" :color="tag.color" />
+                </dd>
+                <dd v-else class="text-muted-foreground">
+                  未设置
+                </dd>
+              </div>
+              <div v-if="summaryNode.public_remark" class="flex flex-wrap items-start justify-between gap-3 px-4 py-3">
+                <dt class="shrink-0 text-muted-foreground">
+                  公开备注
+                </dt>
+                <dd class="max-w-lg whitespace-pre-line break-words text-right text-foreground">
+                  {{ summaryNode.public_remark }}
+                </dd>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  节点互测
+                </dt>
+                <dd class="font-medium text-foreground">
+                  {{ formatNodePeerProbeSummary(summaryNode) }}
+                </dd>
+              </div>
+              <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  流量来源
+                </dt>
+                <dd class="space-y-0.5 text-right">
+                  <p class="font-medium text-foreground">
+                    {{ summaryNode.traffic_source === 'provider' ? '服务商记录流量' : '本地网卡周期流量' }}
+                  </p>
+                  <p v-if="hasStaleDerivedTrafficDetails" class="text-xs text-muted-foreground">
+                    状态尚未重新同步；请点击上方“重新同步”获取新配置对应的服务端流量明细。
+                  </p>
+                  <p v-else class="text-xs text-muted-foreground">
+                    {{ trafficSelectionDetails(summaryNode.selected_traffic) }}
+                  </p>
+                </dd>
+              </div>
+              <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  本地周期额度
+                </dt>
+                <dd class="space-y-0.5 text-right">
+                  <p class="font-medium text-foreground">
+                    {{ formatNodeQuotaSummary(summaryNode) }}
+                  </p>
+                  <p v-if="summaryNode.traffic_source === 'provider'" class="text-xs text-muted-foreground">
+                    仅用于本地统计，不代表服务商额度或计费周期
+                  </p>
+                  <p v-if="hasStaleDerivedNextReset" class="text-xs text-muted-foreground">
+                    本地下次重置：待重新同步后由服务端计算
+                  </p>
+                  <p v-else-if="summaryNode.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground">
+                    本地下次重置：{{ utcTime(summaryNode.traffic_next_reset_unix_ms) }}
+                  </p>
+                </dd>
+              </div>
+              <div v-if="summaryNode.price > 0 || summaryNode.expired_at_unix_ms != null" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                <dt class="text-muted-foreground">
+                  费用与周期
+                </dt>
+                <dd class="font-medium text-foreground">
+                  {{ summaryNode.price }} {{ summaryNode.currency }} / {{ summaryNode.billing_cycle_days }} 天{{ summaryNode.auto_renewal ? ' · 自动续费' : '' }}
+                </dd>
+              </div>
+            </dl>
+
+            <div class="space-y-2 border-t border-border/70 px-4 py-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button variant="outline" type="button" class="min-h-11" :disabled="summaryNode.hidden" @click="viewMonitor">
+                    查看监控
+                  </Button>
+                  <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
+                </div>
+                <button
+                  type="button"
+                  class="inline-flex min-h-11 items-center rounded-md px-2 text-sm font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  :aria-expanded="dangerExpanded"
+                  aria-controls="node-danger-panel"
+                  @click="dangerExpanded = !dangerExpanded"
+                >
+                  {{ dangerExpanded ? '收起危险操作' : '危险操作…' }}
+                </button>
+              </div>
+              <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
+                此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
+              </p>
+            </div>
+          </section>
+
+          <div v-else class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <Button
+                v-if="!isDesktop"
+                type="button"
+                variant="ghost"
+                class="-ml-2 min-h-11 px-2 text-emerald-800 hover:text-emerald-900 dark:text-emerald-300 dark:hover:text-emerald-200"
+                :disabled="busy"
+                @click="requestBackToList"
+              >
+                <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
+                返回节点列表
+              </Button>
+              <Button
+                v-else
+                type="button"
+                variant="ghost"
+                class="-ml-2 min-h-11 px-2 text-emerald-800 hover:text-emerald-900 dark:text-emerald-300 dark:hover:text-emerald-200"
+                :disabled="busy"
+                @click="requestExitDesktopEdit($event)"
+              >
+                <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
+                返回摘要
+              </Button>
+              <Button variant="outline" type="button" class="min-h-11" :disabled="summaryNode.hidden" @click="viewMonitor">
                 查看监控
               </Button>
             </div>
-          </div>
 
-          <form id="node-edit-form" class="space-y-5" :aria-busy="busy" @submit.prevent="save">
-            <fieldset :disabled="busy" class="grid gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-3">
-              <legend class="px-1 font-medium">
-                显示与分组
-              </legend>
-              <label class="grid gap-2 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
-              <label class="grid gap-2 text-sm">地区代码<Input v-model="draft.region" class="h-11" placeholder="例如 SG" maxlength="16" /></label>
-              <label class="grid gap-2 text-sm">分组<Input v-model="draft.group" class="h-11" maxlength="128" /></label>
-              <label class="grid gap-2 text-sm">排序权重<Input v-model="draft.weight" class="h-11" type="number" min="-2147483648" max="2147483647" step="1" required /></label>
-              <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2"><input v-model="draft.hidden" type="checkbox" class="size-4 accent-primary">从监控视图隐藏（管理列表保留）</label>
-              <div class="grid gap-2 text-sm sm:col-span-2 lg:col-span-3">
-                <label for="node-tags">小面板标签</label>
-                <Input id="node-tags" v-model="draft.tags" class="h-11" placeholder="马来西亚<gray>;V4<green>;V6<green>;带宽1G<violet>" maxlength="512" aria-describedby="node-tags-help" />
-                <p id="node-tags-help" class="text-muted-foreground">
-                  可添加地区、线路、协议和带宽等信息；用分号分隔，颜色格式为 标签文字&lt;颜色英文名&gt;。也可以用下方按钮添加。
-                </p>
-                <div class="flex flex-wrap items-end gap-2">
-                  <label class="grid min-w-36 flex-1 gap-1">标签文字<Input v-model="newTagText" class="h-11" maxlength="40" placeholder="例如：带宽1G" @keydown.enter.prevent="addTag" /></label>
-                  <label class="grid gap-1">颜色
-                    <SelectControl v-model="newTagColor" aria-label="颜色" :disabled="busy" :options="tagColors" />
-                  </label>
-                  <Button type="button" variant="outline" class="min-h-11" @click="addTag">
-                    添加标签
-                  </Button>
-                </div>
-                <p v-if="tagError" role="alert" class="text-destructive">
-                  {{ tagError }}
-                </p>
-                <div v-if="tagPreview.length" class="flex flex-wrap gap-1.5 rounded-md border border-border/60 p-2" aria-label="标签预览">
-                  <NodeTagBadge v-for="(tag, index) in tagPreview" :key="index" :text="tag.text" :color="tag.color" />
+            <section class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h2 ref="editorHeadingRef" tabindex="-1" class="text-lg font-semibold outline-none">
+                    {{ summaryNode.name }}
+                  </h2>
+                  <Badge v-if="summaryNode.disabled" variant="destructive">
+                    凭据已撤销
+                  </Badge>
+                  <Badge v-else variant="secondary">
+                    凭据未撤销
+                  </Badge>
+                  <Badge v-if="summaryNode.hidden" variant="secondary">
+                    已隐藏
+                  </Badge>
+                  <span class="font-mono text-xs text-muted-foreground">{{ summaryNode.id.slice(0, 8) }}</span>
                 </div>
               </div>
-              <label class="grid gap-2 text-sm sm:col-span-2 lg:col-span-3">公开备注<textarea v-model="draft.public_remark" rows="3" maxlength="2048" class="rounded-md border border-input bg-background px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring" /></label>
-            </fieldset>
 
-            <fieldset :disabled="busy" class="grid gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-3">
-              <legend class="px-1 font-medium">
-                网络与互测
-              </legend>
-              <label class="grid gap-2 text-sm">公网 IPv4（可选）<Input v-model="draft.ipv4" class="h-11" maxlength="15" aria-describedby="node-ip-privacy" /></label>
-              <label class="grid gap-2 text-sm">公网 IPv6（可选）<Input v-model="draft.ipv6" class="h-11" maxlength="45" aria-describedby="node-ip-privacy" /></label>
-              <p id="node-ip-privacy" class="text-sm text-muted-foreground sm:col-span-2 lg:col-span-3">
-                登记地址用于节点互测，启用 IP 信息查询后也用于 LuminaPlus。探测 Agent 仅接收分配的地址，互测面板不显示地址。
-              </p>
-              <label class="grid gap-2 text-sm">节点互测协议
-                <SelectControl v-model="draft.peer_probe.kind" aria-label="节点互测协议" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'tcp', label: 'TCP 443' }, { value: 'icmp', label: 'ICMP Ping' }]" />
-              </label>
-              <label class="grid gap-2 text-sm">节点互测地址族
-                <SelectControl v-model="draft.peer_probe.family" aria-label="节点互测地址族" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'auto', label: '自动（优先 IPv4）' }, { value: 'ipv4', label: 'IPv4' }, { value: 'ipv6', label: 'IPv6' }]" />
-              </label>
-              <label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="draft.peer_probe.disabled" type="checkbox" class="size-4 accent-primary">停用此节点的入向互测</label>
-            </fieldset>
-
-            <fieldset :disabled="busy" class="grid gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-3">
-              <legend class="px-1 font-medium">
-                费用与到期
-              </legend>
-              <label class="grid gap-2 text-sm">每周期价格<Input v-model="draft.price" class="h-11" type="number" min="0" max="1000000000" step="0.01" required /></label>
-              <label class="grid gap-2 text-sm">币种（大写三字母）<Input v-model="draft.currency" class="h-11" placeholder="USD" pattern="[A-Z]{3}" minlength="3" maxlength="3" required /></label>
-              <label class="grid gap-2 text-sm">计费周期（天）<Input v-model="draft.billing_cycle_days" class="h-11" type="number" min="0" max="36500" step="1" required /></label>
-              <label class="grid gap-2 text-sm">到期时间（本地时间）<Input v-model="expires" class="h-11" type="datetime-local" /></label>
-              <label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="draft.auto_renewal" type="checkbox" class="size-4 accent-primary">自动续费标记</label>
-              <p class="text-sm text-muted-foreground sm:col-span-2 lg:col-span-3">
-                这些信息用于资产记录和提醒，Senlun 不会执行支付或扣款。
-              </p>
-            </fieldset>
-
-            <fieldset :disabled="busy" class="grid gap-4 rounded-lg border p-4 sm:grid-cols-3">
-              <legend class="px-1 font-medium">
-                流量周期
-              </legend>
-              <label class="grid gap-2 text-sm sm:col-span-3">卡片、列表及额度告警的数据来源
-                <SelectControl aria-label="流量数据来源" :model-value="draft.traffic_source ?? 'local'" :disabled="busy" :options="[{ value: 'local', label: '本地网卡周期流量' }, { value: 'provider', label: '服务商记录流量' }]" @update:model-value="draft.traffic_source = $event" />
-              </label>
-              <p class="text-sm text-muted-foreground sm:col-span-3">
-                保存后同时应用于此节点的流量显示与额度告警。服务商未配置、过期或失败时不会切回本地；下列额度、计数方式及重置日只用于本地统计。切换会结束旧来源的阈值评估，不发送恢复通知。
-              </p>
-              <p role="status" class="text-sm text-muted-foreground sm:col-span-3">
-                当前流量状态：{{ trafficSelectionDetails(selected.selected_traffic) }}
-              </p>
-              <label class="grid gap-2 text-sm">每周期额度（GiB；0 为不限）<Input v-model="quotaGiB" class="h-11" type="number" min="0" :max="Number.MAX_SAFE_INTEGER / 1024 ** 3" step="any" required /></label>
-              <label class="grid gap-2 text-sm">流量计数方式<SelectControl v-model="draft.traffic_limit_type" aria-label="流量计数方式" :disabled="busy" :options="[{ value: 'sum', label: '上传 + 下载' }, { value: 'max', label: '上传、下载中较大值' }, { value: 'min', label: '上传、下载中较小值' }, { value: 'up', label: '仅上传' }, { value: 'down', label: '仅下载' }]" /></label>
-              <label class="grid gap-2 text-sm">每月重置日（1–31，UTC）<Input v-model="draft.traffic_reset_day" class="h-11" type="number" min="1" max="31" step="1" required /></label>
-              <p class="text-sm text-muted-foreground sm:col-span-3">
-                按 UTC 00:00 重置；当月没有所选日期时，在该月最后一天重置。新日期立即生效，现有计数保留至下一个新日期。流量是近似统计，账单以服务商为准。
-              </p>
-              <p v-if="selected.traffic_next_reset_unix_ms != null" class="text-sm text-muted-foreground sm:col-span-3">
-                下次重置：{{ utcTime(selected.traffic_next_reset_unix_ms) }}
-              </p>
-            </fieldset>
-          </form>
-
-          <div class="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-4">
-            <h3 class="text-sm font-medium">
-              本周期本地流量校正
-            </h3>
-            <p class="text-sm text-muted-foreground">
-              仅调整当前本地统计周期的累计值，独立提交生效，不会覆盖上方尚未保存的节点配置修改。
-            </p>
-            <AdminTrafficCorrection :node="selected" :disabled="busy" :refresh="props.refresh" />
-          </div>
-
-          <div class="space-y-2 border-t pt-4">
-            <div class="flex flex-wrap items-center gap-2">
-              <Button form="node-edit-form" class="min-h-11" type="submit" :disabled="busy">
-                {{ saveBusy ? '正在处理…' : '保存节点' }}
-              </Button>
-              <Button v-if="showSaveResync" variant="outline" type="button" class="min-h-11" :disabled="busy" @click="resyncSave">
-                重新同步
-              </Button>
-            </div>
-            <p v-if="saveAlert" role="alert" class="text-sm text-destructive">
-              {{ saveAlert }}
-            </p>
-            <p v-if="saveSuccess" role="status" class="text-sm text-success">
-              {{ saveSuccess }}
-            </p>
-            <p v-if="selected.hidden" class="text-sm text-muted-foreground">
-              此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
-            </p>
-          </div>
-
-          <section aria-label="危险操作" class="space-y-3 rounded-lg border border-destructive/30 p-4">
-            <div class="space-y-1">
-              <h3 class="text-sm font-semibold text-destructive">
-                危险操作
-              </h3>
-              <p class="text-xs text-muted-foreground">
-                以下操作会立即影响节点「{{ selected.name }}」的凭据、周期统计或节点数据，执行前需二次确认。
-              </p>
-              <div v-if="selected.disabled" class="space-y-2 text-xs text-muted-foreground">
-                <p>
-                  {{ revokedGuidanceText }}
-                </p>
-                <Button v-if="!isDesktop && !enrollExpanded" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openEnrollFromEditor">
-                  打开接入节点面板
-                </Button>
-              </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                v-for="item in dangerActionsList"
-                :key="item.action"
-                variant="outline"
-                type="button"
-                class="min-h-11"
-                :disabled="isDangerActionDisabled(item.action)"
-                :class="item.action === 'delete' ? 'border-destructive/40 text-destructive hover:bg-destructive/10' : ''"
-                @click="openConfirm(item.action)"
+              <form
+                id="node-edit-form"
+                class="divide-y divide-border/70"
+                :aria-busy="busy"
+                @invalid.capture="advancedExpanded = true"
+                @submit.prevent="save"
               >
-                {{ item.label }}
-              </Button>
-            </div>
-            <div v-if="confirmTarget === null && selectedNodePendingDangers.length" class="space-y-2">
-              <div v-for="entry in selectedNodePendingDangers" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 p-3">
-                <p role="alert" class="text-sm text-destructive">
-                  {{ formatPendingAlert(entry.message, entry.resyncError) }}
+                <fieldset :disabled="busy" class="m-0 space-y-4 border-0 p-4">
+                  <legend class="sr-only">
+                    显示与分组
+                  </legend>
+                  <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    <label class="grid gap-1.5 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
+                    <label class="grid gap-1.5 text-sm">地区代码<Input v-model="draft.region" class="h-11" placeholder="例如 SG" maxlength="16" /></label>
+                    <label class="grid gap-1.5 text-sm">分组<Input v-model="draft.group" class="h-11" maxlength="128" /></label>
+                    <label class="grid gap-1.5 text-sm">排序权重<Input v-model="draft.weight" class="h-11" type="number" min="-2147483648" max="2147483647" step="1" required /></label>
+                    <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2">
+                      <input v-model="draft.hidden" type="checkbox" class="size-4 accent-primary">
+                      从监控视图隐藏（管理列表保留）
+                    </label>
+                  </div>
+
+                  <div class="space-y-2 border-t border-border/60 pt-4 text-sm">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <label for="node-tags" class="font-medium">小面板标签</label>
+                      <button
+                        v-if="!isDesktop"
+                        type="button"
+                        class="inline-flex min-h-9 items-center text-xs font-medium text-emerald-800 underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
+                        :aria-expanded="tagsEditorExpanded"
+                        aria-controls="node-tags-editor"
+                        @click="tagsEditorExpanded = !tagsEditorExpanded"
+                      >
+                        {{ tagsEditorExpanded ? '收起标签编辑' : '编辑标签' }}
+                      </button>
+                    </div>
+                    <div v-if="tagPreview.length" class="flex flex-wrap gap-1.5" aria-label="标签预览">
+                      <NodeTagBadge v-for="(tag, index) in tagPreview" :key="index" :text="tag.text" :color="tag.color" />
+                    </div>
+                    <p v-else-if="!isDesktop && !tagsEditorExpanded" class="text-xs text-muted-foreground">
+                      未设置标签
+                    </p>
+                    <div v-show="isDesktop || tagsEditorExpanded" id="node-tags-editor" class="space-y-2.5 pt-1">
+                      <Input id="node-tags" v-model="draft.tags" class="h-11" placeholder="马来西亚<gray>;V4<green>;V6<green>;带宽1G<violet>" maxlength="512" aria-describedby="node-tags-help" />
+                      <p id="node-tags-help" class="text-xs text-muted-foreground">
+                        可添加地区、线路、协议和带宽等信息；用分号分隔，颜色格式为 标签文字&lt;颜色英文名&gt;。也可以用下方按钮添加。
+                      </p>
+                      <div class="flex flex-wrap items-end gap-2">
+                        <label class="grid min-w-36 flex-1 gap-1">标签文字<Input v-model="newTagText" class="h-11" maxlength="40" placeholder="例如：带宽1G" @keydown.enter.prevent="addTag" /></label>
+                        <label class="grid gap-1">颜色
+                          <SelectControl v-model="newTagColor" aria-label="颜色" :disabled="busy" :options="tagColors" />
+                        </label>
+                        <Button type="button" variant="outline" class="min-h-11" @click="addTag">
+                          添加标签
+                        </Button>
+                      </div>
+                      <p v-if="tagError" role="alert" class="text-destructive">
+                        {{ tagError }}
+                      </p>
+                    </div>
+                  </div>
+
+                  <label class="grid gap-1.5 border-t border-border/60 pt-4 text-sm">
+                    公开备注
+                    <textarea v-model="draft.public_remark" rows="3" maxlength="2048" class="rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+                  </label>
+                </fieldset>
+
+                <div v-if="!isDesktop" class="p-0">
+                  <button
+                    type="button"
+                    class="flex min-h-12 w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    :aria-expanded="advancedExpanded"
+                    aria-controls="node-advanced-panel"
+                    @click="advancedExpanded = !advancedExpanded"
+                  >
+                    <span class="flex items-center gap-2 text-sm font-medium">
+                      <Icon
+                        icon="lucide:chevron-down"
+                        class="size-4 text-muted-foreground transition-transform"
+                        :class="advancedExpanded ? 'rotate-0' : '-rotate-90'"
+                        aria-hidden="true"
+                      />
+                      高级配置
+                    </span>
+                    <span class="text-xs text-muted-foreground">公网 IP · 互测 · 费用 · 流量校正</span>
+                  </button>
+                </div>
+
+                <div v-show="isDesktop || advancedExpanded" id="node-advanced-panel" class="divide-y divide-border/70">
+                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                    <legend class="sr-only">
+                      网络与互测
+                    </legend>
+                    <h3 class="text-sm font-semibold">
+                      网络与互测
+                    </h3>
+                    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      <label class="grid gap-1.5 text-sm">公网 IPv4（可选）<Input v-model="draft.ipv4" class="h-11" maxlength="15" aria-describedby="node-ip-privacy" /></label>
+                      <label class="grid gap-1.5 text-sm">公网 IPv6（可选）<Input v-model="draft.ipv6" class="h-11" maxlength="45" aria-describedby="node-ip-privacy" /></label>
+                      <p id="node-ip-privacy" class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
+                        登记地址用于节点互测，启用 IP 信息查询后也用于 Net.Coffee。探测 Agent 仅接收分配的地址，互测面板不显示地址。
+                      </p>
+                      <label class="grid gap-1.5 text-sm">节点互测协议
+                        <SelectControl v-model="draft.peer_probe.kind" aria-label="节点互测协议" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'tcp', label: 'TCP 443' }, { value: 'icmp', label: 'ICMP Ping' }]" />
+                      </label>
+                      <label class="grid gap-1.5 text-sm">节点互测地址族
+                        <SelectControl v-model="draft.peer_probe.family" aria-label="节点互测地址族" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'auto', label: '自动（优先 IPv4）' }, { value: 'ipv4', label: 'IPv4' }, { value: 'ipv6', label: 'IPv6' }]" />
+                      </label>
+                      <label class="flex min-h-11 items-center gap-2 text-sm">
+                        <input v-model="draft.peer_probe.disabled" type="checkbox" class="size-4 accent-primary">
+                        停用此节点的入向互测
+                      </label>
+                    </div>
+                  </fieldset>
+
+                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                    <legend class="sr-only">
+                      费用与到期
+                    </legend>
+                    <h3 class="text-sm font-semibold">
+                      费用与到期
+                    </h3>
+                    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      <label class="grid gap-1.5 text-sm">每周期价格<Input v-model="draft.price" class="h-11" type="number" min="0" max="1000000000" step="0.01" required /></label>
+                      <label class="grid gap-1.5 text-sm">币种（大写三字母）<Input v-model="draft.currency" class="h-11" placeholder="USD" pattern="[A-Z]{3}" minlength="3" maxlength="3" required /></label>
+                      <label class="grid gap-1.5 text-sm">计费周期（天）<Input v-model="draft.billing_cycle_days" class="h-11" type="number" min="0" max="36500" step="1" required /></label>
+                      <label class="grid gap-1.5 text-sm">到期时间（本地时间）<Input v-model="expires" class="h-11" type="datetime-local" /></label>
+                      <label class="flex min-h-11 items-center gap-2 text-sm">
+                        <input v-model="draft.auto_renewal" type="checkbox" class="size-4 accent-primary">
+                        自动续费标记
+                      </label>
+                      <p class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
+                        这些信息用于资产记录和提醒，Senlun 不会执行支付或扣款。
+                      </p>
+                    </div>
+                  </fieldset>
+
+                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                    <legend class="sr-only">
+                      流量周期
+                    </legend>
+                    <h3 class="text-sm font-semibold">
+                      流量周期
+                    </h3>
+                    <div class="grid gap-4 sm:grid-cols-3">
+                      <label class="grid gap-1.5 text-sm sm:col-span-3">卡片、列表及额度告警的数据来源
+                        <SelectControl aria-label="流量数据来源" :model-value="draft.traffic_source ?? 'local'" :disabled="busy" :options="[{ value: 'local', label: '本地网卡周期流量' }, { value: 'provider', label: '服务商记录流量' }]" @update:model-value="draft.traffic_source = $event" />
+                      </label>
+                      <p class="text-xs text-muted-foreground sm:col-span-3">
+                        保存后同时应用于此节点的流量显示与额度告警。服务商未配置、过期或失败时不会切回本地；下列额度、计数方式及重置日只用于本地统计。切换会结束旧来源的阈值评估，不发送恢复通知。
+                      </p>
+                      <p role="status" class="text-xs text-muted-foreground sm:col-span-3">
+                        <template v-if="hasStaleDerivedTrafficDetails">
+                          当前流量状态：尚未重新同步；请点击“重新同步”获取新配置对应的服务端明细。
+                        </template>
+                        <template v-else>
+                          当前流量状态：{{ trafficSelectionDetails(selected.selected_traffic) }}
+                        </template>
+                      </p>
+                      <label class="grid gap-1.5 text-sm">每周期额度（GiB；0 为不限）<Input v-model="quotaGiB" class="h-11" type="number" min="0" :max="Number.MAX_SAFE_INTEGER / 1024 ** 3" step="any" required /></label>
+                      <label class="grid gap-1.5 text-sm">流量计数方式<SelectControl v-model="draft.traffic_limit_type" aria-label="流量计数方式" :disabled="busy" :options="[{ value: 'sum', label: '上传 + 下载' }, { value: 'max', label: '上传、下载中较大值' }, { value: 'min', label: '上传、下载中较小值' }, { value: 'up', label: '仅上传' }, { value: 'down', label: '仅下载' }]" /></label>
+                      <label class="grid gap-1.5 text-sm">每月重置日（1–31，UTC）<Input v-model="draft.traffic_reset_day" class="h-11" type="number" min="1" max="31" step="1" required /></label>
+                      <p class="text-xs text-muted-foreground sm:col-span-3">
+                        按 UTC 00:00 重置；当月没有所选日期时，在该月最后一天重置。新日期立即生效，现有计数保留至下一个新日期。流量是近似统计，账单以服务商为准。
+                      </p>
+                      <p v-if="hasStaleDerivedNextReset" class="text-xs text-muted-foreground sm:col-span-3">
+                        下次重置：待重新同步后由服务端计算
+                      </p>
+                      <p v-else-if="selected.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground sm:col-span-3">
+                        下次重置：{{ utcTime(selected.traffic_next_reset_unix_ms) }}
+                      </p>
+                    </div>
+                  </fieldset>
+
+                  <div class="space-y-2 p-4">
+                    <h3 class="text-sm font-semibold">
+                      本周期本地流量校正
+                    </h3>
+                    <p class="text-xs text-muted-foreground">
+                      仅调整当前本地统计周期的累计值，独立提交生效，不会覆盖上方尚未保存的节点配置修改。
+                    </p>
+                    <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
+                  </div>
+                </div>
+              </form>
+
+              <div class="space-y-2 border-t border-border/70 px-4 py-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <p v-if="hasUnsavedChanges" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+                      <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+                      有未保存修改；后台状态刷新不会覆盖未保存的节点输入。
+                    </p>
+                    <p v-else class="text-xs text-muted-foreground">
+                      修改节点字段后点击保存生效。
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Button v-if="showSaveResync" variant="outline" type="button" class="min-h-11" :disabled="busy" @click="resyncSave">
+                      重新同步
+                    </Button>
+                    <Button form="node-edit-form" class="min-h-11" type="submit" :disabled="busy">
+                      {{ saveBusy ? '正在处理…' : '保存节点' }}
+                    </Button>
+                  </div>
+                </div>
+                <p v-if="saveAlert" role="alert" class="text-sm text-destructive">
+                  {{ saveAlert }}
                 </p>
-                <Button v-if="entry.verifiable" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDanger(entry)">
-                  重新同步
-                </Button>
-                <template v-else>
-                  <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDanger(entry)">
-                    刷新管理状态
-                  </Button>
-                  <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="unlockUncertainDanger(entry.key)">
-                    我已核对状态，解除锁定
-                  </Button>
-                </template>
+                <p v-if="saveSuccess" role="status" class="text-sm text-success">
+                  {{ saveSuccess }}
+                </p>
+                <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
+                  此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
+                </p>
               </div>
-            </div>
-            <p v-if="confirmTarget === null && !pageStatusNotice && dangerSuccess" role="status" class="text-sm text-success">
-              {{ dangerSuccess }}
-            </p>
-          </section>
-        </CardX>
+            </section>
+          </div>
+
+          <div v-show="showEditForm || dangerExpanded" class="rounded-xl border border-destructive/30 bg-card shadow-2xs">
+            <button
+              type="button"
+              class="flex min-h-12 w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-destructive/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              :aria-expanded="dangerExpanded"
+              aria-controls="node-danger-panel"
+              @click="dangerExpanded = !dangerExpanded"
+            >
+              <span class="flex items-center gap-2 text-sm font-semibold text-destructive">
+                <Icon
+                  icon="lucide:chevron-down"
+                  class="size-4 transition-transform"
+                  :class="dangerExpanded ? 'rotate-0' : '-rotate-90'"
+                  aria-hidden="true"
+                />
+                危险操作
+              </span>
+              <span class="text-xs text-muted-foreground">均需二次确认</span>
+            </button>
+            <section v-show="dangerExpanded" id="node-danger-panel" aria-label="危险操作" class="space-y-3 border-t border-destructive/20 p-4">
+              <div class="space-y-1">
+                <p class="text-xs text-muted-foreground">
+                  以下操作会立即影响节点「{{ selected.name }}」的凭据、周期统计或节点数据，执行前需二次确认。
+                </p>
+                <div v-if="selected.disabled" class="space-y-2 text-xs text-muted-foreground">
+                  <p>
+                    {{ revokedGuidanceText }}
+                  </p>
+                  <Button v-if="!isDesktop && !enrollExpanded" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openEnrollFromEditor">
+                    打开接入节点面板
+                  </Button>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <Button
+                  v-for="item in dangerActionsList"
+                  :key="item.action"
+                  variant="outline"
+                  type="button"
+                  class="min-h-11"
+                  :disabled="isDangerActionDisabled(item.action)"
+                  :class="item.action === 'delete' ? 'border-destructive/40 text-destructive hover:bg-destructive/10' : ''"
+                  @click="openConfirm(item.action)"
+                >
+                  {{ item.label }}
+                </Button>
+              </div>
+              <div v-if="confirmTarget === null && selectedNodePendingDangers.length" class="space-y-2">
+                <div v-for="entry in selectedNodePendingDangers" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 p-3">
+                  <p role="alert" class="text-sm text-destructive">
+                    {{ formatPendingAlert(entry.message, entry.resyncError) }}
+                  </p>
+                  <Button v-if="entry.verifiable" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDanger(entry)">
+                    重新同步
+                  </Button>
+                  <template v-else>
+                    <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDanger(entry)">
+                      刷新管理状态
+                    </Button>
+                    <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="unlockUncertainDanger(entry.key)">
+                      我已核对状态，解除锁定
+                    </Button>
+                  </template>
+                </div>
+              </div>
+              <p v-if="confirmTarget === null && !pageStatusNotice && dangerSuccess" role="status" class="text-sm text-success">
+                {{ dangerSuccess }}
+              </p>
+            </section>
+          </div>
+        </template>
       </div>
     </div>
 

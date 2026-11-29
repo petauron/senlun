@@ -92,7 +92,7 @@ test('node management supports searchable/filterable workflows, context restorat
   })
 
   await page.goto('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
 
   // Enrollment panel exists in DOM for aria-controls and starts hidden when nodes exist.
   const enrollToggle = page.getByRole('button', { name: '展开接入节点' })
@@ -102,11 +102,13 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.getByRole('button', { name: '生成一次性注册令牌' })).toBeHidden()
 
   const searchInput = page.getByLabel('搜索节点')
-  const filterGroup = page.getByRole('group', { name: '按节点状态筛选' })
-  await expect(filterGroup.getByRole('button', { name: '全部', exact: true })).toBeVisible()
-  await expect(filterGroup.getByRole('button', { name: '已隐藏', exact: true })).toBeVisible()
-  await expect(filterGroup.getByRole('button', { name: '凭据已撤销', exact: true })).toBeVisible()
-  await expect(filterGroup.getByRole('button', { name: '服务商流量', exact: true })).toBeVisible()
+  const statusFilter = page.getByRole('combobox', { name: '节点状态', exact: true })
+  await statusFilter.click()
+  await expect(page.getByRole('option', { name: '全部', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: '已隐藏', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: '凭据已撤销', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: '服务商流量', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
 
   // Clearing search must return focus to the search input instead of dropping focus to body.
   await searchInput.fill('cc7788')
@@ -118,12 +120,19 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(searchInput).toBeFocused()
 
   if (isDesktop) {
+    // Desktop starts in status-first summary mode before entering edit on demand.
+    await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
+    await expect(page.getByText('凭据未撤销', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: '保存节点' })).toHaveCount(0)
+    await page.getByRole('button', { name: '编辑节点' }).click()
+
     // Desktop: filtering out the currently edited node must NOT implicitly switch editor or discard dirty input.
     const remarkInput = page.getByLabel('公开备注')
     await expect(remarkInput).toHaveValue('Primary Singapore edge')
     await remarkInput.fill('Dirty SG remark preserved across filter')
 
-    await filterGroup.getByRole('button', { name: '已隐藏', exact: true }).click()
+    await statusFilter.click()
+    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
     await expect(list.getByRole('button', { name: /Beta JP/ })).toBeVisible()
     await expect(list.getByRole('button', { name: /Alpha SG/ })).toHaveCount(0)
     await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
@@ -151,7 +160,8 @@ test('node management supports searchable/filterable workflows, context restorat
     await expect(page.getByRole('status').filter({ hasText: '已重新同步最新状态' })).toBeVisible()
 
     // Viewing monitor (/instance/:id) and navigating back restores search, filter, and selected non-first node context.
-    await filterGroup.getByRole('button', { name: '服务商流量', exact: true }).click()
+    await statusFilter.click()
+    await page.getByRole('option', { name: '服务商流量', exact: true }).click()
     await searchInput.fill('Scroll Node 12')
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
@@ -160,7 +170,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.goBack()
     await expect(page).toHaveURL(/section=nodes&node=dd000021-/)
     await expect(searchInput).toHaveValue('Scroll Node 12')
-    await expect(filterGroup.getByRole('button', { name: '服务商流量', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(statusFilter).toContainText('服务商流量')
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '清空', exact: true }).click()
     await list.getByRole('button', { name: /Alpha SG/ }).click()
@@ -172,9 +182,9 @@ test('node management supports searchable/filterable workflows, context restorat
     const listOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     expect(listOverflow).toBeLessThanOrEqual(0)
 
-    const providerFilter = filterGroup.getByRole('button', { name: '服务商流量', exact: true })
-    await providerFilter.click()
-    await expect(providerFilter).toHaveAttribute('aria-pressed', 'true')
+    await statusFilter.click()
+    await page.getByRole('option', { name: '服务商流量', exact: true }).click()
+    await expect(statusFilter).toContainText('服务商流量')
     await searchInput.fill('Scroll Node')
     await expect(list.getByRole('button')).toHaveCount(14)
 
@@ -187,6 +197,11 @@ test('node management supports searchable/filterable workflows, context restorat
     await targetButton.click()
     await expect(page).toHaveURL(/section=nodes&node=dd000021-/)
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
+    const advancedToggle = page.getByRole('button', { name: /高级配置/ })
+    await expect(advancedToggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(page.getByRole('button', { name: '校正本周期本地流量' })).toBeHidden()
+    await advancedToggle.click()
+    await expect(advancedToggle).toHaveAttribute('aria-expanded', 'true')
     await expect(page.getByRole('button', { name: '校正本周期本地流量' })).toBeVisible()
     const editorOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     expect(editorOverflow).toBeLessThanOrEqual(0)
@@ -219,7 +234,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await backButton.click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(providerFilter).toHaveAttribute('aria-pressed', 'true')
+    await expect(statusFilter).toContainText('服务商流量')
     await expect(page.getByRole('status').filter({ hasText: '已保存节点「Scroll Node 12」' })).toBeVisible()
     const returnedButton = list.getByRole('button', { name: /Scroll Node 12/ })
     await expect(returnedButton).toBeFocused()
@@ -240,12 +255,13 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.getByRole('button', { name: '返回节点列表' }).click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(providerFilter).toHaveAttribute('aria-pressed', 'true')
+    await expect(statusFilter).toContainText('服务商流量')
     await expect(list.getByRole('button', { name: /Scroll Node 12/ })).toBeFocused()
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
   }
 
-  // Danger section has aligned >=44px controls and concrete confirmation verbs with target node name.
+  // Danger section starts collapsed and expands to show aligned >=44px controls and concrete confirmation verbs with target node name.
+  await page.getByRole('button', { name: /危险操作/ }).click()
   const dangerSection = page.getByRole('region', { name: '危险操作' })
   const dangerButtons = dangerSection.getByRole('button')
   await expect(dangerButtons).toHaveCount(4)
@@ -268,7 +284,7 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('dirty default desktop edit survives viewport narrowing across 1024px and slow GET removal preserves draft without switching target', async ({ page }) => {
+test('dirty default desktop edit survives viewport narrowing across 1000px and slow GET removal preserves draft without switching target', async ({ page }) => {
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -313,11 +329,12 @@ test('dirty default desktop edit survives viewport narrowing across 1024px and s
   await page.setViewportSize({ width: 1280, height: 800 })
   try {
     await page.goto('/admin?section=nodes')
-    const remarkInput = page.getByLabel('公开备注')
     await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: '编辑节点' }).click()
+    const remarkInput = page.getByLabel('公开备注')
     await remarkInput.fill('Dirty before viewport resize')
 
-    // Narrowing viewport across 1024px must keep Alpha SG selected and preserve dirty draft under guard.
+    // Narrowing viewport across 1000px must keep Alpha SG selected and preserve dirty draft under guard.
     await page.setViewportSize({ width: 412, height: 915 })
     await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
     await expect(remarkInput).toHaveValue('Dirty before viewport resize')
@@ -345,6 +362,7 @@ test('dirty default desktop edit survives viewport narrowing across 1024px and s
     await page.getByLabel('每周期价格').fill('88.5')
     await page.getByLabel('每周期额度（GiB；0 为不限）').fill('512')
     await page.getByLabel('标签文字').fill('PendingTag10G')
+    await page.getByRole('button', { name: /危险操作/ }).click()
     await page.getByRole('button', { name: '删除节点' }).click()
     const deleteDialog = page.getByRole('dialog', { name: '删除节点' })
     await expect(deleteDialog).toContainText('Alpha SG')
@@ -386,7 +404,7 @@ test('dirty default desktop edit survives viewport narrowing across 1024px and s
     await page.getByRole('list', { name: '可管理节点' }).getByRole('button', { name: /Beta JP/ }).click()
     await expect(discardDialog).toHaveCount(0)
     await expect(page.getByRole('heading', { name: 'Beta JP', exact: true })).toBeVisible()
-    await expect(page.getByLabel('公开备注')).toHaveValue('Hidden Tokyo staging')
+    await expect(page.getByText('Hidden Tokyo staging')).toBeVisible()
   }
   finally {
     if (originalViewport)
@@ -426,11 +444,12 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
     })
   })
 
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
 
   // Revoked node disables rotate & revoke, scopes guidance to danger region, and offers direct enroll access on mobile.
   await page.goto('/admin?section=nodes&node=cc778899-0000-0000-0000-000000000003')
   await expect(page.getByRole('heading', { name: 'Gamma US', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /危险操作/ }).click()
   const dangerRegion = page.getByRole('region', { name: '危险操作' })
   await expect(dangerRegion.getByRole('button', { name: '轮换 Agent 凭据' })).toBeDisabled()
   await expect(dangerRegion.getByRole('button', { name: '撤销 Agent 凭据' })).toBeDisabled()
@@ -446,6 +465,7 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
   if (!isDesktop)
     await page.getByRole('list', { name: '可管理节点' }).getByRole('button', { name: /Alpha SG/ }).click()
   await expect(page.getByRole('heading', { name: 'Alpha SG', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /危险操作/ }).click()
   await page.getByRole('button', { name: '删除节点' }).click()
   const deleteDialog = page.getByRole('dialog', { name: '删除节点' })
   await deleteDialog.getByRole('button', { name: '确认删除节点' }).click()
@@ -522,6 +542,8 @@ test('401 session expiry while saving a dirty node exits cleanly to login withou
   }))
 
   await page.goto('/admin?section=nodes&node=aa112233-0000-0000-0000-000000000001')
+  if (await page.evaluate(() => innerWidth >= 1000))
+    await page.getByRole('button', { name: '编辑节点' }).click()
   await page.getByLabel('公开备注').fill('Dirty before 401 expiry')
   await page.getByRole('button', { name: '保存节点' }).click()
   await expect(page).toHaveURL(/\/login\?redirect=/)

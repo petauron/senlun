@@ -2,6 +2,7 @@
 import type { RouteLocationNormalized } from 'vue-router'
 import type { ActiveSectionDraft } from '@/composables/useAdminDraftGuard'
 import type { AdminState, SiteSettings } from '@/utils/admin'
+import { Icon } from '@iconify/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AccountSecurity from '@/components/admin/AccountSecurity.vue'
@@ -11,7 +12,6 @@ import AdminProbes from '@/components/admin/AdminProbes.vue'
 import AdminThemes from '@/components/admin/AdminThemes.vue'
 import AdminTrafficSources from '@/components/admin/AdminTrafficSources.vue'
 import { Button } from '@/components/ui/button'
-import { CardX } from '@/components/ui/card-x'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -361,28 +361,55 @@ async function logout(): Promise<void> {
 </script>
 
 <template>
-  <div class="space-y-4 px-4 pb-8">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-semibold">
-          管理 Senlun
-        </h1><p class="text-sm text-muted-foreground">
-          {{ auth.status?.username }}
-        </p>
-      </div><div class="flex gap-2">
-        <Button variant="outline" :disabled="topRefreshDisabled" @click="requestTopRefresh">
-          {{ loading ? '正在刷新…' : '刷新' }}
-        </Button><Button variant="outline" :disabled="logoutBusy" @click="logout">
-          退出登录
-        </Button>
+  <div class="space-y-5 px-4 pb-8">
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 items-baseline gap-2">
+          <h1 class="text-base font-semibold tracking-tight text-foreground">
+            管理 Senlun
+          </h1>
+          <p v-if="auth.status?.username" class="truncate text-xs text-muted-foreground">
+            {{ auth.status.username }}
+          </p>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="sm"
+            class="min-h-11 px-2.5 text-muted-foreground hover:text-foreground sm:min-h-9"
+            :disabled="topRefreshDisabled"
+            @click="requestTopRefresh"
+          >
+            {{ loading ? '正在刷新…' : '刷新' }}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            class="min-h-11 px-2.5 text-muted-foreground hover:text-foreground sm:min-h-9"
+            :disabled="logoutBusy"
+            @click="logout"
+          >
+            退出登录
+          </Button>
+        </div>
       </div>
+      <nav aria-label="管理页面" class="flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-border/80 pb-2 sm:gap-x-5 sm:gap-y-0 sm:pb-0">
+        <RouterLink
+          v-for="item in sections"
+          :key="item.id"
+          :to="{ name: 'admin', query: { section: item.id } }"
+          :aria-current="section === item.id ? 'page' : undefined"
+          class="inline-flex min-h-10 items-center rounded-md px-2.5 text-sm whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:-mb-px sm:min-h-11 sm:rounded-none sm:border-b-2 sm:px-0.5"
+          :class="section === item.id
+            ? 'bg-emerald-500/12 font-semibold text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300 sm:border-emerald-700 sm:bg-transparent dark:sm:border-emerald-400 dark:sm:bg-transparent'
+            : 'text-muted-foreground hover:text-foreground sm:border-transparent'"
+        >
+          {{ item.label }}
+        </RouterLink>
+      </nav>
     </div>
-    <nav aria-label="管理页面" class="flex flex-wrap gap-2">
-      <RouterLink v-for="item in sections" :key="item.id" :to="{ name: 'admin', query: { section: item.id } }" :aria-current="section === item.id ? 'page' : undefined" class="inline-flex min-h-11 items-center rounded-md px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring" :class="section === item.id ? 'bg-primary text-primary-foreground' : 'bg-background/60 hover:bg-accent'">
-        {{ item.label }}
-      </RouterLink>
-    </nav>
-    <p v-if="loadError" role="alert" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive">
+
+    <p v-if="loadError" role="alert" class="rounded-lg border border-destructive/40 bg-card p-3 text-sm text-destructive">
       {{ loadError }}
     </p>
     <p v-if="logoutError" role="alert" class="text-sm text-destructive">
@@ -398,107 +425,204 @@ async function logout(): Promise<void> {
       <AdminAlerts v-else-if="section === 'alerts'" :nodes="state.nodes" :channels="state.channels" :rules="state.alert_rules" :incidents="state.incidents" :failures="state.notification_failures" :refresh="() => refresh(false, false)" @channel-deleted="handleChannelDeleted" @rule-deleted="handleAlertRuleDeleted" />
       <AccountSecurity v-else-if="section === 'security'" />
       <AdminThemes v-else-if="section === 'themes'" />
-      <CardX v-else title="站点设置" content-class="space-y-4">
-        <p v-if="hasUnsavedSettings" role="status" class="text-sm text-muted-foreground">
-          有未保存修改；离开或主动刷新前会提示确认。
-        </p>
-        <form class="max-w-xl space-y-4" :aria-busy="settingsBusy" @submit.prevent="saveSettings">
-          <fieldset :disabled="settingsBusy" class="space-y-4">
-            <label class="grid gap-2 text-sm">站点名称<Input v-model="settings.site_name" required maxlength="128" /></label>
-            <label class="grid gap-2 text-sm">Agent 上报间隔（秒）<Input v-model="settings.agent_interval_seconds" type="number" min="1" max="300" step="1" required /></label>
-            <label class="grid gap-2 text-sm">节点互测间隔（秒）<Input v-model="settings.peer_probe_interval_seconds" type="number" min="5" max="300" step="1" required /></label>
-            <label class="grid gap-2 text-sm">首页头部展示模式
-              <SelectControl v-model="settings.earth_view_mode" aria-label="首页头部展示模式" :disabled="settingsBusy" :options="[{ value: 'maps', label: '平面地图' }, { value: 'cards', label: '仅汇总卡片' }, { value: 'hide', label: '隐藏头部' }]" />
-            </label>
-            <div class="space-y-3">
-              <div class="space-y-1.5 rounded-md border p-3">
-                <label class="flex min-h-11 items-center gap-2 text-sm">
-                  <input
-                    v-model="settings.private_site"
-                    type="checkbox"
-                    class="size-4 accent-primary"
-                    aria-describedby="private-site-privacy"
-                  >
-                  私有站点：登录后才能查看监控数据
-                </label>
-                <p id="private-site-privacy" class="pl-6 text-sm text-muted-foreground">
-                  关闭私有站点后，未隐藏节点的监控数据对访客公开。
-                </p>
-              </div>
-              <div class="space-y-1.5 rounded-md border p-3">
-                <label class="flex min-h-11 items-center gap-2 text-sm">
-                  <input
-                    v-model="settings.ip_info_enabled"
-                    type="checkbox"
-                    class="size-4 accent-primary"
-                    aria-describedby="ip-info-privacy"
-                  >
-                  启用 IP 信息查询（仅管理员）
-                </label>
-                <p id="ip-info-privacy" class="pl-6 text-sm text-muted-foreground">
-                  <span>默认关闭。启用后，管理员查看 IP 信息时会将已登记的节点公网 IP 发送给 Net.Coffee，查询归属、原生性与全球延迟。</span>
-                  <span :class="expandedSiteDisclosures.ipInfo ? 'inline' : 'sr-only sm:not-sr-only sm:inline'">不发送 Senlun 凭据或主机指标；第三方结果可能不准确或暂时不可用。节点地址请在“节点”中登记，中国大陆节点不查询。</span>
-                </p>
-                <div class="pl-6 sm:hidden">
-                  <button
-                    type="button"
-                    class="inline-flex min-h-9 items-center text-xs font-medium text-foreground underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    :aria-expanded="expandedSiteDisclosures.ipInfo"
-                    aria-controls="ip-info-privacy"
-                    :aria-label="expandedSiteDisclosures.ipInfo ? '收起完整说明：IP 信息查询' : '查看完整说明：IP 信息查询'"
-                    @click="expandedSiteDisclosures.ipInfo = !expandedSiteDisclosures.ipInfo"
-                  >
-                    {{ expandedSiteDisclosures.ipInfo ? '收起完整说明' : '查看完整说明' }}
-                  </button>
+      <section v-else aria-labelledby="site-settings-title" class="space-y-4">
+        <div>
+          <h2 id="site-settings-title" class="text-lg font-semibold tracking-tight">
+            站点设置
+          </h2>
+        </div>
+        <form class="space-y-4" :aria-busy="settingsBusy" @submit.prevent="saveSettings">
+          <fieldset :disabled="settingsBusy" class="m-0 min-w-0 border-0 p-0">
+            <div class="grid items-start gap-4 md:grid-cols-2">
+              <div class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+                <h3 class="border-b border-border/70 px-4 py-3 text-sm font-semibold">
+                  常规
+                </h3>
+                <div class="divide-y divide-border/70">
+                  <div class="grid gap-2 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_13rem] sm:items-center sm:gap-4">
+                    <label for="site-name" class="text-sm font-medium">
+                      站点名称
+                    </label>
+                    <Input id="site-name" v-model="settings.site_name" class="h-10" required maxlength="128" />
+                  </div>
+                  <div class="grid gap-2 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_13rem] sm:items-center sm:gap-4">
+                    <div class="space-y-0.5">
+                      <label for="site-agent-interval" class="block text-sm font-medium">
+                        Agent 上报间隔（秒）
+                      </label>
+                      <p id="site-agent-interval-hint" class="text-xs text-muted-foreground">
+                        范围 1–300 秒
+                      </p>
+                    </div>
+                    <Input
+                      id="site-agent-interval"
+                      v-model="settings.agent_interval_seconds"
+                      type="number"
+                      min="1"
+                      max="300"
+                      step="1"
+                      class="h-10"
+                      aria-describedby="site-agent-interval-hint"
+                      required
+                    />
+                  </div>
+                  <div class="grid gap-2 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_13rem] sm:items-center sm:gap-4">
+                    <div class="space-y-0.5">
+                      <label for="site-peer-interval" class="block text-sm font-medium">
+                        节点互测间隔（秒）
+                      </label>
+                      <p id="site-peer-interval-hint" class="text-xs text-muted-foreground">
+                        范围 5–300 秒
+                      </p>
+                    </div>
+                    <Input
+                      id="site-peer-interval"
+                      v-model="settings.peer_probe_interval_seconds"
+                      type="number"
+                      min="5"
+                      max="300"
+                      step="1"
+                      class="h-10"
+                      aria-describedby="site-peer-interval-hint"
+                      required
+                    />
+                  </div>
+                  <div class="grid gap-2 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_13rem] sm:items-center sm:gap-4">
+                    <label for="site-earth-view-mode" class="text-sm font-medium">
+                      首页头部展示模式
+                    </label>
+                    <div class="grid">
+                      <SelectControl
+                        id="site-earth-view-mode"
+                        v-model="settings.earth_view_mode"
+                        aria-label="首页头部展示模式"
+                        :disabled="settingsBusy"
+                        :options="[{ value: 'maps', label: '平面地图' }, { value: 'cards', label: '仅汇总卡片' }, { value: 'hide', label: '隐藏头部' }]"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div class="space-y-1.5 rounded-md border p-3">
-                <label class="flex min-h-11 items-center gap-2 text-sm">
-                  <input
-                    v-model="settings.daily_exchange_rates"
-                    type="checkbox"
-                    class="size-4 accent-primary"
-                    aria-describedby="daily-exchange-rates-privacy"
-                  >
-                  每日汇率（Frankfurter）
-                </label>
-                <p
-                  v-if="!expandedSiteDisclosures.dailyRates"
-                  aria-hidden="true"
-                  data-mobile-summary="daily-rates"
-                  class="pl-6 text-sm text-muted-foreground sm:hidden"
-                >
-                  启用后，访客浏览器每天从 Frankfurter 获取汇率，第三方会看到访客 IP。
-                </p>
-                <p
-                  id="daily-exchange-rates-privacy"
-                  class="pl-6 text-sm text-muted-foreground"
-                  :class="expandedSiteDisclosures.dailyRates ? 'block' : 'sr-only sm:not-sr-only sm:block'"
-                >
-                  启用后，访客浏览器每天从 Frankfurter 获取一次汇率，不发送节点、价格或 Senlun 凭据；第三方会看到访客 IP。保存后刷新首页生效。
-                </p>
-                <div class="pl-6 sm:hidden">
-                  <button
-                    type="button"
-                    class="inline-flex min-h-9 items-center text-xs font-medium text-foreground underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    :aria-expanded="expandedSiteDisclosures.dailyRates"
-                    aria-controls="daily-exchange-rates-privacy"
-                    :aria-label="expandedSiteDisclosures.dailyRates ? '收起完整说明：每日汇率' : '查看完整说明：每日汇率'"
-                    @click="expandedSiteDisclosures.dailyRates = !expandedSiteDisclosures.dailyRates"
-                  >
-                    {{ expandedSiteDisclosures.dailyRates ? '收起完整说明' : '查看完整说明' }}
-                  </button>
+
+              <div class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+                <h3 class="border-b border-border/70 px-4 py-3 text-sm font-semibold">
+                  可见性与第三方服务
+                </h3>
+                <div class="divide-y divide-border/70">
+                  <div class="space-y-1.5 px-4 py-3.5">
+                    <label class="flex min-h-9 cursor-pointer items-center justify-between gap-3 text-sm font-medium">
+                      <span>私有站点：登录后才能查看监控数据</span>
+                      <input
+                        v-model="settings.private_site"
+                        type="checkbox"
+                        class="size-4 accent-primary"
+                        aria-describedby="private-site-privacy"
+                      >
+                    </label>
+                    <p id="private-site-privacy" class="text-xs leading-relaxed text-muted-foreground">
+                      关闭私有站点后，未隐藏节点的监控数据对访客公开。
+                    </p>
+                  </div>
+                  <div class="space-y-1.5 px-4 py-3.5">
+                    <label class="flex min-h-9 cursor-pointer items-center justify-between gap-3 text-sm font-medium">
+                      <span>启用 IP 信息查询（仅管理员）</span>
+                      <input
+                        v-model="settings.ip_info_enabled"
+                        type="checkbox"
+                        class="size-4 accent-primary"
+                        aria-describedby="ip-info-privacy"
+                      >
+                    </label>
+                    <p id="ip-info-privacy" class="text-xs leading-relaxed text-muted-foreground">
+                      <span>默认关闭。启用后，管理员查看 IP 信息时会将已登记的节点公网 IP 发送给 Net.Coffee，查询归属、原生性与全球延迟。</span>
+                      <span :class="expandedSiteDisclosures.ipInfo ? 'inline' : 'sr-only sm:not-sr-only sm:inline'">不发送 Senlun 凭据或主机指标；第三方结果可能不准确或暂时不可用。节点地址请在“节点”中登记，中国大陆节点不查询。</span>
+                    </p>
+                    <div class="sm:hidden">
+                      <button
+                        type="button"
+                        class="inline-flex min-h-9 items-center gap-1 text-xs font-medium text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
+                        :aria-expanded="expandedSiteDisclosures.ipInfo"
+                        aria-controls="ip-info-privacy"
+                        :aria-label="expandedSiteDisclosures.ipInfo ? '收起完整说明：IP 信息查询' : '查看完整说明：IP 信息查询'"
+                        @click="expandedSiteDisclosures.ipInfo = !expandedSiteDisclosures.ipInfo"
+                      >
+                        <Icon
+                          icon="lucide:chevron-down"
+                          class="size-3.5 transition-transform"
+                          :class="expandedSiteDisclosures.ipInfo ? 'rotate-0' : '-rotate-90'"
+                          aria-hidden="true"
+                        />
+                        {{ expandedSiteDisclosures.ipInfo ? '收起完整说明' : '查看完整说明' }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="space-y-1.5 px-4 py-3.5">
+                    <label class="flex min-h-9 cursor-pointer items-center justify-between gap-3 text-sm font-medium">
+                      <span>每日汇率（Frankfurter）</span>
+                      <input
+                        v-model="settings.daily_exchange_rates"
+                        type="checkbox"
+                        class="size-4 accent-primary"
+                        aria-describedby="daily-exchange-rates-privacy"
+                      >
+                    </label>
+                    <p
+                      v-if="!expandedSiteDisclosures.dailyRates"
+                      aria-hidden="true"
+                      data-mobile-summary="daily-rates"
+                      class="text-xs leading-relaxed text-muted-foreground sm:hidden"
+                    >
+                      启用后，访客浏览器每天从 Frankfurter 获取汇率，第三方会看到访客 IP。
+                    </p>
+                    <p
+                      id="daily-exchange-rates-privacy"
+                      class="text-xs leading-relaxed text-muted-foreground"
+                      :class="expandedSiteDisclosures.dailyRates ? 'block' : 'sr-only sm:not-sr-only sm:block'"
+                    >
+                      启用后，访客浏览器每天从 Frankfurter 获取一次汇率，不发送节点、价格或 Senlun 凭据；第三方会看到访客 IP。保存后刷新首页生效。
+                    </p>
+                    <div class="sm:hidden">
+                      <button
+                        type="button"
+                        class="inline-flex min-h-9 items-center gap-1 text-xs font-medium text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
+                        :aria-expanded="expandedSiteDisclosures.dailyRates"
+                        aria-controls="daily-exchange-rates-privacy"
+                        :aria-label="expandedSiteDisclosures.dailyRates ? '收起完整说明：每日汇率' : '查看完整说明：每日汇率'"
+                        @click="expandedSiteDisclosures.dailyRates = !expandedSiteDisclosures.dailyRates"
+                      >
+                        <Icon
+                          icon="lucide:chevron-down"
+                          class="size-3.5 transition-transform"
+                          :class="expandedSiteDisclosures.dailyRates ? 'rotate-0' : '-rotate-90'"
+                          aria-hidden="true"
+                        />
+                        {{ expandedSiteDisclosures.dailyRates ? '收起完整说明' : '查看完整说明' }}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
           </fieldset>
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="submit" class="min-h-11" :disabled="settingsBusy">
-              {{ settingsBusy ? '正在保存…' : '保存设置' }}
-            </Button>
-            <Button v-if="showSettingsResync" type="button" variant="outline" class="min-h-11" :disabled="settingsBusy" @click="resyncSettings">
-              重新同步
-            </Button>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+            <div class="min-w-0">
+              <p v-if="hasUnsavedSettings" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+                <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+                有未保存修改；离开或主动刷新前会提示确认。
+              </p>
+              <p v-else class="text-xs text-muted-foreground">
+                常规参数与第三方隐私策略均需点击保存后生效。
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button v-if="showSettingsResync" type="button" variant="outline" class="min-h-11" :disabled="settingsBusy" @click="resyncSettings">
+                重新同步
+              </Button>
+              <Button type="submit" class="min-h-11" :disabled="settingsBusy">
+                {{ settingsBusy ? '正在保存…' : '保存设置' }}
+              </Button>
+            </div>
           </div>
           <p v-if="settingsAlert" role="alert" class="text-sm text-destructive">
             {{ settingsAlert }}
@@ -507,7 +631,7 @@ async function logout(): Promise<void> {
             {{ settingsSuccess }}
           </p>
         </form>
-      </CardX>
+      </section>
     </template>
     <Dialog :open="siteGuardOpen" @update:open="value => { if (!value) cancelSiteGuard() }">
       <DialogContent @close-auto-focus="restoreSiteGuardFocus">

@@ -106,7 +106,7 @@ test('traffic status refresh preserves drafts and credentials until a node switc
   await password.fill('synthetic-password')
   source.status = 'provider_unavailable'
   await refresh.click()
-  await expect(page.getByText('状态：服务商暂时不可用')).toBeVisible()
+  await expect(page.getByText('服务商暂时不可用', { exact: true })).toBeVisible()
   await expect(name).toHaveValue('Unsaved source')
   await expect(username).toHaveValue('synthetic-account')
   await expect(password).toHaveValue('synthetic-password')
@@ -491,10 +491,13 @@ test('node and site drafts guard switch/refresh/same-document history, survive l
 
   await nodesLink.click()
   await expect(page).toHaveURL('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
   if (!isDesktop) {
     await page.getByRole('button', { name: /Guard Node A/ }).click()
     await expect(page).toHaveURL('/admin?section=nodes&node=guard-node-a')
+  }
+  else {
+    await page.getByRole('button', { name: '编辑节点' }).click()
   }
   const remarkInput = page.getByLabel('公开备注')
 
@@ -536,6 +539,8 @@ test('node and site drafts guard switch/refresh/same-document history, survive l
   await expect(remarkInput).toHaveValue('Unsaved Remark Draft')
 
   // Performing local traffic correction refreshes server state without overwriting dirty node remarks.
+  if (!isDesktop)
+    await page.getByRole('button', { name: /高级配置/ }).click()
   await page.getByRole('button', { name: '校正本周期本地流量' }).click()
   const correctionDialog = page.getByRole('dialog', { name: '校正本周期本地流量' })
   await expect(correctionDialog.getByLabel('校正原因')).toBeVisible()
@@ -702,7 +707,7 @@ test('high-risk node uncertain locks persist across section remounts and disting
   }))
 
   await page.goto('/admin?section=nodes')
-  const isDesktop = await page.evaluate(() => innerWidth >= 1024)
+  const isDesktop = await page.evaluate(() => innerWidth >= 1000)
   const navigation = page.getByRole('navigation', { name: '管理页面' })
   const siteLink = navigation.getByRole('link', { name: '站点设置', exact: true })
   const nodesLink = navigation.getByRole('link', { name: '节点', exact: true })
@@ -733,6 +738,7 @@ test('high-risk node uncertain locks persist across section remounts and disting
   // Unverifiable rotate 502 persists across close/reopen, section remounts, and ordinary state refreshes.
   if (!isDesktop)
     await page.getByRole('button', { name: /Lock Node A/ }).click()
+  await page.getByRole('button', { name: /危险操作/ }).click()
   await page.getByRole('button', { name: '轮换 Agent 凭据' }).click()
   const rotateDialog = page.getByRole('dialog', { name: '轮换 Agent 凭据' })
   const confirmRotateButton = rotateDialog.getByRole('button', { name: '确认轮换凭据' })
@@ -767,6 +773,7 @@ test('high-risk node uncertain locks persist across section remounts and disting
     await page.getByRole('button', { name: /Lock Node B/ }).click()
     await expect(page.getByLabel('新令牌（离开页面后清除）')).toHaveCount(0)
     await page.getByRole('button', { name: /Lock Node A/ }).click()
+    await page.getByRole('button', { name: /危险操作/ }).click()
   }
 
   // Structured 503 on delete_node enters per-target uncertain verification, persists across remounts, and returns cleanly to the list once GET confirms removal.
