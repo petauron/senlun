@@ -1061,6 +1061,20 @@ impl ApiError {
         }
     }
 
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -1907,6 +1921,179 @@ mod tests {
         assert_eq!(login_page.status(), StatusCode::OK);
         let body = to_bytes(login_page.into_body(), 8 * 1024).await.unwrap();
         assert_ne!(&body[..], b"<html>Test</html>");
+    }
+
+    fn synthetic_theme_zip(short: &str, name: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        let manifest = json!({
+            "name": name,
+            "short": short,
+            "version": "1.0.0",
+            "configuration": {
+                "type": "managed",
+                "data": [{"key": "title", "default": format!("Default {name}")}]
+            }
+        });
+        writer.start_file("komari-theme.json", options).unwrap();
+        writer.write_all(manifest.to_string().as_bytes()).unwrap();
+        writer.start_file("dist/index.html", options).unwrap();
+        writer
+            .write_all(format!("<html>{name}</html>").as_bytes())
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn delete_req(
+        cookie_hdr: Option<&str>,
+        origin_hdr: Option<&str>,
+        csrf_hdr: Option<&str>,
+        body: String,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/admin/theme/delete")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = cookie_hdr {
+            builder = builder.header(header::COOKIE, value);
+        }
+        if let Some(value) = origin_hdr {
+            builder = builder.header(header::ORIGIN, value);
+        }
+        if let Some(value) = csrf_hdr {
+            builder = builder.header("X-CSRF-Token", value);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    fn admin_delete(cookie: &str, csrf: &str, body: String) -> Request<Body> {
+        delete_req(
+            Some(cookie),
+            Some("http://127.0.0.1:8080"),
+            Some(csrf),
+            body,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_theme_delete_enforces_auth_csrf_and_input_validation() {
+        let (_directory, state) = test_state();
+        let (cookie, csrf) = initialize_admin(&state).await;
+        let origin = "http://127.0.0.1:8080";
+        let beta = synthetic_theme_zip("beta", "Beta");
+        state.themes.install(&beta).unwrap();
+
+        let beta_body = json!({"theme": "beta"}).to_string();
+        let req = delete_req(None, Some(origin), None, beta_body.clone());
+        let anonymous = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        for (origin_hdr, csrf_hdr) in [
+            (Some(origin), None),
+            (Some("https://example.invalid"), Some(csrf.as_str())),
+        ] {
+            let body = beta_body.clone();
+            let req = delete_req(Some(&cookie), origin_hdr, csrf_hdr, body);
+            let rejected = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        }
+
+        let extra = json!({"theme": "beta", "force": true}).to_string();
+        let req = admin_delete(&cookie, &csrf, extra);
+        let unknown_field = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(unknown_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let oversized = json!({"theme": "x".repeat(5 * 1024)}).to_string();
+        let req = admin_delete(&cookie, &csrf, oversized);
+        let too_large = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        for bad_short in ["emerald", "Emerald", "active", "../escape", ".delete-1", ""] {
+            let body = json!({"theme": bad_short}).to_string();
+            let req = admin_delete(&cookie, &csrf, body);
+            let response = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad_short}");
+        }
+
+        let missing_body = json!({"theme": "nonexistent"}).to_string();
+        let req = admin_delete(&cookie, &csrf, missing_body);
+        let missing = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_theme_delete_protects_active_switches_deletes_and_audits() {
+        let (_directory, state) = test_state();
+        let (cookie, csrf) = initialize_admin(&state).await;
+        let origin = "http://127.0.0.1:8080";
+        let alpha = synthetic_theme_zip("alpha", "Alpha");
+        let beta = synthetic_theme_zip("beta", "Beta");
+        state.themes.install(&alpha).unwrap();
+        state.themes.install(&beta).unwrap();
+        let alpha_settings = json!({"title": "Custom Alpha"});
+        let beta_settings = json!({"title": "Custom Beta"});
+        state.themes.save_settings("alpha", &alpha_settings).unwrap();
+        state.themes.save_settings("beta", &beta_settings).unwrap();
+        state.themes.activate("alpha").unwrap();
+
+        let alpha_body = json!({"theme": "alpha"}).to_string();
+        let beta_body = json!({"theme": "beta"}).to_string();
+        let req = admin_delete(&cookie, &csrf, alpha_body.clone());
+        let active_conflict = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(active_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(state.themes.active(), "alpha");
+
+        let req = admin_delete(&cookie, &csrf, beta_body);
+        let delete_beta = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(delete_beta.status(), StatusCode::OK);
+        let expected_beta = json!({"status": "success", "message": "", "data": {"theme": "beta"}});
+        assert_eq!(response_json(delete_beta).await, expected_beta);
+        assert_eq!(state.themes.active(), "alpha");
+        assert_eq!(state.themes.settings()["title"], "Custom Alpha");
+
+        let switch_req = Request::builder()
+            .method("POST")
+            .uri("/api/admin/theme/set")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header("X-CSRF-Token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"theme": "emerald"}).to_string()))
+            .unwrap();
+        let switch_emerald = router(state.clone()).oneshot(switch_req).await.unwrap();
+        assert_eq!(switch_emerald.status(), StatusCode::OK);
+
+        let req = admin_delete(&cookie, &csrf, alpha_body.clone());
+        let delete_alpha = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(delete_alpha.status(), StatusCode::OK);
+
+        let req = admin_delete(&cookie, &csrf, alpha_body);
+        let repeat_alpha = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(repeat_alpha.status(), StatusCode::NOT_FOUND);
+
+        let list_req = Request::builder()
+            .uri("/api/admin/theme/list")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let list_response = router(state.clone()).oneshot(list_req).await.unwrap();
+        assert_eq!(list_response.status(), StatusCode::OK);
+        let listing = response_json(list_response).await;
+        assert_eq!(listing["data"]["active"], "emerald");
+        assert_eq!(listing["data"]["themes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listing["data"]["themes"][0]["short"], "emerald");
+
+        let events = state.storage.audit_events(20).unwrap();
+        let deleted_subjects: Vec<&str> = events
+            .iter()
+            .filter(|event| event.action == "theme.delete")
+            .map(|event| event.subject.as_str())
+            .collect();
+        assert_eq!(deleted_subjects, vec!["alpha", "beta"]);
+        assert_eq!(state.storage.settings().unwrap().site_name, "Senlun");
     }
 
     #[tokio::test]
