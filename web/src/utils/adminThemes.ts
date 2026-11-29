@@ -81,8 +81,10 @@ export function verifyThemeDeleteResync(
   short: string,
   name: string,
   listing: ThemeListing | null,
-): ThemeDeleteVerification {
-  const live = listing?.themes.find(item => item.short === short)
+): ThemeDeleteVerification | null {
+  if (!listing)
+    return null
+  const live = listing.themes.find(item => item.short === short)
   if (!live) {
     return {
       deleted: true,
@@ -90,7 +92,7 @@ export function verifyThemeDeleteResync(
       message: `已核实：主题「${name}」（${short}）已从已安装列表移除。`,
     }
   }
-  if (listing && isActiveTheme(live, listing.active)) {
+  if (isActiveTheme(live, listing.active)) {
     return {
       deleted: false,
       stillActive: true,

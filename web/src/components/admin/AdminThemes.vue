@@ -267,7 +267,7 @@ async function resyncDelete(entry?: PendingUncertainThemeDeleteLock): Promise<vo
     return
   if (!entry) {
     const synced = await deleteAction.resync('已重新同步主题列表。')
-    if (synced)
+    if (!disposed && synced)
       deleteSuggestsResync.value = false
     return
   }
@@ -275,14 +275,20 @@ async function resyncDelete(entry?: PendingUncertainThemeDeleteLock): Promise<vo
   entry.resyncError = ''
   const ok = await deleteAction.resync({
     verify: () => {
-      if (!isSameActiveSession(sessionGen, auth.loggedIn)) {
+      if (disposed || !listing.value || !isSameActiveSession(sessionGen, auth.loggedIn)) {
+        return {
+          resolved: false,
+          error: '',
+        }
+      }
+      const verified = verifyThemeDeleteResync(entry.short, entry.name, listing.value)
+      if (!verified) {
         return {
           resolved: false,
           error: '',
         }
       }
       unlockUncertainDelete(entry.short)
-      const verified = verifyThemeDeleteResync(entry.short, entry.name, listing.value)
       if (verified.deleted && removingTarget.value?.short === entry.short)
         removingTarget.value = null
       deleteSuggestsResync.value = false
@@ -292,7 +298,7 @@ async function resyncDelete(entry?: PendingUncertainThemeDeleteLock): Promise<vo
       }
     },
   })
-  if (!ok && deleteResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn) && pendingDeleteLocks.value[entry.short])
+  if (!disposed && !ok && deleteResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn) && pendingDeleteLocks.value[entry.short])
     pendingDeleteLocks.value[entry.short]!.resyncError = deleteResyncError.value
 }
 
