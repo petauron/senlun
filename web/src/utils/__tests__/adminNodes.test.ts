@@ -274,7 +274,13 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     expect(resolveNodeRegion('all').filterValue).toBe('region:ALL')
     expect(resolveNodeRegion('unassigned').filterValue).toBe('region:UNASSIGNED')
     // Object.prototype keys must be treated as custom regions without crashing lookup or option sorting.
-    for (const protoKey of ['toString', 'constructor', 'valueOf', '__proto__']) {
+    const protoKeys = [
+      'toString',
+      'constructor',
+      'valueOf',
+      '__proto__',
+    ]
+    for (const protoKey of protoKeys) {
       expect(resolveNodeRegion(protoKey)).toEqual({
         key: protoKey.toUpperCase(),
         code: protoKey,
