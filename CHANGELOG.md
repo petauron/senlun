@@ -4,6 +4,13 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.6.0](https://github.com/petauron/senlun/compare/v0.5.1...v0.6.0) (2026-11-29)
+
+
+### Features
+
+* **admin:** adopt V2 status-first UI/UX across the seven admin sections ([#355](https://github.com/petauron/senlun/issues/355)) ([ce68883](https://github.com/petauron/senlun/commit/ce68883df321089f9474d4f27f63455d1e6d1bbc)), closes [#354](https://github.com/petauron/senlun/issues/354)
+
 ## [0.5.1](https://github.com/petauron/senlun/compare/v0.5.0...v0.5.1) (2026-11-29)
 
 
