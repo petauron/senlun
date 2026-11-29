@@ -541,3 +541,44 @@ export function scrollAndFocusHeading(el: HTMLElement | null): void {
   }
   el.focus({ preventScroll: true })
 }
+
+export function focusAndRevealElement(el: HTMLElement | null): void {
+  if (!el)
+    return
+  if (typeof el.scrollIntoView === 'function' && typeof window !== 'undefined') {
+    const rect = el.getBoundingClientRect()
+    const inViewport = rect.top >= 64 && rect.bottom <= window.innerHeight
+    if (!inViewport) {
+      el.scrollIntoView({
+        behavior: 'auto',
+        block: 'center',
+      })
+    }
+  }
+  el.focus()
+}
+
+export function isEditorFocusActive(
+  container: HTMLElement | null,
+  triggerEl?: HTMLElement | null,
+): boolean {
+  if (typeof document === 'undefined' || !container)
+    return false
+  if (triggerEl && container.contains(triggerEl))
+    return true
+  const active = document.activeElement
+  return active instanceof HTMLElement && container.contains(active)
+}
+
+export function shouldRestoreClosedEditorFocus(
+  startedInsideEditor: boolean,
+  container: HTMLElement | null,
+  isSameContext = true,
+): boolean {
+  if (!isSameContext || !startedInsideEditor || typeof document === 'undefined')
+    return false
+  const active = document.activeElement
+  if (!active || active === document.body || active === document.documentElement)
+    return true
+  return Boolean(container && active instanceof HTMLElement && container.contains(active))
+}

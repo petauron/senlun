@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { ManagedNode } from '@/utils/admin'
 import type { TrafficCorrectionContext, TrafficUnit } from '@/utils/trafficCorrection'
+import { Icon } from '@iconify/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -125,21 +126,31 @@ async function save(): Promise<void> {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="inline-flex flex-wrap items-center gap-2">
     <Button type="button" variant="outline" class="min-h-11" :disabled="disabled || busy || node.disabled" @click="open">
       校正本周期本地流量
     </Button>
-    <p v-if="success" role="status" class="text-sm text-success">{{ success }}</p>
+    <p v-if="success" role="status" class="text-sm text-success">
+      {{ success }}
+    </p>
     <Dialog :open="opened" @update:open="value => { if (!busy) opened = value }">
       <DialogContent class="max-h-[90dvh] overflow-y-auto sm:max-w-2xl" :show-close="!busy" @escape-key-down="event => { if (busy) event.preventDefault() }" @interact-outside="event => { if (busy) event.preventDefault() }">
         <DialogHeader>
           <DialogTitle>校正本周期本地流量</DialogTitle>
           <DialogDescription>{{ node.name }} · {{ node.id }}。只修改当前周期累计，不修改运营商用量、历史、额度、重置日或 Agent 原始计数。</DialogDescription>
         </DialogHeader>
-        <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
-        <p v-if="error && !context" class="text-sm text-muted-foreground">请刷新采样并确认当前值；请求超时时也可能已保存，勿直接重复提交。</p>
-        <p v-if="busy" role="status" class="text-sm text-muted-foreground">正在处理…</p>
-        <Button type="button" variant="outline" class="min-h-11 w-fit" :disabled="busy" @click="load()">刷新采样与当前值</Button>
+        <p v-if="error" role="alert" class="text-sm text-destructive">
+          {{ error }}
+        </p>
+        <p v-if="error && !context" class="text-sm text-muted-foreground">
+          请刷新采样并确认当前值；请求超时时也可能已保存，勿直接重复提交。
+        </p>
+        <p v-if="busy" role="status" class="text-sm text-muted-foreground">
+          正在处理…
+        </p>
+        <Button type="button" variant="outline" class="min-h-11 w-fit" :disabled="busy" @click="load()">
+          刷新采样与当前值
+        </Button>
         <template v-if="context">
           <div class="space-y-1 break-words rounded-md border p-3 text-sm">
             <p>当前周期开始：{{ utc(context.baseline.cycle_start_ms) }}</p>
@@ -147,9 +158,10 @@ async function save(): Promise<void> {
             <p>最后采样：{{ utc(context.sampled_at_ms) }}</p>
             <p>上传 {{ displaySummary(context.baseline.used_up_bytes) }} / 下载 {{ displaySummary(context.baseline.used_down_bytes) }}</p>
             <p>计费已用 {{ displaySummary(beforeBilled) }} · 额度 {{ context.traffic_limit_bytes === '0' ? '不限' : displaySummary(context.traffic_limit_bytes) }}</p>
-            <details class="border-t pt-2 text-xs text-muted-foreground">
-              <summary class="cursor-pointer font-medium text-foreground select-none">
-                查看精确字节与采样基线
+            <details class="group border-t pt-2 text-xs text-muted-foreground">
+              <summary class="flex cursor-pointer list-none items-center gap-1.5 font-medium text-foreground select-none [&::-webkit-details-marker]:hidden">
+                <Icon icon="lucide:chevron-down" class="size-3.5 -rotate-90 transition-transform group-open:rotate-0" aria-hidden="true" />
+                <span>查看精确字节与采样基线</span>
               </summary>
               <div class="mt-2 space-y-1 break-all font-mono">
                 <p>上传：{{ displayExact(context.baseline.used_up_bytes) }}</p>
@@ -163,7 +175,7 @@ async function save(): Promise<void> {
             </details>
           </div>
           <form v-if="!preview" class="space-y-4" :aria-busy="busy" @submit.prevent="showPreview">
-            <fieldset :disabled="busy" class="grid gap-4 sm:grid-cols-2">
+            <fieldset :disabled="busy" class="m-0 grid gap-4 border-0 p-0 sm:grid-cols-2">
               <label class="grid gap-2 text-sm sm:col-span-2">输入单位
                 <SelectControl aria-label="输入单位" :model-value="unit" :disabled="busy" :options="[{ value: 'gb', label: 'GB（1000³ 字节）' }, { value: 'gib', label: 'GiB（1024³ 字节）' }]" @update:model-value="changeUnit" />
               </label>
@@ -171,16 +183,21 @@ async function save(): Promise<void> {
               <label class="grid gap-2 text-sm">目标下载已用量<Input v-model="down" inputmode="decimal" required maxlength="64" /></label>
               <label class="grid gap-2 text-sm sm:col-span-2">校正原因<Input v-model="reason" required maxlength="512" /></label>
             </fieldset>
-            <p class="text-sm text-muted-foreground">请分别输入上下行，不会把合计同时写入两边。内部保存整数字节，不足 1 字节四舍五入。只采用已保存的计数方式和重置日。</p>
-            <Button type="submit" class="min-h-11" :disabled="busy">预览校正</Button>
+            <p class="text-sm text-muted-foreground">
+              请分别输入上下行，不会把合计同时写入两边。内部保存整数字节，不足 1 字节四舍五入。只采用已保存的计数方式和重置日。
+            </p>
+            <Button type="submit" class="min-h-11" :disabled="busy">
+              预览校正
+            </Button>
           </form>
           <div v-else role="region" class="space-y-3 break-words rounded-md border p-3 text-sm" aria-label="本地流量校正预览">
             <p>上传：{{ displaySummary(context.baseline.used_up_bytes) }} → {{ displaySummary(preview.up) }}</p>
             <p>下载：{{ displaySummary(context.baseline.used_down_bytes) }} → {{ displaySummary(preview.down) }}</p>
             <p>计费已用：{{ displaySummary(beforeBilled) }} → {{ displaySummary(afterBilled) }}</p>
-            <details class="border-t pt-2 text-xs text-muted-foreground">
-              <summary class="cursor-pointer font-medium text-foreground select-none">
-                查看精确字节变更（实际提交值）
+            <details class="group border-t pt-2 text-xs text-muted-foreground">
+              <summary class="flex cursor-pointer list-none items-center gap-1.5 font-medium text-foreground select-none [&::-webkit-details-marker]:hidden">
+                <Icon icon="lucide:chevron-down" class="size-3.5 -rotate-90 transition-transform group-open:rotate-0" aria-hidden="true" />
+                <span>查看精确字节变更（实际提交值）</span>
               </summary>
               <div class="mt-2 space-y-1 break-all font-mono">
                 <p>上传：{{ displayExact(context.baseline.used_up_bytes) }} → {{ displayExact(preview.up) }}</p>
@@ -189,13 +206,21 @@ async function save(): Promise<void> {
               </div>
             </details>
             <p>原因：{{ preview.reason }}</p>
-            <p class="text-muted-foreground">以上为采样时刻的目标值；确认时仍会保留此采样之后的新增流量。若周期或基准变化，操作将被拒绝，需重新预览。</p>
+            <p class="text-muted-foreground">
+              以上为采样时刻的目标值；确认时仍会保留此采样之后的新增流量。若周期或基准变化，操作将被拒绝，需重新预览。
+            </p>
           </div>
         </template>
         <DialogFooter>
-          <Button type="button" variant="outline" :disabled="busy" @click="opened = false">取消</Button>
-          <Button v-if="preview" type="button" variant="outline" :disabled="busy" @click="preview = null">返回修改</Button>
-          <Button v-if="preview" :id="`confirm-traffic-${node.id}`" type="button" class="min-h-11" :disabled="busy || !context" @click="save">确认校正本地流量</Button>
+          <Button type="button" variant="outline" :disabled="busy" @click="opened = false">
+            取消
+          </Button>
+          <Button v-if="preview" type="button" variant="outline" :disabled="busy" @click="preview = null">
+            返回修改
+          </Button>
+          <Button v-if="preview" :id="`confirm-traffic-${node.id}`" type="button" class="min-h-11" :disabled="busy || !context" @click="save">
+            确认校正本地流量
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

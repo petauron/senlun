@@ -449,6 +449,18 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn record_configuration_audit(
+        &self,
+        action: &str,
+        subject: &str,
+    ) -> Result<(), StorageError> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        configuration_audit(&tx, action, subject)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn admin_state(&self) -> Result<Value, StorageError> {
         let now = crate::storage::unix_time_ms()?;
         let settings = self.settings()?;

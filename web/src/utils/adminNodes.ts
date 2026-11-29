@@ -1,12 +1,44 @@
 import type { ManagedNode } from './admin'
 import type { NodeDangerActionKind } from './adminUncertain'
+import { emojiToRegionMap } from './regionHelper'
 
 export type NodeListFilter = 'all' | 'hidden' | 'disabled' | 'provider'
+
+export const NODE_REGION_FILTER_ALL = 'all' as const
+export const NODE_REGION_FILTER_UNASSIGNED = 'unassigned' as const
+export const NODE_REGION_FILTER_PREFIX = 'region:' as const
+
+export type NodeRegionFilter
+  = | typeof NODE_REGION_FILTER_ALL
+    | typeof NODE_REGION_FILTER_UNASSIGNED
+    | `${typeof NODE_REGION_FILTER_PREFIX}${string}`
 
 export interface NodeListFilterOption {
   value: NodeListFilter
   label: string
 }
+
+export interface NodeRegionMeta {
+  key: string | null
+  code: string
+  displayCode: string
+  zhName: string
+  filterValue: NodeRegionFilter
+}
+
+export interface NodeRegionFilterOption {
+  value: NodeRegionFilter
+  label: string
+  shortLabel: string
+  count: number
+}
+
+const ISO_REGION_CODE_PATTERN = /^[a-z]{2}$/i
+const REGIONAL_INDICATOR_FLAG_PATTERN = /^[\u{1F1E6}-\u{1F1FF}]{2}$/u
+const EMOJI_TO_REGION = new Map(Object.entries(emojiToRegionMap))
+const REGION_CODE_TO_ZH = new Map<string, string>(
+  Object.values(emojiToRegionMap).map(info => [info.code, info.zh]),
+)
 
 export const NODE_LIST_FILTER_OPTIONS: NodeListFilterOption[] = [
   { value: 'all', label: '全部' },
@@ -70,6 +102,74 @@ export const NODE_DANGER_ACTIONS: Record<NodeDangerActionKind, NodeDangerActionM
   },
 }
 
+export function resolveNodeRegion(region: string | undefined | null): NodeRegionMeta {
+  const trimmed = (region ?? '').trim()
+  if (!trimmed) {
+    return {
+      key: null,
+      code: '',
+      displayCode: '无地区',
+      zhName: '',
+      filterValue: NODE_REGION_FILTER_UNASSIGNED,
+    }
+  }
+  const emojiInfo = EMOJI_TO_REGION.get(trimmed)
+  if (emojiInfo) {
+    return {
+      key: emojiInfo.code,
+      code: emojiInfo.code,
+      displayCode: emojiInfo.code,
+      zhName: emojiInfo.zh,
+      filterValue: `${NODE_REGION_FILTER_PREFIX}${emojiInfo.code}`,
+    }
+  }
+  if (REGIONAL_INDICATOR_FLAG_PATTERN.test(trimmed)) {
+    const code = Array.from(
+      trimmed,
+      char => String.fromCharCode((char.codePointAt(0) ?? 0) - 0x1F1E6 + 0x41),
+    ).join('')
+    return {
+      key: code,
+      code,
+      displayCode: code,
+      zhName: REGION_CODE_TO_ZH.get(code) ?? '',
+      filterValue: `${NODE_REGION_FILTER_PREFIX}${code}`,
+    }
+  }
+  if (ISO_REGION_CODE_PATTERN.test(trimmed)) {
+    const upper = trimmed.toUpperCase()
+    return {
+      key: upper,
+      code: upper,
+      displayCode: upper,
+      zhName: REGION_CODE_TO_ZH.get(upper) ?? '',
+      filterValue: `${NODE_REGION_FILTER_PREFIX}${upper}`,
+    }
+  }
+  const normalizedKey = trimmed.toUpperCase()
+  return {
+    key: normalizedKey,
+    code: trimmed,
+    displayCode: trimmed,
+    zhName: '',
+    filterValue: `${NODE_REGION_FILTER_PREFIX}${normalizedKey}`,
+  }
+}
+
+export function hasNodeRegion(region: string | undefined | null): boolean {
+  return resolveNodeRegion(region).key !== null
+}
+
+export function formatNodeRegionBadge(region: string | undefined | null): string {
+  return resolveNodeRegion(region).displayCode
+}
+
+function formatNodeRegionLabel(displayCode: string, zhName: string): string {
+  return zhName
+    ? `${displayCode} · ${zhName}`
+    : displayCode
+}
+
 export function matchesNodeFilter(node: ManagedNode, filter: NodeListFilter): boolean {
   if (filter === 'hidden')
     return Boolean(node.hidden)
@@ -80,16 +180,28 @@ export function matchesNodeFilter(node: ManagedNode, filter: NodeListFilter): bo
   return true
 }
 
+export function matchesNodeRegion(node: ManagedNode, regionFilter: NodeRegionFilter): boolean {
+  if (regionFilter === NODE_REGION_FILTER_ALL)
+    return true
+  const meta = resolveNodeRegion(node.region)
+  if (regionFilter === NODE_REGION_FILTER_UNASSIGNED)
+    return meta.key === null
+  return meta.filterValue === regionFilter
+}
+
 export function matchesNodeSearch(node: ManagedNode, rawQuery: string): boolean {
   const query = rawQuery.trim().toLowerCase()
   if (!query)
     return true
   if (node.id.toLowerCase().startsWith(query))
     return true
+  const regionMeta = resolveNodeRegion(node.region)
   return [
     node.name,
     node.group,
     node.region,
+    regionMeta.code,
+    regionMeta.zhName,
     node.public_remark,
   ].some(field => (field ?? '').toLowerCase().includes(query))
 }
@@ -98,8 +210,150 @@ export function filterManagedNodes(
   nodes: ManagedNode[],
   query: string,
   filter: NodeListFilter,
+  regionFilter: NodeRegionFilter = NODE_REGION_FILTER_ALL,
 ): ManagedNode[] {
-  return nodes.filter(node => matchesNodeFilter(node, filter) && matchesNodeSearch(node, query))
+  return nodes.filter(node =>
+    matchesNodeFilter(node, filter)
+    && matchesNodeRegion(node, regionFilter)
+    && matchesNodeSearch(node, query),
+  )
+}
+
+export function buildNodeRegionFilterOptions(
+  nodes: readonly ManagedNode[],
+  query = '',
+  statusFilter: NodeListFilter = 'all',
+  activeRegionFilter: NodeRegionFilter = NODE_REGION_FILTER_ALL,
+): NodeRegionFilterOption[] {
+  const regionsByKey = new Map<string, { displayCode: string, zhName: string, filterValue: NodeRegionFilter, count: number }>()
+  let hasUnassigned = activeRegionFilter === NODE_REGION_FILTER_UNASSIGNED
+  let unassignedCount = 0
+
+  for (const node of nodes) {
+    const meta = resolveNodeRegion(node.region)
+    if (meta.key === null) {
+      hasUnassigned = true
+      continue
+    }
+    if (!regionsByKey.has(meta.key)) {
+      regionsByKey.set(meta.key, {
+        displayCode: meta.displayCode,
+        zhName: meta.zhName,
+        filterValue: meta.filterValue,
+        count: 0,
+      })
+    }
+  }
+
+  if (activeRegionFilter.startsWith(NODE_REGION_FILTER_PREFIX)) {
+    const activeKey = activeRegionFilter.slice(NODE_REGION_FILTER_PREFIX.length)
+    if (activeKey && !regionsByKey.has(activeKey)) {
+      regionsByKey.set(activeKey, {
+        displayCode: activeKey,
+        zhName: REGION_CODE_TO_ZH.get(activeKey) ?? '',
+        filterValue: activeRegionFilter,
+        count: 0,
+      })
+    }
+  }
+
+  let scopedTotal = 0
+  for (const node of nodes) {
+    if (!matchesNodeFilter(node, statusFilter) || !matchesNodeSearch(node, query))
+      continue
+    scopedTotal++
+    const meta = resolveNodeRegion(node.region)
+    if (meta.key === null) {
+      unassignedCount++
+    }
+    else {
+      const entry = regionsByKey.get(meta.key)
+      if (entry)
+        entry.count++
+    }
+  }
+
+  const sortedEntries = Array.from(regionsByKey.entries())
+    .sort(([keyA], [keyB]) => keyA.localeCompare(keyB))
+    .map(([, entry]) => {
+      const shortLabel = formatNodeRegionLabel(entry.displayCode, entry.zhName)
+      return {
+        value: entry.filterValue,
+        label: `${shortLabel}（${entry.count}）`,
+        shortLabel,
+        count: entry.count,
+      }
+    })
+
+  const options: NodeRegionFilterOption[] = [
+    {
+      value: NODE_REGION_FILTER_ALL,
+      label: '全部地区',
+      shortLabel: '全部地区',
+      count: scopedTotal,
+    },
+    ...sortedEntries,
+  ]
+
+  if (hasUnassigned) {
+    options.push({
+      value: NODE_REGION_FILTER_UNASSIGNED,
+      label: `无地区（${unassignedCount}）`,
+      shortLabel: '无地区',
+      count: unassignedCount,
+    })
+  }
+
+  return options
+}
+
+export function formatActiveNodeFilterCriteria(input: {
+  query: string
+  regionFilter: NodeRegionFilter
+  statusFilter: NodeListFilter
+  regionOptions: readonly NodeRegionFilterOption[]
+}): string[] {
+  const parts: string[] = []
+  if (input.regionFilter !== NODE_REGION_FILTER_ALL) {
+    const matched = input.regionOptions.find(option => option.value === input.regionFilter)
+    const regionLabel = matched?.shortLabel
+      ?? (input.regionFilter === NODE_REGION_FILTER_UNASSIGNED
+        ? '无地区'
+        : input.regionFilter.slice(NODE_REGION_FILTER_PREFIX.length))
+    parts.push(`地区：${regionLabel}`)
+  }
+  if (input.statusFilter !== 'all') {
+    const statusLabel = NODE_LIST_FILTER_OPTIONS.find(option => option.value === input.statusFilter)?.label
+    if (statusLabel)
+      parts.push(`状态：${statusLabel}`)
+  }
+  const trimmedQuery = input.query.trim()
+  if (trimmedQuery)
+    parts.push(`搜索：“${trimmedQuery}”`)
+  return parts
+}
+
+export function formatNodePeerProbeSummary(node: ManagedNode): string {
+  const probe = node.peer_probe
+  if (probe?.disabled)
+    return '已停用'
+  const kindLabel = probe?.kind === 'icmp'
+    ? 'ICMP Ping'
+    : 'TCP 443'
+  const familyLabel = probe?.family === 'ipv4'
+    ? 'IPv4'
+    : probe?.family === 'ipv6'
+      ? 'IPv6'
+      : '自动（优先 IPv4）'
+  return `${kindLabel} · ${familyLabel}`
+}
+
+export function formatNodeQuotaSummary(node: ManagedNode): string {
+  const bytes = node.traffic_limit_bytes ?? 0
+  const quotaText = bytes > 0
+    ? `${Number((bytes / 1024 ** 3).toFixed(2))} GiB / 周期`
+    : '不限'
+  return `${quotaText} · 每月 ${node.traffic_reset_day} 日 UTC 重置`
 }
 
 export function resolveNodeSelection(context: NodeSelectionContext): NodeSelectionResolution {
