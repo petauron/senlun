@@ -1,71 +1,123 @@
 <script setup lang="ts">
+import type { ThemeListing, ThemeManifest } from '@/utils/adminThemes'
+import type { PendingUncertainThemeDeleteLock } from '@/utils/adminUncertain'
 import { Icon } from '@iconify/vue'
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Button } from '@/components/ui/button'
-import { getSharedApi } from '@/utils/api'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { useAdminAction } from '@/composables/useAdminAction'
+import { useAuthStore } from '@/stores/auth'
+import { createSerializedRefresh } from '@/utils/adminRefresh'
+import {
+  canDeleteTheme,
+  isActiveTheme,
+  isBuiltinTheme,
+  isUncertainThemeDeleteError,
+  localizedThemeValue,
+  themeDeleteBlockedReason,
+  themeDisplayName,
+  themeProtectionNote,
+  themeSubtitle,
+  verifyThemeDeleteResync,
+} from '@/utils/adminThemes'
+import {
+  isSameActiveSession,
+  setThemeDeleteUncertainLock,
+  themeDeleteUncertainLocks,
+} from '@/utils/adminUncertain'
+import { ApiError, getSharedApi } from '@/utils/api'
+import { getSessionGeneration } from '@/utils/session'
 
-interface ThemeManifest {
-  name: string | Record<string, string>
+interface PendingThemeRemoveTarget {
   short: string
-  version: string
-  description?: string | Record<string, string>
-  author?: string | Record<string, string>
-  configuration?: unknown
+  name: string
 }
 
-interface ThemeListing {
-  active: string
-  themes: ThemeManifest[]
-}
-
+const auth = useAuthStore()
 const listing = ref<ThemeListing | null>(null)
 const selectedFile = ref<File | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const installExpanded = ref(false)
 const trusted = ref(false)
-const busy = ref(false)
-const error = ref('')
-const success = ref('')
 const settingsDraft = ref('{}')
+const loadError = ref('')
+const refreshLoading = ref(false)
+const removingTarget = ref<PendingThemeRemoveTarget | null>(null)
+const deleteSuggestsResync = ref(false)
+const pendingDeleteLocks = themeDeleteUncertainLocks
+let disposed = false
 
-function localized(value: string | Record<string, string> | undefined): string {
-  if (!value)
+const themeRefresher = createSerializedRefresh<void, void>(
+  async (_options, isLatest) => {
+    if (disposed)
+      return
+    const response = await getSharedApi().get<{ data: ThemeListing }>('admin/theme/list')
+    const publicSettings = await getSharedApi().getPublicSettings()
+    if (!disposed && isLatest()) {
+      listing.value = response.data
+      settingsDraft.value = JSON.stringify(publicSettings.theme_settings ?? {}, null, 2)
+      loadError.value = ''
+    }
+  },
+  (nextLoading) => {
+    if (!disposed)
+      refreshLoading.value = nextLoading
+  },
+)
+
+function refresh(): Promise<void> {
+  return themeRefresher.refresh(undefined)
+}
+
+const themeAction = useAdminAction(refresh)
+const deleteAction = useAdminAction(refresh)
+
+const {
+  busy: themeBusy,
+  error: themeError,
+  success: themeSuccess,
+  needsResync: themeNeedsResync,
+} = themeAction
+const {
+  busy: deleteBusy,
+  error: deleteError,
+  resyncError: deleteResyncError,
+  success: deleteSuccess,
+  outcome: deleteOutcome,
+  needsResync: deleteNeedsResync,
+} = deleteAction
+
+const busy = computed(() => themeBusy.value || deleteBusy.value || refreshLoading.value)
+const activeDeleteLocks = computed(() => Object.values(pendingDeleteLocks.value))
+const activeRemovingUncertain = computed(() => {
+  const target = removingTarget.value
+  if (!target)
+    return null
+  return pendingDeleteLocks.value[target.short] ?? null
+})
+const removingTargetBlockedReason = computed(() => {
+  const target = removingTarget.value
+  if (!target)
     return ''
-  if (typeof value === 'string')
-    return value
-  return value['zh-CN'] || value.en || Object.values(value)[0] || ''
+  return themeDeleteBlockedReason(target.short, listing.value)
+})
+const showListDeleteRefreshAlert = computed(() => removingTarget.value === null && deleteOutcome.value === 'refresh_failed' && Boolean(deleteError.value))
+const showDialogResync = computed(() => Boolean(activeRemovingUncertain.value) || deleteSuggestsResync.value)
+
+function formatPendingAlert(message: string, resyncFailure: string): string {
+  return resyncFailure
+    ? `${message}（重新同步失败：${resyncFailure}）`
+    : message
 }
 
-function themeSubtitle(theme: ThemeManifest): string {
-  if (theme.short === 'emerald')
-    return `内置默认主题 · ${theme.version}`
-  return `已安装第三方主题 · ${theme.short} · ${theme.version}`
-}
-
-async function refresh(): Promise<void> {
-  const response = await getSharedApi().get<{ data: ThemeListing }>('admin/theme/list')
-  listing.value = response.data
-  const publicSettings = await getSharedApi().getPublicSettings()
-  settingsDraft.value = JSON.stringify(publicSettings.theme_settings ?? {}, null, 2)
-}
-
-async function action(task: () => Promise<void>, done: string): Promise<void> {
-  busy.value = true
-  error.value = ''
-  success.value = ''
-  try {
-    await task()
-    await refresh()
-    success.value = done
-  }
-  catch (cause) {
-    error.value = cause instanceof Error
-      ? cause.message
-      : String(cause)
-  }
-  finally {
-    busy.value = false
-  }
+function unlockUncertainDelete(short: string): void {
+  if (!pendingDeleteLocks.value[short])
+    return
+  const next = { ...pendingDeleteLocks.value }
+  delete next[short]
+  pendingDeleteLocks.value = next
+  if (deleteOutcome.value === 'uncertain')
+    deleteAction.clearFeedback()
 }
 
 function chooseFile(event: Event): void {
@@ -73,51 +125,201 @@ function chooseFile(event: Event): void {
 }
 
 async function install(): Promise<void> {
-  if (!selectedFile.value || !trusted.value)
+  if (!selectedFile.value || !trusted.value || busy.value)
     return
-  await action(async () => {
-    await getSharedApi().postThemeZip('admin/theme/install', selectedFile.value!)
-    selectedFile.value = null
-    trusted.value = false
-    if (fileInputRef.value)
-      fileInputRef.value.value = ''
-  }, '主题已安装，可在上方列表中启用。')
+  const file = selectedFile.value
+  loadError.value = ''
+  if (deleteOutcome.value === 'saved')
+    deleteAction.clearFeedback()
+  await themeAction.run(async () => {
+    await getSharedApi().postThemeZip('admin/theme/install', file)
+  }, {
+    message: '主题已安装，可在上方列表中启用。',
+    onCommitted: () => {
+      selectedFile.value = null
+      trusted.value = false
+      if (fileInputRef.value)
+        fileInputRef.value.value = ''
+    },
+  })
 }
 
 async function activate(short: string): Promise<void> {
-  await action(async () => {
+  if (busy.value)
+    return
+  loadError.value = ''
+  if (deleteOutcome.value === 'saved')
+    deleteAction.clearFeedback()
+  await themeAction.run(async () => {
     await getSharedApi().post('admin/theme/set', { theme: short })
-  }, short === 'emerald'
-    ? '已恢复内置 Emerald 主题。'
-    : '主题已启用，刷新首页即可查看。')
+  }, {
+    message: isBuiltinTheme(short)
+      ? '已恢复内置 Emerald 主题。'
+      : '主题已启用，刷新首页即可查看。',
+  })
 }
 
 async function saveSettings(): Promise<void> {
   const short = listing.value?.active
-  if (!short || short === 'emerald')
+  if (!short || isBuiltinTheme(short) || busy.value)
     return
+  loadError.value = ''
   let value: unknown
   try {
     value = JSON.parse(settingsDraft.value)
   }
   catch {
-    error.value = '主题设置必须是有效的 JSON 对象。'
+    themeAction.clearFeedback()
+    themeError.value = '主题设置必须是有效的 JSON 对象。'
     return
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    error.value = '主题设置必须是 JSON 对象。'
+    themeAction.clearFeedback()
+    themeError.value = '主题设置必须是 JSON 对象。'
     return
   }
-  await action(async () => {
+  if (deleteOutcome.value === 'saved')
+    deleteAction.clearFeedback()
+  await themeAction.run(async () => {
     await getSharedApi().post(`admin/theme/settings?theme=${encodeURIComponent(short)}`, value)
-  }, '主题设置已保存。')
+  }, {
+    message: '主题设置已保存。',
+  })
 }
 
-onMounted(() => void refresh().catch((cause) => {
-  error.value = cause instanceof Error
-    ? cause.message
-    : String(cause)
-}))
+async function resyncThemeAction(): Promise<void> {
+  await themeAction.resync('已重新同步主题列表。')
+}
+
+function openRemove(theme: ThemeManifest): void {
+  if (busy.value || !listing.value || !canDeleteTheme(theme, listing.value.active))
+    return
+  loadError.value = ''
+  deleteSuggestsResync.value = false
+  if (deleteOutcome.value === 'failed' || deleteOutcome.value === 'saved')
+    deleteAction.clearFeedback()
+  if (!themeNeedsResync.value)
+    themeAction.clearFeedback()
+  removingTarget.value = {
+    short: theme.short,
+    name: themeDisplayName(theme),
+  }
+}
+
+function closeRemove(): void {
+  if (busy.value)
+    return
+  removingTarget.value = null
+  deleteSuggestsResync.value = false
+  if (deleteOutcome.value === 'failed')
+    deleteAction.clearFeedback()
+}
+
+async function removeTheme(): Promise<void> {
+  if (!removingTarget.value || activeRemovingUncertain.value || removingTargetBlockedReason.value || busy.value)
+    return
+  const sessionGen = getSessionGeneration()
+  const { short, name } = removingTarget.value
+  deleteSuggestsResync.value = false
+  let failureStatus: number | undefined
+  const result = await deleteAction.run(async () => {
+    try {
+      await getSharedApi().post('admin/theme/delete', { theme: short })
+    }
+    catch (cause) {
+      if (cause instanceof ApiError)
+        failureStatus = cause.statusCode
+      throw cause
+    }
+  }, {
+    message: `已删除主题「${name}」（${short}）。`,
+    riskyWrite: true,
+    isUncertainError: isUncertainThemeDeleteError,
+    uncertainMessage: detail => `删除主题「${name}」（${short}）结果未确认（${detail}）。请先重新同步核对已安装主题列表，勿直接重复提交。`,
+    onCommitted: () => {
+      if (!isSameActiveSession(sessionGen, auth.loggedIn))
+        return
+      removingTarget.value = null
+      deleteSuggestsResync.value = false
+      unlockUncertainDelete(short)
+      if (listing.value) {
+        listing.value = {
+          ...listing.value,
+          themes: listing.value.themes.filter(item => item.short !== short),
+        }
+      }
+    },
+  })
+  if (result === 'failed' && (failureStatus === 404 || failureStatus === 409))
+    deleteSuggestsResync.value = true
+  if (result === 'uncertain') {
+    setThemeDeleteUncertainLock(sessionGen, auth.loggedIn, {
+      short,
+      name,
+      message: deleteError.value,
+      resyncError: '',
+    })
+  }
+}
+
+async function resyncDelete(entry?: PendingUncertainThemeDeleteLock): Promise<void> {
+  if (busy.value)
+    return
+  if (!entry) {
+    const synced = await deleteAction.resync('已重新同步主题列表。')
+    if (!disposed && synced)
+      deleteSuggestsResync.value = false
+    return
+  }
+  const sessionGen = getSessionGeneration()
+  entry.resyncError = ''
+  const ok = await deleteAction.resync({
+    verify: () => {
+      if (disposed || !listing.value || !isSameActiveSession(sessionGen, auth.loggedIn)) {
+        return {
+          resolved: false,
+          error: '',
+        }
+      }
+      const verified = verifyThemeDeleteResync(entry.short, entry.name, listing.value)
+      if (!verified) {
+        return {
+          resolved: false,
+          error: '',
+        }
+      }
+      unlockUncertainDelete(entry.short)
+      if (verified.deleted && removingTarget.value?.short === entry.short)
+        removingTarget.value = null
+      deleteSuggestsResync.value = false
+      return {
+        resolved: true,
+        message: verified.message,
+      }
+    },
+  })
+  if (!disposed && !ok && deleteResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn) && pendingDeleteLocks.value[entry.short])
+    pendingDeleteLocks.value[entry.short]!.resyncError = deleteResyncError.value
+}
+
+async function reloadInitial(): Promise<void> {
+  loadError.value = ''
+  try {
+    await refresh()
+  }
+  catch (cause) {
+    if (!disposed) {
+      loadError.value = cause instanceof Error
+        ? cause.message
+        : String(cause)
+    }
+  }
+}
+
+onMounted(() => void reloadInitial())
+onBeforeUnmount(() => {
+  disposed = true
+})
 </script>
 
 <template>
@@ -127,40 +329,87 @@ onMounted(() => void refresh().catch((cause) => {
         主题管理
       </h2>
       <p class="text-sm text-muted-foreground">
-        仅管理前台主题切换与受信任主题包安装，不改变后台样式；内置 Emerald 为默认主题。
+        仅管理前台主题切换、受信任主题包安装与未启用第三方主题删除，不改变后台样式；内置 Emerald 为默认主题且不可删除。
       </p>
     </div>
 
-    <p v-if="error" role="alert" class="rounded-xl border border-destructive/40 bg-card p-3 text-sm text-destructive">
-      {{ error }}
+    <div v-if="loadError" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p role="alert" class="text-sm text-destructive">
+        {{ loadError }}
+      </p>
+      <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="reloadInitial">
+        重新同步
+      </Button>
+    </div>
+    <div v-if="themeError" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p role="alert" class="text-sm text-destructive">
+        {{ themeError }}
+      </p>
+      <Button v-if="themeNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncThemeAction">
+        重新同步
+      </Button>
+    </div>
+    <p v-if="themeSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+      {{ themeSuccess }}
     </p>
-    <p v-if="success" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
-      {{ success }}
+    <div v-if="showListDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p role="alert" class="text-sm text-destructive">
+        {{ deleteError }}
+      </p>
+      <Button v-if="deleteNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete()">
+        重新同步
+      </Button>
+    </div>
+    <div v-if="removingTarget === null && activeDeleteLocks.length" class="space-y-2">
+      <div v-for="entry in activeDeleteLocks" :key="entry.short" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+        <p role="alert" class="text-sm text-destructive">
+          {{ formatPendingAlert(entry.message, entry.resyncError) }}
+        </p>
+        <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete(entry)">
+          重新同步
+        </Button>
+      </div>
+    </div>
+    <p v-if="removingTarget === null && deleteSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+      {{ deleteSuccess }}
     </p>
 
     <ul v-if="listing" aria-label="已安装主题列表" class="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
       <li v-for="theme in listing.themes" :key="theme.short" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
         <div class="min-w-0 flex-1 space-y-0.5">
-          <h3 class="font-medium text-foreground">
-            {{ localized(theme.name) }}
+          <h3 class="break-words font-medium text-foreground">
+            {{ themeDisplayName(theme) }}
           </h3>
           <p class="text-xs text-muted-foreground">
             {{ themeSubtitle(theme) }}
           </p>
           <p v-if="theme.description" class="pt-1 text-xs text-muted-foreground">
-            {{ localized(theme.description) }}
+            {{ localizedThemeValue(theme.description) }}
+          </p>
+          <p v-if="themeProtectionNote(theme, listing.active)" class="pt-0.5 text-xs text-muted-foreground">
+            {{ themeProtectionNote(theme, listing.active) }}
           </p>
         </div>
-        <div class="shrink-0">
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
           <span
-            v-if="listing.active === theme.short"
+            v-if="isActiveTheme(theme, listing.active)"
             class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-3 py-1 text-xs font-medium text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300"
           >
             <span class="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
             当前使用
           </span>
-          <Button v-else variant="outline" class="min-h-11" :disabled="busy" @click="activate(theme.short)">
+          <Button v-else type="button" variant="outline" class="min-h-11" :disabled="busy" @click="activate(theme.short)">
             启用主题
+          </Button>
+          <Button
+            v-if="canDeleteTheme(theme, listing.active)"
+            type="button"
+            variant="outline"
+            class="min-h-11"
+            :disabled="busy || Boolean(pendingDeleteLocks[theme.short])"
+            @click="openRemove(theme)"
+          >
+            删除主题
           </Button>
         </div>
       </li>
@@ -249,14 +498,14 @@ onMounted(() => void refresh().catch((cause) => {
           <span class="text-xs text-muted-foreground">
             {{ !selectedFile || !trusted ? '需选择 ZIP 并勾选信任' : '已满足安装条件' }}
           </span>
-          <Button class="min-h-11" :disabled="busy || !selectedFile || !trusted" @click="install">
+          <Button type="button" class="min-h-11" :disabled="busy || !selectedFile || !trusted" @click="install">
             {{ busy ? '正在处理…' : '安装主题' }}
           </Button>
         </div>
       </div>
     </div>
 
-    <div v-if="listing && listing.active !== 'emerald'" class="space-y-3 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+    <div v-if="listing && !isBuiltinTheme(listing.active)" class="space-y-3 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
       <div>
         <h3 class="text-sm font-semibold">
           当前主题设置
@@ -270,10 +519,60 @@ onMounted(() => void refresh().catch((cause) => {
         <textarea v-model="settingsDraft" class="min-h-40 w-full rounded-md border border-input bg-background p-3 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" spellcheck="false" :disabled="busy" />
       </label>
       <div class="flex justify-end">
-        <Button class="min-h-11" :disabled="busy" @click="saveSettings">
+        <Button type="button" class="min-h-11" :disabled="busy" @click="saveSettings">
           保存主题设置
         </Button>
       </div>
     </div>
+
+    <Dialog :open="removingTarget !== null" @update:open="value => { if (!value) closeRemove() }">
+      <DialogContent :show-close="!busy" @interact-outside="event => { if (busy) event.preventDefault() }" @escape-key-down="event => { if (busy) event.preventDefault() }">
+        <DialogHeader>
+          <DialogTitle>删除主题</DialogTitle>
+          <DialogDescription>
+            确认删除第三方主题「{{ removingTarget?.name }}」（标识：{{ removingTarget?.short }}）？此操作会从服务器永久移除该主题包文件及其独立主题设置（settings.json），且无法撤销。
+          </DialogDescription>
+        </DialogHeader>
+        <p class="text-sm text-muted-foreground">
+          不会影响站点设置、节点监控数据、告警规则或当前正在使用的主题；如需再次使用，可重新上传主题 ZIP（届时将恢复为默认设置）。
+        </p>
+        <p v-if="removingTargetBlockedReason" role="alert" class="text-sm text-destructive">
+          {{ removingTargetBlockedReason }}
+        </p>
+        <p v-else-if="activeRemovingUncertain" role="alert" class="text-sm text-destructive">
+          {{ formatPendingAlert(activeRemovingUncertain.message, activeRemovingUncertain.resyncError) }}
+        </p>
+        <p v-else-if="deleteError" role="alert" class="text-sm text-destructive">
+          {{ deleteError }}
+        </p>
+        <p v-if="!removingTargetBlockedReason && !activeRemovingUncertain && deleteSuccess" role="status" class="text-sm text-success">
+          {{ deleteSuccess }}
+        </p>
+        <DialogFooter>
+          <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="closeRemove">
+            取消
+          </Button>
+          <Button
+            v-if="showDialogResync && !removingTargetBlockedReason"
+            type="button"
+            variant="outline"
+            class="min-h-11"
+            :disabled="busy"
+            @click="resyncDelete(activeRemovingUncertain ?? undefined)"
+          >
+            重新同步
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            class="min-h-11"
+            :disabled="busy || Boolean(activeRemovingUncertain) || Boolean(removingTargetBlockedReason)"
+            @click="removeTheme"
+          >
+            {{ deleteBusy ? '正在删除…' : '确认删除主题' }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </section>
 </template>

@@ -6,7 +6,15 @@ komari-theme.json and dist/index.html at its root. Senlun accepts up to
 16 MiB compressed, 32 MiB expanded, 512 entries and 4 MiB per file. Paths,
 links, duplicate names and special files are rejected. A package is not
 activated on installation; activation is a separate administrator action.
-Returning to Emerald does not remove installed packages.
+Returning to Emerald does not remove installed packages. Administrators can
+delete an unused third-party package from Admin → Themes after confirming the
+deletion dialog. The built-in `emerald` theme and the currently active theme
+cannot be deleted; switch to `emerald` or another installed theme first (for
+example, switching away from `example-theme` before deleting it). Deleting a
+package removes `themes/<short>/` and its per-theme `settings.json` without
+changing site settings, SQLite databases, monitoring history, or other
+installed themes. Reinstalling the same package later starts cleanly with its
+manifest defaults.
 
 The administrator UI and login page always use the built-in Emerald bundle.
 Installed theme assets serve the public dashboard on the same origin. Theme
@@ -32,6 +40,16 @@ CSRF token for mutations:
 - POST /api/admin/theme/install with an application/zip body
 - POST /api/admin/theme/set with a JSON object containing theme
 - POST /api/admin/theme/settings?theme=SHORT with a JSON settings object
+- POST /api/admin/theme/delete with a JSON object containing `theme` (for example `{"theme": "example-theme"}`)
+
+`POST /api/admin/theme/delete` rejects unknown fields, invalid or reserved
+identifiers (`emerald` case-insensitively and `active`), symlinks or non-theme
+directories (`400`), uninstalled themes (`404`), and the currently active theme
+(`409`). Deletion atomically moves `themes/<short>` to a temporary `.delete-*`
+staging directory before recursive removal, cleans up interrupted staging
+directories on startup, and records a `theme.delete` configuration audit event.
+If cleanup, directory sync, or audit logging fails after unpublishing (`503`),
+refresh the theme list to verify current state before retrying.
 
 The list and mutation responses use the Komari standard response envelope.
 For installed themes, /api/public returns the selected theme identifier

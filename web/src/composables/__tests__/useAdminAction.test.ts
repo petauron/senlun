@@ -11,7 +11,9 @@ import {
   setEnrollUncertainLock,
   setNodeDangerUncertainLock,
   setProbeDeleteUncertainLock,
+  setThemeDeleteUncertainLock,
   setTrafficRemoveUncertainLock,
+  themeDeleteUncertainLocks,
   trafficRemoveUncertainLocks,
 } from '@/utils/adminUncertain'
 import { ApiError } from '@/utils/api'
@@ -244,12 +246,19 @@ describe('useAdminAction submission outcome classification', () => {
       message: 'stale channel delete',
       resyncError: '',
     })).toBe(false)
+    expect(setThemeDeleteUncertainLock(oldSessionGen, true, {
+      short: 'example-theme',
+      name: 'Example Theme',
+      message: 'stale theme delete',
+      resyncError: '',
+    })).toBe(false)
 
     expect(enrollUncertainLock.value).toBeNull()
     expect(nodeDangerUncertainLocks.value).toEqual({})
     expect(trafficRemoveUncertainLocks.value).toEqual({})
     expect(probeDeleteUncertainLocks.value).toEqual({})
     expect(alertConfigDeleteUncertainLocks.value).toEqual({})
+    expect(themeDeleteUncertainLocks.value).toEqual({})
 
     const activeGen = getSessionGeneration()
     expect(setEnrollUncertainLock(activeGen, false, 'logged out')).toBe(false)
@@ -270,14 +279,22 @@ describe('useAdminAction submission outcome classification', () => {
       message: 'current rule delete',
       resyncError: '',
     })).toBe(true)
+    expect(setThemeDeleteUncertainLock(activeGen, true, {
+      short: 'example-theme',
+      name: 'Example Theme',
+      message: 'current theme delete',
+      resyncError: '',
+    })).toBe(true)
     expect(enrollUncertainLock.value).toBe('current enroll')
     expect(probeDeleteUncertainLocks.value['probes:probe-1']?.name).toBe('Probe 1')
     expect(alertConfigDeleteUncertainLocks.value['alert-rules:rule-1']?.name).toBe('Rule 1')
+    expect(themeDeleteUncertainLocks.value['example-theme']?.name).toBe('Example Theme')
 
     clearAdminUncertainLocks()
     expect(enrollUncertainLock.value).toBeNull()
     expect(probeDeleteUncertainLocks.value).toEqual({})
     expect(alertConfigDeleteUncertainLocks.value).toEqual({})
+    expect(themeDeleteUncertainLocks.value).toEqual({})
   })
 })
 
