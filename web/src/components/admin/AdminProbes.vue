@@ -3,12 +3,12 @@ import type { RouteLocationNormalized } from 'vue-router'
 import type { ManagedNode, ProbeTask } from '@/utils/admin'
 import type { NodeScopeMode, NodeTargetScopeSummary } from '@/utils/adminEditing'
 import type { PendingUncertainConfigDeleteLock } from '@/utils/adminUncertain'
+import { Icon } from '@iconify/vue'
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AdminNodeScopeSelector from '@/components/admin/AdminNodeScopeSelector.vue'
 import ProbeHistory from '@/components/ProbeHistory.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { CardX } from '@/components/ui/card-x'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -72,6 +72,8 @@ function blank(): ProbeTask {
 
 const draft = ref<ProbeTask>(blank())
 const baseline = ref<ProbeTask>(blank())
+const editorOpen = ref(false)
+const showHistory = ref(false)
 const scopeMode = ref<NodeScopeMode>('scoped')
 const selectorResetNonce = ref(0)
 const pendingCreateId = ref('')
@@ -317,8 +319,10 @@ watch(
     }
     const live = probes.find(task => task.id === draft.value.id)
     if (!live) {
-      if (!hasUnsavedChanges.value)
+      if (!hasUnsavedChanges.value) {
         applyResetDraft(false)
+        editorOpen.value = false
+      }
       return
     }
     if (!hasUnsavedChanges.value) {
@@ -384,10 +388,13 @@ const unregisterDraft = draftRegistry?.register({
       const live = confirmedId
         ? props.probes.find(task => task.id === confirmedId)
         : undefined
-      if (live)
+      if (live) {
         applyEditTask(live, false)
-      else
+      }
+      else {
         applyResetDraft(false)
+        editorOpen.value = false
+      }
     }
     catch (cause) {
       saveError.value = cause instanceof Error
@@ -404,6 +411,30 @@ onBeforeUnmount(() => {
   unregisterDraft?.()
 })
 
+function startCreateTask(event?: MouseEvent): void {
+  if (busy.value)
+    return
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  if (triggerEl)
+    triggerEl.focus()
+  if (editorOpen.value && !draft.value.id) {
+    focusFormHeading()
+    return
+  }
+  draftGuard.requestSwitch(
+    '__new__',
+    '新增探测任务',
+    () => {
+      applyResetDraft(true)
+      editorOpen.value = true
+    },
+    triggerEl,
+    focusFormHeading,
+  )
+}
+
 function editTask(task: ProbeTask, event?: MouseEvent): void {
   if (busy.value)
     return
@@ -412,14 +443,17 @@ function editTask(task: ProbeTask, event?: MouseEvent): void {
     : null
   if (triggerEl)
     triggerEl.focus()
-  if (draft.value.id === task.id) {
+  if (editorOpen.value && draft.value.id === task.id) {
     focusFormHeading()
     return
   }
   draftGuard.requestSwitch(
     task.id,
     `探测任务「${task.name}」`,
-    () => applyEditTask(task),
+    () => {
+      applyEditTask(task)
+      editorOpen.value = true
+    },
     triggerEl,
     focusFormHeading,
   )
@@ -434,9 +468,12 @@ function cancelEdit(event?: MouseEvent): void {
   if (triggerEl)
     triggerEl.focus()
   draftGuard.requestSwitch(
-    '__new__',
-    '新增探测任务',
-    () => applyResetDraft(true),
+    '__list__',
+    '探测任务列表',
+    () => {
+      applyResetDraft(true)
+      editorOpen.value = false
+    },
     triggerEl,
   )
 }
@@ -521,6 +558,7 @@ async function save(): Promise<void> {
     message: '已保存探测任务',
     onCommitted: () => {
       applyResetDraft(false)
+      editorOpen.value = false
     },
   })
   if (result === 'uncertain') {
@@ -585,6 +623,7 @@ async function resyncSave(): Promise<void> {
           }
           else {
             applyResetDraft(false)
+            editorOpen.value = false
           }
         }
         if (pending.wasExisting) {
@@ -642,8 +681,10 @@ async function remove(): Promise<void> {
     },
   })
   if (committedDelete && isSameActiveSession(sessionGen, auth.loggedIn)) {
-    if (effectiveEditingId.value === id)
+    if (effectiveEditingId.value === id) {
       applyResetDraft(false)
+      editorOpen.value = false
+    }
     emit('probeDeleted', id)
     return
   }
@@ -696,10 +737,13 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
   if (verifiedDeleted && isSameActiveSession(sessionGen, auth.loggedIn)) {
     // Read-only resync must preserve dirty user edits (surfaced via editingTaskMissing) and block old UUID resurrection.
     if (effectiveEditingId.value === entry.id) {
-      if (!targetWasDirtyBeforeResync && !hasUnsavedChanges.value)
+      if (!targetWasDirtyBeforeResync && !hasUnsavedChanges.value) {
         applyResetDraft(false)
-      else
+        editorOpen.value = false
+      }
+      else {
         markPendingCreateRemoved(entry.id, entry.name)
+      }
     }
     return
   }
@@ -709,85 +753,164 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
 </script>
 
 <template>
-  <div class="space-y-4">
-    <CardX title="探测任务" content-class="space-y-4">
-      <div v-if="showListDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-card p-3">
+  <section aria-labelledby="probes-title" class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="probes-title" class="text-lg font-semibold tracking-tight">
+        探测任务
+      </h2>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          v-if="visibleNodes.length"
+          type="button"
+          variant="outline"
+          class="min-h-11"
+          :aria-expanded="showHistory"
+          aria-controls="probe-history-panel"
+          @click="showHistory = !showHistory"
+        >
+          {{ showHistory ? '收起历史结果' : '查看历史结果' }}
+        </Button>
+        <Button type="button" class="min-h-11" :disabled="busy" @click="startCreateTask($event)">
+          新增任务
+        </Button>
+      </div>
+    </div>
+
+    <div v-if="showListDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p role="alert" class="text-sm text-destructive">
+        {{ deleteError }}
+      </p>
+      <Button v-if="deleteNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete()">
+        重新同步
+      </Button>
+    </div>
+    <div v-if="removingTarget === null && activeDeleteLocks.length" class="space-y-2">
+      <div v-for="entry in activeDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
         <p role="alert" class="text-sm text-destructive">
-          {{ deleteError }}
+          {{ formatPendingAlert(entry.message, entry.resyncError) }}
         </p>
-        <Button v-if="deleteNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete()">
+        <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete(entry)">
           重新同步
         </Button>
       </div>
-      <div v-if="removingTarget === null && activeDeleteLocks.length" class="space-y-2">
-        <div v-for="entry in activeDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 p-3">
-          <p role="alert" class="text-sm text-destructive">
-            {{ formatPendingAlert(entry.message, entry.resyncError) }}
-          </p>
-          <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete(entry)">
-            重新同步
-          </Button>
-        </div>
-      </div>
-      <p v-if="removingTarget === null && deleteSuccess" role="status" class="text-sm text-success">
-        {{ deleteSuccess }}
+    </div>
+    <p v-if="removingTarget === null && deleteSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+      {{ deleteSuccess }}
+    </p>
+    <div v-if="!editorOpen && (saveAlert || showSaveResync)" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p v-if="saveAlert" role="alert" class="text-sm text-destructive">
+        {{ saveAlert }}
       </p>
-      <p v-if="!probes.length" class="text-sm text-muted-foreground">
-        尚无探测任务。Agent 会按配置主动探测并上报结果。
-      </p>
-      <ul v-else aria-label="探测任务列表" class="space-y-2">
-        <li
-          v-for="task in probes"
-          :key="task.id"
-          :data-editing="draft.id === task.id ? 'true' : undefined"
-          class="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 transition-colors"
-          :class="draft.id === task.id ? 'border-primary bg-primary/10' : 'border-border/80'"
-        >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <p class="font-medium break-words">
-                {{ task.name }}
-              </p>
-              <Badge :variant="task.enabled ? 'secondary' : 'outline'">
-                {{ task.enabled ? '启用' : '停用' }}
-              </Badge>
-              <Badge v-if="draft.id === task.id" variant="default">
-                正在编辑
-              </Badge>
-              <Badge v-if="draft.id === task.id && hasUnsavedChanges" variant="outline">
-                未保存
-              </Badge>
-            </div>
-            <p class="break-all text-sm text-muted-foreground">
-              {{ task.kind.toUpperCase() }} · {{ task.target }} · 每 {{ task.interval_seconds }} 秒 · 顺序 {{ task.weight }}
-            </p>
-            <div class="flex flex-wrap items-center gap-1.5 text-xs">
-              <Badge variant="outline">
-                {{ scopeSummary(task).label }}
-              </Badge>
-              <Badge v-if="scopeSummary(task).warningLabel" variant="destructive">
-                {{ scopeSummary(task).warningLabel }}
-              </Badge>
-            </div>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editTask(task, $event)">
-              编辑
-            </Button>
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove(task)">
-              删除
-            </Button>
-          </div>
-        </li>
-      </ul>
-    </CardX>
+      <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave">
+        重新同步
+      </Button>
+    </div>
+    <p v-if="!editorOpen && saveSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+      {{ saveSuccess }}
+    </p>
 
-    <CardX content-class="space-y-4">
-      <template #header>
+    <div class="overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+      <p v-if="!probes.length" class="p-4 text-sm text-muted-foreground">
+        尚无探测任务。点击右上角“新增任务”创建后，Agent 会按配置主动探测并上报结果。
+      </p>
+      <template v-else>
+        <div
+          aria-hidden="true"
+          class="hidden border-b border-border/70 bg-muted/25 px-4 py-2.5 text-xs font-medium text-muted-foreground md:grid md:grid-cols-[minmax(0,2.2fr)_5rem_5.5rem_minmax(0,1.25fr)_5.5rem_auto] md:items-center md:gap-3"
+        >
+          <span>任务与目标</span>
+          <span>显示顺序</span>
+          <span>间隔</span>
+          <span>执行节点</span>
+          <span>状态</span>
+          <span class="text-right">操作</span>
+        </div>
+        <ul aria-label="探测任务列表" class="divide-y divide-border/70">
+          <li
+            v-for="task in probes"
+            :key="task.id"
+            :data-editing="editorOpen && draft.id === task.id ? 'true' : undefined"
+            class="flex flex-col gap-3 px-4 py-3.5 transition-colors md:grid md:grid-cols-[minmax(0,2.2fr)_5rem_5.5rem_minmax(0,1.25fr)_5.5rem_auto] md:items-center md:gap-3"
+            :class="editorOpen && draft.id === task.id ? 'bg-emerald-500/8 dark:bg-emerald-500/12' : ''"
+          >
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <p class="font-medium break-words">
+                  {{ task.name }}
+                </p>
+                <Badge v-if="editorOpen && draft.id === task.id" variant="default">
+                  正在编辑
+                </Badge>
+                <Badge v-if="editorOpen && draft.id === task.id && hasUnsavedChanges" variant="outline">
+                  未保存
+                </Badge>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                  {{ task.kind.toUpperCase() }}
+                </span>
+                <span class="break-all">{{ task.target }}</span>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground md:contents md:text-sm">
+              <span class="md:text-foreground">
+                <span class="md:hidden">顺序 </span>{{ task.weight }}
+              </span>
+              <span class="md:text-foreground">
+                {{ task.interval_seconds }} 秒
+              </span>
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span class="text-foreground">{{ scopeSummary(task).label }}</span>
+                <Badge v-if="scopeSummary(task).warningLabel" variant="destructive">
+                  {{ scopeSummary(task).warningLabel }}
+                </Badge>
+              </div>
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium">
+                <span
+                  class="size-2 shrink-0 rounded-full"
+                  :class="task.enabled ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-muted-foreground/50'"
+                  aria-hidden="true"
+                />
+                <span :class="task.enabled ? 'text-emerald-800 dark:text-emerald-300' : 'text-muted-foreground'">
+                  {{ task.enabled ? '已启用' : '已停用' }}
+                </span>
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editTask(task, $event)">
+                编辑
+              </Button>
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove(task)">
+                删除
+              </Button>
+            </div>
+          </li>
+        </ul>
+      </template>
+    </div>
+
+    <p class="text-xs text-muted-foreground">
+      按显示顺序升序排列，同值按创建顺序；历史延迟趋势图按需通过「查看历史结果」打开，避免首屏过长。
+    </p>
+
+    <section v-if="editorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-3">
         <div class="flex flex-wrap items-center gap-2">
-          <h2 ref="formHeadingRef" tabindex="-1" class="font-medium outline-none">
+          <Button
+            type="button"
+            variant="ghost"
+            class="-ml-2 min-h-10 px-2 text-emerald-800 hover:text-emerald-900 dark:text-emerald-300 dark:hover:text-emerald-200"
+            :disabled="busy"
+            @click="cancelEdit($event)"
+          >
+            <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
+            返回探测任务
+          </Button>
+          <h3 ref="formHeadingRef" tabindex="-1" class="text-base font-semibold outline-none">
             {{ draft.id ? '编辑探测任务' : '新增探测任务' }}
-          </h2>
+          </h3>
           <Badge v-if="draft.id && (baseline.name || removedTaskName)" variant="secondary">
             {{ baseline.name || removedTaskName }}
           </Badge>
@@ -795,26 +918,49 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
             未保存
           </Badge>
         </div>
-      </template>
-      <p v-if="editingTaskMissing" role="alert" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive">
-        当前正在编辑的探测任务「{{ baseline.name || removedTaskName || draft.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中供核对或复制，请点击“取消编辑”返回新增态。
+      </div>
+
+      <p v-if="editingTaskMissing" role="alert" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive">
+        当前正在编辑的探测任务「{{ baseline.name || removedTaskName || draft.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中供核对或复制，请点击“取消编辑”返回列表。
       </p>
-      <p v-else-if="hasUnsavedChanges" role="status" class="text-sm text-muted-foreground">
+      <p v-else-if="hasUnsavedChanges" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+        <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
         有未保存修改；切换编辑对象、切换栏目或主动刷新前会提示确认。
       </p>
+
       <form class="space-y-4" :aria-busy="busy" @submit.prevent="save">
-        <fieldset :disabled="busy" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <label class="grid gap-2 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
-          <label class="grid gap-2 text-sm">显示顺序<Input v-model.number="draft.weight" class="h-11" type="number" min="-100000" max="100000" step="1" required /></label>
-          <label class="grid gap-2 text-sm">类型<SelectControl v-model="draft.kind" aria-label="类型" :disabled="busy" :options="[{ value: 'icmp', label: 'ICMP' }, { value: 'tcp', label: 'TCP' }, { value: 'http', label: 'HTTP / HTTPS' }]" /></label>
-          <label class="grid gap-2 text-sm">目标<Input v-model="draft.target" class="h-11" :placeholder="targetPlaceholder" maxlength="2048" required /></label>
-          <label class="grid gap-2 text-sm">间隔（秒）<Input v-model="draft.interval_seconds" class="h-11" type="number" min="5" max="3600" required /></label>
-          <label class="grid gap-2 text-sm">超时（秒）<Input v-model="draft.timeout_seconds" class="h-11" type="number" min="1" :max="Math.min(30, draft.interval_seconds)" required /></label>
-          <label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="draft.enabled" type="checkbox" class="size-4 accent-primary">启用任务</label>
+        <fieldset :disabled="busy" class="m-0 grid gap-4 border-0 p-0 sm:grid-cols-2 lg:grid-cols-3">
+          <legend class="sr-only">
+            探测任务参数
+          </legend>
+          <label class="grid gap-1.5 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
+          <label class="grid gap-1.5 text-sm">类型<SelectControl v-model="draft.kind" aria-label="类型" :disabled="busy" :options="[{ value: 'icmp', label: 'ICMP' }, { value: 'tcp', label: 'TCP' }, { value: 'http', label: 'HTTP / HTTPS' }]" /></label>
+          <label class="grid gap-1.5 text-sm">目标<Input v-model="draft.target" class="h-11" :placeholder="targetPlaceholder" maxlength="2048" required /></label>
+          <div class="grid gap-1.5 text-sm">
+            <label for="probe-weight-input">显示顺序</label>
+            <Input
+              id="probe-weight-input"
+              v-model.number="draft.weight"
+              class="h-11"
+              type="number"
+              min="-100000"
+              max="100000"
+              step="1"
+              aria-describedby="probe-weight-help"
+              required
+            />
+            <p id="probe-weight-help" class="text-xs text-muted-foreground">
+              数值越小越靠前，同值按创建顺序；探测频率由间隔控制。
+            </p>
+          </div>
+          <label class="grid gap-1.5 self-start text-sm">间隔（秒）<Input v-model="draft.interval_seconds" class="h-11" type="number" min="5" max="3600" required /></label>
+          <label class="grid gap-1.5 self-start text-sm">超时（秒）<Input v-model="draft.timeout_seconds" class="h-11" type="number" min="1" :max="Math.min(30, draft.interval_seconds)" required /></label>
+          <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2 lg:col-span-3">
+            <input v-model="draft.enabled" type="checkbox" class="size-4 accent-primary">
+            启用任务
+          </label>
         </fieldset>
-        <p class="text-xs text-muted-foreground">
-          显示顺序越小越靠前；相同数值按创建顺序排列，探测任务本身不受影响。
-        </p>
+
         <AdminNodeScopeSelector
           id-prefix="probe-nodes"
           legend="执行节点"
@@ -831,17 +977,34 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
           @update:selected-ids="handleSelectedNodesUpdate"
           @update:confirm-global-scope="handleConfirmGlobalUpdate"
         />
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="submit" class="min-h-11" :disabled="busy || editingTaskMissing">
-              {{ saveBusy ? '正在保存…' : '保存任务' }}
-            </Button>
-            <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave">
-              重新同步
-            </Button>
-            <Button v-if="draft.id" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelEdit($event)">
-              取消编辑
-            </Button>
+
+        <div class="space-y-2 border-t border-border/70 pt-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelEdit($event)">
+                取消编辑
+              </Button>
+              <button
+                v-if="draft.id && !editingTaskMissing"
+                type="button"
+                class="inline-flex min-h-11 items-center rounded-md px-2 text-sm font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                :disabled="busy"
+                @click="openRemove(liveEditingTask ?? draft)"
+              >
+                删除此任务…
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span v-if="needsGlobalConfirmation && !confirmGlobalScope" class="text-xs text-amber-800 dark:text-amber-300">
+                请先勾选上方范围扩大确认
+              </span>
+              <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave">
+                重新同步
+              </Button>
+              <Button type="submit" class="min-h-11" :disabled="busy || editingTaskMissing">
+                {{ saveBusy ? '正在保存…' : '保存任务' }}
+              </Button>
+            </div>
           </div>
           <p v-if="saveValidationError" role="alert" class="text-sm text-destructive">
             {{ saveValidationError }}
@@ -854,12 +1017,19 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
           </p>
         </div>
       </form>
-    </CardX>
+    </section>
 
-    <CardX v-if="visibleNodes.length" title="探测结果">
-      <label for="probe-result-node" class="grid gap-2 text-sm">选择节点<SelectControl id="probe-result-node" v-model="resultNode" aria-label="选择节点" :options="visibleNodes.map(node => ({ value: node.id, label: node.name }))" /></label>
-    </CardX>
-    <ProbeHistory v-if="resultNode" :uuid="resultNode" />
+    <section v-if="showHistory && visibleNodes.length" id="probe-history-panel" aria-label="探测历史结果" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+        <label for="probe-result-node" class="text-sm font-semibold">
+          历史延迟结果 · 选择节点
+        </label>
+        <div class="grid w-full sm:w-64">
+          <SelectControl id="probe-result-node" v-model="resultNode" aria-label="选择节点" :options="visibleNodes.map(node => ({ value: node.id, label: node.name }))" />
+        </div>
+      </div>
+      <ProbeHistory v-if="resultNode" :uuid="resultNode" />
+    </section>
 
     <Dialog :open="draftGuardOpen" @update:open="value => { if (!value) cancelDraftGuard() }">
       <DialogContent @close-auto-focus="restoreDraftGuardFocus">
@@ -920,5 +1090,5 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  </div>
+  </section>
 </template>

@@ -155,14 +155,19 @@ function clearSearch(): void {
 </script>
 
 <template>
-  <fieldset :disabled="disabled" class="space-y-3 rounded-md border p-3">
-    <legend class="px-1 text-sm font-medium">
+  <fieldset :disabled="disabled" class="m-0 space-y-3 rounded-xl border border-border/80 bg-muted/15 p-3.5">
+    <legend class="sr-only">
       {{ legend }}
     </legend>
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <p class="text-xs text-muted-foreground">
-        选择范围模式；模式仅用于表单编辑，不改变服务端配置结构。
-      </p>
+      <div class="space-y-0.5">
+        <p class="text-sm font-medium text-foreground">
+          {{ legend }}
+        </p>
+        <p class="text-xs text-muted-foreground">
+          选择范围模式；模式仅用于表单编辑，不改变服务端配置结构。
+        </p>
+      </div>
       <Badge :variant="scopeMode === 'all' ? 'default' : 'secondary'">
         {{ scopeBadgeLabel }}
       </Badge>
@@ -174,8 +179,8 @@ function clearSearch(): void {
       :class="compact ? 'grid-cols-1' : 'sm:grid-cols-2'"
     >
       <div
-        class="rounded-md border p-2.5 text-sm transition-colors"
-        :class="scopeMode === 'scoped' ? 'border-primary bg-secondary/70' : 'border-border bg-background'"
+        class="rounded-lg border p-2.5 text-sm transition-colors"
+        :class="scopeMode === 'scoped' ? 'border-emerald-700/60 bg-emerald-500/8 dark:border-emerald-400/60 dark:bg-emerald-500/12' : 'border-border bg-card'"
       >
         <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium">
           <input
@@ -194,8 +199,8 @@ function clearSearch(): void {
         </p>
       </div>
       <div
-        class="rounded-md border p-2.5 text-sm transition-colors"
-        :class="scopeMode === 'all' ? 'border-primary bg-secondary/70' : 'border-border bg-background'"
+        class="rounded-lg border p-2.5 text-sm transition-colors"
+        :class="scopeMode === 'all' ? 'border-emerald-700/60 bg-emerald-500/8 dark:border-emerald-400/60 dark:bg-emerald-500/12' : 'border-border bg-card'"
       >
         <label class="flex min-h-9 cursor-pointer items-center gap-2 font-medium">
           <input
@@ -341,11 +346,11 @@ function clearSearch(): void {
       </div>
     </template>
 
-    <div v-if="needsGlobalConfirmation" class="space-y-2 rounded-md border border-destructive/40 p-3 text-xs">
-      <p class="text-destructive">
+    <div v-if="needsGlobalConfirmation" class="space-y-2 rounded-lg border border-amber-500/40 bg-amber-50/70 p-3 text-xs text-amber-950 dark:bg-amber-500/10 dark:text-amber-200">
+      <p class="leading-relaxed">
         {{ globalConfirmWarning }}
       </p>
-      <label class="flex min-h-9 items-center gap-2 text-sm">
+      <label class="flex min-h-9 cursor-pointer items-center gap-2 text-sm font-medium text-foreground">
         <input
           type="checkbox"
           :checked="confirmGlobalScope"
