@@ -3,11 +3,11 @@ import type { RouteLocationNormalized } from 'vue-router'
 import type { AlertRule, Incident, ManagedNode, NotificationChannel } from '@/utils/admin'
 import type { AlertChannelSummary, NodeScopeMode, NodeTargetScopeSummary } from '@/utils/adminEditing'
 import type { AlertConfigDeleteKind, PendingUncertainConfigDeleteLock } from '@/utils/adminUncertain'
+import { Icon } from '@iconify/vue'
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AdminNodeScopeSelector from '@/components/admin/AdminNodeScopeSelector.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { CardX } from '@/components/ui/card-x'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -97,6 +97,12 @@ function emptyRule(): AlertRule {
     enabled: true,
   }
 }
+
+type AlertsViewTab = 'rules' | 'channels' | 'incidents'
+
+const activeTab = ref<AlertsViewTab>('rules')
+const ruleEditorOpen = ref(false)
+const channelEditorOpen = ref(false)
 
 const channel = ref<NotificationChannel>(emptyChannel())
 const channelBaseline = ref<NotificationChannel>(emptyChannel())
@@ -320,6 +326,54 @@ const metricLabels = {
 }
 const metricOptions = Object.entries(metricLabels).map(([value, label]) => ({ value, label }))
 const metricLabel = (metric: keyof typeof metricLabels) => metricLabels[metric]
+const alertTabs: { id: AlertsViewTab, label: string }[] = [
+  { id: 'rules', label: '告警规则' },
+  { id: 'channels', label: '通知渠道' },
+  { id: 'incidents', label: '告警事件' },
+]
+
+function formatRuleCondition(item: AlertRule): string {
+  const base = metricLabel(item.metric)
+  if (item.metric === 'offline')
+    return `${base} · 持续 ${item.duration_seconds} 秒 · 冷却 ${item.cooldown_seconds} 秒`
+  if (item.metric === 'expiry')
+    return `${base} ≤ ${item.threshold} 天 · 持续 ${item.duration_seconds} 秒 · 冷却 ${item.cooldown_seconds} 秒`
+  return `${base} ≥ ${item.threshold}% · 持续 ${item.duration_seconds} 秒 · 冷却 ${item.cooldown_seconds} 秒`
+}
+
+function tabCount(tab: AlertsViewTab): number {
+  if (tab === 'rules')
+    return props.rules.length
+  if (tab === 'channels')
+    return props.channels.length
+  return props.incidents.length
+}
+
+function tabHasAttention(tab: AlertsViewTab): boolean {
+  if (tab === 'rules')
+    return hasUnsavedRule.value || ruleDeleteLocks.value.length > 0 || Boolean(pendingUncertainRuleSave.value)
+  if (tab === 'channels')
+    return hasUnsavedChannel.value || channelDeleteLocks.value.length > 0 || Boolean(pendingUncertainChannelSave.value)
+  return props.failures.length > 0
+}
+
+function handleTabKeydown(index: number, event: KeyboardEvent): void {
+  let nextIndex = -1
+  if (event.key === 'ArrowRight')
+    nextIndex = (index + 1) % alertTabs.length
+  else if (event.key === 'ArrowLeft')
+    nextIndex = (index - 1 + alertTabs.length) % alertTabs.length
+  else if (event.key === 'Home')
+    nextIndex = 0
+  else if (event.key === 'End')
+    nextIndex = alertTabs.length - 1
+  if (nextIndex < 0)
+    return
+  event.preventDefault()
+  const nextTab = alertTabs[nextIndex]!
+  activeTab.value = nextTab.id
+  void nextTick(() => document.getElementById(`alerts-tab-${nextTab.id}`)?.focus())
+}
 const thresholdLabel = computed(() => rule.value.metric === 'expiry'
   ? '提前提醒（天）'
   : '阈值（%）')
@@ -478,8 +532,10 @@ watch(
     }
     const live = channels.find(item => item.id === channel.value.id)
     if (!live) {
-      if (!hasUnsavedChannel.value)
+      if (!hasUnsavedChannel.value) {
         applyResetChannel(false)
+        channelEditorOpen.value = false
+      }
       return
     }
     if (!hasUnsavedChannel.value) {
@@ -511,8 +567,10 @@ watch(
     }
     const live = rules.find(item => item.id === rule.value.id)
     if (!live) {
-      if (!hasUnsavedRule.value)
+      if (!hasUnsavedRule.value) {
         applyResetRule(false)
+        ruleEditorOpen.value = false
+      }
       return
     }
     if (!hasUnsavedRule.value) {
@@ -549,8 +607,8 @@ const draftGuardDescription = computed(() => {
     return ''
   if (action.kind === 'switch') {
     if (action.targetId.startsWith('channel:'))
-      return `切换到 ${action.targetLabel} 会丢弃当前通知渠道表单未保存的修改，不会影响下方告警规则草稿。`
-    return `切换到 ${action.targetLabel} 会丢弃当前告警规则表单未保存的修改，不会影响上方通知渠道草稿。`
+      return `切换到 ${action.targetLabel} 会丢弃当前通知渠道表单未保存的修改，不会影响告警规则草稿。`
+    return `切换到 ${action.targetLabel} 会丢弃当前告警规则表单未保存的修改，不会影响通知渠道草稿。`
   }
   const summary = dirtyDraftSummary.value || '当前表单'
   if (action.kind === 'refresh')
@@ -590,20 +648,26 @@ const unregisterDraft = draftRegistry?.register({
         const liveChannel = confirmedChannelId
           ? props.channels.find(item => item.id === confirmedChannelId)
           : undefined
-        if (liveChannel)
+        if (liveChannel) {
           applyEditChannel(liveChannel, false)
-        else
+        }
+        else {
           applyResetChannel(false)
+          channelEditorOpen.value = false
+        }
       }
       if (rule.value.id === confirmedRuleId && ruleEditRevision.value === confirmedRuleRevision) {
         pendingUncertainRuleSave.value = null
         const liveRule = confirmedRuleId
           ? props.rules.find(item => item.id === confirmedRuleId)
           : undefined
-        if (liveRule)
+        if (liveRule) {
           applyEditRule(liveRule, false)
-        else
+        }
+        else {
           applyResetRule(false)
+          ruleEditorOpen.value = false
+        }
       }
     }
     catch (cause) {
@@ -625,6 +689,37 @@ onBeforeUnmount(() => {
   unregisterDraft?.()
 })
 
+function startCreateChannel(event?: MouseEvent): void {
+  if (busy.value)
+    return
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  if (triggerEl)
+    triggerEl.focus()
+  activeTab.value = 'channels'
+  if (channelEditorOpen.value && !channel.value.id) {
+    focusChannelFormHeading()
+    return
+  }
+  if (!hasUnsavedChannel.value) {
+    applyResetChannel(true)
+    channelEditorOpen.value = true
+    focusChannelFormHeading()
+    return
+  }
+  draftGuard.requestSwitch(
+    'channel:__new__',
+    '新增通知渠道',
+    () => {
+      applyResetChannel(true)
+      channelEditorOpen.value = true
+    },
+    triggerEl,
+    focusChannelFormHeading,
+  )
+}
+
 function editChannel(item: NotificationChannel, event?: MouseEvent): void {
   if (busy.value)
     return
@@ -633,19 +728,24 @@ function editChannel(item: NotificationChannel, event?: MouseEvent): void {
     : null
   if (triggerEl)
     triggerEl.focus()
-  if (channel.value.id === item.id) {
+  activeTab.value = 'channels'
+  if (channelEditorOpen.value && channel.value.id === item.id) {
     focusChannelFormHeading()
     return
   }
   if (!hasUnsavedChannel.value) {
     applyEditChannel(item)
+    channelEditorOpen.value = true
     focusChannelFormHeading()
     return
   }
   draftGuard.requestSwitch(
     `channel:${item.id}`,
     `通知渠道「${item.name}」`,
-    () => applyEditChannel(item),
+    () => {
+      applyEditChannel(item)
+      channelEditorOpen.value = true
+    },
     triggerEl,
     focusChannelFormHeading,
   )
@@ -661,13 +761,48 @@ function cancelChannelEdit(event?: MouseEvent): void {
     triggerEl.focus()
   if (!hasUnsavedChannel.value) {
     applyResetChannel(true)
+    channelEditorOpen.value = false
     return
   }
   draftGuard.requestSwitch(
-    'channel:__new__',
-    '新增通知渠道',
-    () => applyResetChannel(true),
+    'channel:__list__',
+    '通知渠道列表',
+    () => {
+      applyResetChannel(true)
+      channelEditorOpen.value = false
+    },
     triggerEl,
+  )
+}
+
+function startCreateRule(event?: MouseEvent): void {
+  if (busy.value)
+    return
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  if (triggerEl)
+    triggerEl.focus()
+  activeTab.value = 'rules'
+  if (ruleEditorOpen.value && !rule.value.id) {
+    focusRuleFormHeading()
+    return
+  }
+  if (!hasUnsavedRule.value) {
+    applyResetRule(true)
+    ruleEditorOpen.value = true
+    focusRuleFormHeading()
+    return
+  }
+  draftGuard.requestSwitch(
+    'rule:__new__',
+    '新增告警规则',
+    () => {
+      applyResetRule(true)
+      ruleEditorOpen.value = true
+    },
+    triggerEl,
+    focusRuleFormHeading,
   )
 }
 
@@ -679,19 +814,24 @@ function editRule(item: AlertRule, event?: MouseEvent): void {
     : null
   if (triggerEl)
     triggerEl.focus()
-  if (rule.value.id === item.id) {
+  activeTab.value = 'rules'
+  if (ruleEditorOpen.value && rule.value.id === item.id) {
     focusRuleFormHeading()
     return
   }
   if (!hasUnsavedRule.value) {
     applyEditRule(item)
+    ruleEditorOpen.value = true
     focusRuleFormHeading()
     return
   }
   draftGuard.requestSwitch(
     `rule:${item.id}`,
     `告警规则「${item.name}」`,
-    () => applyEditRule(item),
+    () => {
+      applyEditRule(item)
+      ruleEditorOpen.value = true
+    },
     triggerEl,
     focusRuleFormHeading,
   )
@@ -707,12 +847,16 @@ function cancelRuleEdit(event?: MouseEvent): void {
     triggerEl.focus()
   if (!hasUnsavedRule.value) {
     applyResetRule(true)
+    ruleEditorOpen.value = false
     return
   }
   draftGuard.requestSwitch(
-    'rule:__new__',
-    '新增告警规则',
-    () => applyResetRule(true),
+    'rule:__list__',
+    '告警规则列表',
+    () => {
+      applyResetRule(true)
+      ruleEditorOpen.value = false
+    },
     triggerEl,
   )
 }
@@ -786,6 +930,7 @@ async function saveChannel(): Promise<void> {
     message: '已保存通知渠道',
     onCommitted: () => {
       applyResetChannel(false)
+      channelEditorOpen.value = false
     },
   })
   if (result === 'uncertain') {
@@ -833,10 +978,13 @@ async function resyncChannel(): Promise<void> {
           id: fresh.id,
         }, fresh)
       if (exactUneditedMatch) {
-        if (pending.wasExisting)
+        if (pending.wasExisting) {
           applyEditChannel(fresh, false)
-        else
+        }
+        else {
           applyResetChannel(false)
+          channelEditorOpen.value = false
+        }
         return {
           resolved: true,
           message: pending.wasExisting
@@ -914,6 +1062,7 @@ async function saveRule(): Promise<void> {
     message: '已保存告警规则',
     onCommitted: () => {
       applyResetRule(false)
+      ruleEditorOpen.value = false
     },
   })
   if (result === 'uncertain') {
@@ -978,6 +1127,7 @@ async function resyncRule(): Promise<void> {
           }
           else {
             applyResetRule(false)
+            ruleEditorOpen.value = false
           }
         }
         if (pending.wasExisting) {
@@ -1038,8 +1188,10 @@ async function remove(): Promise<void> {
   })
   if (committedDelete && isSameActiveSession(sessionGen, auth.loggedIn)) {
     if (item.kind === 'channels') {
-      if (effectiveChannelId.value === item.id)
+      if (effectiveChannelId.value === item.id) {
         applyResetChannel(false)
+        channelEditorOpen.value = false
+      }
       const ruleWasClean = !hasUnsavedRule.value
       rule.value.channel_ids = rule.value.channel_ids.filter(id => id !== item.id)
       if (ruleWasClean)
@@ -1047,8 +1199,10 @@ async function remove(): Promise<void> {
       emit('channelDeleted', item.id)
     }
     else {
-      if (effectiveRuleId.value === item.id)
+      if (effectiveRuleId.value === item.id) {
         applyResetRule(false)
+        ruleEditorOpen.value = false
+      }
       emit('ruleDeleted', item.id)
     }
     return
@@ -1111,17 +1265,23 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
     // Read-only resync must preserve dirty user edits (surfaced via editing*Missing) and block old UUID resurrection.
     if (entry.kind === 'channels') {
       if (effectiveChannelId.value === entry.id) {
-        if (!targetWasDirtyBeforeResync && !hasUnsavedChannel.value)
+        if (!targetWasDirtyBeforeResync && !hasUnsavedChannel.value) {
           applyResetChannel(false)
-        else
+          channelEditorOpen.value = false
+        }
+        else {
           markPendingNewChannelRemoved(entry.id, entry.name)
+        }
       }
     }
     else if (effectiveRuleId.value === entry.id) {
-      if (!targetWasDirtyBeforeResync && !hasUnsavedRule.value)
+      if (!targetWasDirtyBeforeResync && !hasUnsavedRule.value) {
         applyResetRule(false)
-      else
+        ruleEditorOpen.value = false
+      }
+      else {
         markPendingNewRuleRemoved(entry.id, entry.name)
+      }
     }
     return
   }
@@ -1131,114 +1291,54 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
 </script>
 
 <template>
-  <div class="space-y-4">
-    <CardX title="Webhook 通知渠道" content-class="space-y-4">
-      <p class="text-sm text-muted-foreground">
-        渠道默认关闭。显式启用后向配置的 HTTPS 地址发送节点名称与 ID、规则、状态、时间及简短原因；不发送 IP、凭据或原始指标快照。请妥善保管 URL 中的令牌。
-      </p>
-      <div v-if="showChannelDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-card p-3">
-        <p role="alert" class="text-sm text-destructive">
-          {{ deleteError }}
-        </p>
-        <Button v-if="deleteNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete()">
-          重新同步
+  <section aria-labelledby="alerts-title" class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="alerts-title" class="text-lg font-semibold tracking-tight">
+        通知与告警
+      </h2>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button v-if="activeTab === 'rules'" type="button" class="min-h-11" :disabled="busy" @click="startCreateRule($event)">
+          新增规则
+        </Button>
+        <Button v-else-if="activeTab === 'channels'" type="button" class="min-h-11" :disabled="busy" @click="startCreateChannel($event)">
+          新增渠道
         </Button>
       </div>
-      <div v-if="removingTarget === null && channelDeleteLocks.length" class="space-y-2">
-        <div v-for="entry in channelDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 p-3">
-          <p role="alert" class="text-sm text-destructive">
-            {{ formatPendingAlert(entry.message, entry.resyncError) }}
-          </p>
-          <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete(entry)">
-            重新同步
-          </Button>
-        </div>
-      </div>
-      <p v-if="removingTarget === null && lastDeleteKind === 'channels' && deleteSuccess" role="status" class="text-sm text-success">
-        {{ deleteSuccess }}
-      </p>
-      <ul v-if="channels.length" aria-label="通知渠道列表" class="space-y-2">
-        <li
-          v-for="item in channels"
-          :key="item.id"
-          :data-editing="channel.id === item.id ? 'true' : undefined"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 transition-colors"
-          :class="channel.id === item.id ? 'border-primary bg-primary/10' : 'border-border/80'"
-        >
-          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-            <p class="font-medium break-words">
-              {{ item.name }}
-            </p>
-            <Badge :variant="item.enabled ? 'secondary' : 'outline'">
-              {{ item.enabled ? '启用' : '停用' }}
-            </Badge>
-            <Badge v-if="channel.id === item.id" variant="default">
-              正在编辑
-            </Badge>
-            <Badge v-if="channel.id === item.id && hasUnsavedChannel" variant="outline">
-              未保存
-            </Badge>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editChannel(item, $event)">
-              编辑
-            </Button>
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'channels', id: item.id, name: item.name })">
-              删除
-            </Button>
-          </div>
-        </li>
-      </ul>
-      <form class="space-y-4 border-t pt-4" :aria-busy="busy" @submit.prevent="saveChannel">
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 ref="channelFormHeadingRef" tabindex="-1" class="font-medium outline-none">
-            {{ channel.id ? '编辑渠道' : '新增渠道' }}
-          </h3>
-          <Badge v-if="channel.id && (channelBaseline.name || removedChannelName)" variant="secondary">
-            {{ channelBaseline.name || removedChannelName }}
-          </Badge>
-          <Badge v-if="hasUnsavedChannel" variant="outline">
-            未保存
-          </Badge>
-        </div>
-        <p v-if="editingChannelMissing" role="alert" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive">
-          当前正在编辑的通知渠道「{{ channelBaseline.name || removedChannelName || channel.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中，请点击“取消编辑”返回新增态。
-        </p>
-        <p v-else-if="hasUnsavedChannel" role="status" class="text-sm text-muted-foreground">
-          通知渠道表单有未保存修改；仅在切换通知渠道、离开栏目或主动刷新时提示，不会影响下方告警规则草稿。
-        </p>
-        <fieldset :disabled="busy" class="grid gap-4 sm:grid-cols-2">
-          <label class="grid gap-2 text-sm">渠道名称<Input v-model="channel.name" class="h-11" required maxlength="128" /></label>
-          <label class="grid gap-2 text-sm">Webhook URL<Input v-model="channel.url" class="h-11" type="url" pattern="https://.*" autocomplete="off" required maxlength="2048" placeholder="https://" /></label>
-          <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2"><input v-model="channel.enabled" type="checkbox" class="size-4 accent-primary">启用渠道并允许发送上述告警信息</label>
-        </fieldset>
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="submit" class="min-h-11" :disabled="busy || editingChannelMissing">
-              {{ channelBusy ? '正在保存…' : '保存渠道' }}
-            </Button>
-            <Button v-if="showChannelResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncChannel">
-              重新同步
-            </Button>
-            <Button v-if="channel.id" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelChannelEdit($event)">
-              取消编辑
-            </Button>
-          </div>
-          <p v-if="channelAlert" role="alert" class="text-sm text-destructive">
-            {{ channelAlert }}
-          </p>
-          <p v-if="channelSuccess" role="status" class="text-sm text-success">
-            {{ channelSuccess }}
-          </p>
-        </div>
-      </form>
-    </CardX>
+    </div>
 
-    <CardX title="告警规则" content-class="space-y-4">
-      <p class="text-sm text-muted-foreground">
-        流量告警使用每个节点已保存的流量来源，与卡片和列表一致。服务商数据过期、失败或额度缺失时暂停判定，不切回本地，也不将缺数据当作恢复。
-      </p>
-      <div v-if="showRuleDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-card p-3">
+    <div role="tablist" aria-label="通知与告警视图" class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border/80">
+      <button
+        v-for="(tab, index) in alertTabs"
+        :id="`alerts-tab-${tab.id}`"
+        :key="tab.id"
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === tab.id"
+        :aria-controls="`alerts-panel-${tab.id}`"
+        :tabindex="activeTab === tab.id ? 0 : -1"
+        class="-mb-px inline-flex min-h-11 items-center gap-1.5 border-b-2 px-0.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        :class="activeTab === tab.id
+          ? 'border-emerald-700 font-semibold text-emerald-800 dark:border-emerald-400 dark:text-emerald-300'
+          : 'border-transparent text-muted-foreground hover:text-foreground'"
+        @click="activeTab = tab.id"
+        @keydown="handleTabKeydown(index, $event)"
+      >
+        <span>{{ tab.label }}</span>
+        <span class="rounded-full bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+          {{ tabCount(tab.id) }}
+        </span>
+        <span v-if="tabHasAttention(tab.id)" class="size-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+      </button>
+    </div>
+
+    <div
+      v-show="activeTab === 'rules'"
+      id="alerts-panel-rules"
+      role="tabpanel"
+      aria-labelledby="alerts-tab-rules"
+      class="space-y-4"
+    >
+      <div v-if="showRuleDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
         <p role="alert" class="text-sm text-destructive">
           {{ deleteError }}
         </p>
@@ -1247,7 +1347,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
         </Button>
       </div>
       <div v-if="removingTarget === null && ruleDeleteLocks.length" class="space-y-2">
-        <div v-for="entry in ruleDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 p-3">
+        <div v-for="entry in ruleDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
           <p role="alert" class="text-sm text-destructive">
             {{ formatPendingAlert(entry.message, entry.resyncError) }}
           </p>
@@ -1256,66 +1356,116 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
           </Button>
         </div>
       </div>
-      <p v-if="removingTarget === null && lastDeleteKind === 'alert-rules' && deleteSuccess" role="status" class="text-sm text-success">
+      <p v-if="removingTarget === null && lastDeleteKind === 'alert-rules' && deleteSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
         {{ deleteSuccess }}
       </p>
-      <p v-if="!rules.length" class="text-sm text-muted-foreground">
-        尚无告警规则。选择告警条件即可启用站内告警，通知渠道可按需配置。
+      <div v-if="!ruleEditorOpen && (ruleAlert || showRuleResync)" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+        <p v-if="ruleAlert" role="alert" class="text-sm text-destructive">
+          {{ ruleAlert }}
+        </p>
+        <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule">
+          重新同步
+        </Button>
+      </div>
+      <p v-if="!ruleEditorOpen && ruleSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+        {{ ruleSuccess }}
       </p>
-      <ul v-else aria-label="告警规则列表" class="space-y-2">
-        <li
-          v-for="item in rules"
-          :key="item.id"
-          :data-editing="rule.id === item.id ? 'true' : undefined"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 transition-colors"
-          :class="rule.id === item.id ? 'border-primary bg-primary/10' : 'border-border/80'"
-        >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <p class="font-medium break-words">
-                {{ item.name }}
-              </p>
-              <Badge :variant="item.enabled ? 'secondary' : 'outline'">
-                {{ item.enabled ? '启用' : '停用' }}
-              </Badge>
-              <Badge v-if="rule.id === item.id" variant="default">
-                正在编辑
-              </Badge>
-              <Badge v-if="rule.id === item.id && hasUnsavedRule" variant="outline">
-                未保存
-              </Badge>
-            </div>
-            <p class="text-sm text-muted-foreground">
-              {{ metricLabel(item.metric) }} · 持续 {{ item.duration_seconds }} 秒 · 冷却 {{ item.cooldown_seconds }} 秒
-            </p>
-            <div class="flex flex-wrap items-center gap-1.5 text-xs">
-              <Badge variant="outline">
-                {{ ruleScopeSummary(item).label }}
-              </Badge>
-              <Badge v-if="ruleScopeSummary(item).warningLabel" variant="destructive">
-                {{ ruleScopeSummary(item).warningLabel }}
-              </Badge>
-              <Badge variant="outline">
-                {{ ruleChannelSummary(item).label }}
-              </Badge>
-              <Badge v-if="ruleChannelSummary(item).warningLabel" :variant="ruleChannelSummary(item).missingCount > 0 ? 'destructive' : 'secondary'">
-                {{ ruleChannelSummary(item).warningLabel }}
-              </Badge>
-            </div>
+
+      <div class="overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+        <p v-if="!rules.length" class="p-4 text-sm text-muted-foreground">
+          尚无告警规则。点击右上角“新增规则”即可启用站内告警，通知渠道可按需配置。
+        </p>
+        <template v-else>
+          <div
+            aria-hidden="true"
+            class="hidden border-b border-border/70 bg-muted/25 px-4 py-2.5 text-xs font-medium text-muted-foreground md:grid md:grid-cols-[minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.2fr)_5.5rem_auto] md:items-center md:gap-3"
+          >
+            <span>告警规则</span>
+            <span>监测范围</span>
+            <span>通知去向</span>
+            <span>状态</span>
+            <span class="text-right">操作</span>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editRule(item, $event)">
-              编辑
-            </Button>
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'alert-rules', id: item.id, name: item.name })">
-              删除
-            </Button>
-          </div>
-        </li>
-      </ul>
-      <form class="space-y-4 border-t pt-4" :aria-busy="busy" @submit.prevent="saveRule">
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 ref="ruleFormHeadingRef" tabindex="-1" class="font-medium outline-none">
+          <ul aria-label="告警规则列表" class="divide-y divide-border/70">
+            <li
+              v-for="item in rules"
+              :key="item.id"
+              :data-editing="ruleEditorOpen && rule.id === item.id ? 'true' : undefined"
+              class="flex flex-col gap-3 px-4 py-3.5 transition-colors md:grid md:grid-cols-[minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.2fr)_5.5rem_auto] md:items-center md:gap-3"
+              :class="ruleEditorOpen && rule.id === item.id ? 'bg-emerald-500/8 dark:bg-emerald-500/12' : ''"
+            >
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <p class="font-medium break-words">
+                    {{ item.name }}
+                  </p>
+                  <Badge v-if="ruleEditorOpen && rule.id === item.id" variant="default">
+                    正在编辑
+                  </Badge>
+                  <Badge v-if="ruleEditorOpen && rule.id === item.id && hasUnsavedRule" variant="outline">
+                    未保存
+                  </Badge>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  {{ formatRuleCondition(item) }}
+                </p>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span class="text-foreground">{{ ruleScopeSummary(item).label }}</span>
+                <Badge v-if="ruleScopeSummary(item).warningLabel" variant="destructive">
+                  {{ ruleScopeSummary(item).warningLabel }}
+                </Badge>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span class="text-foreground">{{ ruleChannelSummary(item).label }}</span>
+                <Badge v-if="ruleChannelSummary(item).warningLabel" :variant="ruleChannelSummary(item).missingCount > 0 ? 'destructive' : 'secondary'">
+                  {{ ruleChannelSummary(item).warningLabel }}
+                </Badge>
+              </div>
+
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium">
+                <span
+                  class="size-2 shrink-0 rounded-full"
+                  :class="item.enabled ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-muted-foreground/50'"
+                  aria-hidden="true"
+                />
+                <span :class="item.enabled ? 'text-emerald-800 dark:text-emerald-300' : 'text-muted-foreground'">
+                  {{ item.enabled ? '已启用' : '已停用' }}
+                </span>
+              </span>
+
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editRule(item, $event)">
+                  编辑
+                </Button>
+                <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'alert-rules', id: item.id, name: item.name })">
+                  删除
+                </Button>
+              </div>
+            </li>
+          </ul>
+        </template>
+      </div>
+
+      <p class="text-xs leading-relaxed text-muted-foreground">
+        切换页签保留规则与渠道各自的未保存草稿；Webhook 渠道默认关闭，启用后仅发送节点名、ID 与状态摘要，不含 IP 或凭据。流量告警使用每个节点已保存的流量来源，服务商数据过期、失败或额度缺失时暂停判定，不切回本地，也不将缺数据当作恢复。
+      </p>
+
+      <section v-if="ruleEditorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+        <div class="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3">
+          <Button
+            type="button"
+            variant="ghost"
+            class="-ml-2 min-h-10 px-2 text-emerald-800 hover:text-emerald-900 dark:text-emerald-300 dark:hover:text-emerald-200"
+            :disabled="busy"
+            @click="cancelRuleEdit($event)"
+          >
+            <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
+            返回告警规则
+          </Button>
+          <h3 ref="ruleFormHeadingRef" tabindex="-1" class="text-base font-semibold outline-none">
             {{ rule.id ? '编辑规则' : '新增规则' }}
           </h3>
           <Badge v-if="rule.id && (ruleBaseline.name || removedRuleName)" variant="secondary">
@@ -1325,137 +1475,330 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
             未保存
           </Badge>
         </div>
-        <p v-if="editingRuleMissing" role="alert" class="rounded-md border border-destructive/40 p-3 text-sm text-destructive">
-          当前正在编辑的告警规则「{{ ruleBaseline.name || removedRuleName || rule.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中，请点击“取消编辑”返回新增态。
+
+        <p v-if="editingRuleMissing" role="alert" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive">
+          当前正在编辑的告警规则「{{ ruleBaseline.name || removedRuleName || rule.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中，请点击“取消编辑”返回列表。
         </p>
-        <p v-else-if="hasUnsavedRule" role="status" class="text-sm text-muted-foreground">
-          告警规则表单有未保存修改；仅在切换告警规则、离开栏目或主动刷新时提示，不会影响上方通知渠道草稿。
+        <p v-else-if="hasUnsavedRule" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+          <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+          告警规则表单有未保存修改；仅在切换告警规则、离开栏目或主动刷新时提示，不会影响通知渠道草稿。
         </p>
-        <fieldset :disabled="busy" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <label class="grid gap-2 text-sm">规则名称<Input v-model="rule.name" class="h-11" required maxlength="128" /></label>
-          <label class="grid gap-2 text-sm">监测条件<SelectControl v-model="rule.metric" aria-label="监测条件" :disabled="busy" :options="metricOptions" /></label>
-          <label v-if="rule.metric !== 'offline'" class="grid gap-2 text-sm">{{ thresholdLabel }}<Input v-model="rule.threshold" class="h-11" type="number" min="0" :max="rule.metric === 'expiry' ? 3650 : 100" step="any" required /></label>
-          <label class="grid gap-2 text-sm">持续时间（秒）<Input v-model="rule.duration_seconds" class="h-11" type="number" min="0" max="86400" required /></label>
-          <label class="grid gap-2 text-sm">通知冷却（秒）<Input v-model="rule.cooldown_seconds" class="h-11" type="number" min="60" max="604800" required /></label>
-          <label class="flex min-h-11 items-center gap-2 text-sm"><input v-model="rule.enabled" type="checkbox" class="size-4 accent-primary">启用规则</label>
-        </fieldset>
-        <div class="grid gap-4 sm:grid-cols-2">
-          <AdminNodeScopeSelector
-            id-prefix="alert-rule-nodes"
-            legend="监测节点"
-            :nodes="props.nodes"
-            :options="assignableNodes"
-            :scope-mode="ruleScopeMode"
-            :selected-ids="rule.node_ids"
-            :disabled="busy"
-            :needs-global-confirmation="needsGlobalConfirmation"
-            :confirm-global-scope="confirmGlobalScope"
-            global-confirm-warning="当前规则将应用于所有活动节点（含之后注册）且处于启用状态。为避免静默扩大告警范围，请选择活动节点、保持停用，或显式确认改为应用于所有活动节点。"
-            :reset-nonce="ruleSelectorResetNonce"
-            compact
-            @update:scope-mode="handleRuleScopeModeUpdate"
-            @update:selected-ids="handleRuleSelectedNodesUpdate"
-            @update:confirm-global-scope="handleRuleConfirmGlobalUpdate"
-          />
-          <fieldset :disabled="busy" class="rounded-md border p-3">
-            <legend class="px-1 text-sm font-medium">
-              通知渠道（可选）
+
+        <form class="space-y-4" :aria-busy="busy" @submit.prevent="saveRule">
+          <fieldset :disabled="busy" class="m-0 grid gap-4 border-0 p-0 sm:grid-cols-2 lg:grid-cols-3">
+            <legend class="sr-only">
+              告警规则参数
             </legend>
-            <p class="mb-2 text-xs text-muted-foreground">
-              不选择渠道时，仅记录站内告警事件。
-            </p>
-            <div class="max-h-64 space-y-2 overflow-auto">
-              <label v-for="item in selectableChannels" :key="item.id" class="flex min-h-9 items-center gap-2 text-sm" :class="item.missing ? 'text-destructive' : ''"><input v-model="rule.channel_ids" type="checkbox" :value="item.id" class="size-4 accent-primary">{{ item.label }}</label>
+            <label class="grid gap-1.5 text-sm">规则名称<Input v-model="rule.name" class="h-11" required maxlength="128" /></label>
+            <label class="grid gap-1.5 text-sm">监测条件<SelectControl v-model="rule.metric" aria-label="监测条件" :disabled="busy" :options="metricOptions" /></label>
+            <label v-if="rule.metric !== 'offline'" class="grid gap-1.5 text-sm">{{ thresholdLabel }}<Input v-model="rule.threshold" class="h-11" type="number" min="0" :max="rule.metric === 'expiry' ? 3650 : 100" step="any" required /></label>
+            <label class="grid gap-1.5 text-sm">持续时间（秒）<Input v-model="rule.duration_seconds" class="h-11" type="number" min="0" max="86400" required /></label>
+            <label class="grid gap-1.5 text-sm">通知冷却（秒）<Input v-model="rule.cooldown_seconds" class="h-11" type="number" min="60" max="604800" required /></label>
+            <label class="flex min-h-11 items-center gap-2 self-end text-sm"><input v-model="rule.enabled" type="checkbox" class="size-4 accent-primary">启用规则</label>
+          </fieldset>
+          <div class="grid gap-4 md:grid-cols-2">
+            <AdminNodeScopeSelector
+              id-prefix="alert-rule-nodes"
+              legend="监测节点"
+              :nodes="props.nodes"
+              :options="assignableNodes"
+              :scope-mode="ruleScopeMode"
+              :selected-ids="rule.node_ids"
+              :disabled="busy"
+              :needs-global-confirmation="needsGlobalConfirmation"
+              :confirm-global-scope="confirmGlobalScope"
+              global-confirm-warning="当前规则将应用于所有活动节点（含之后注册）且处于启用状态。为避免静默扩大告警范围，请选择活动节点、保持停用，或显式确认改为应用于所有活动节点。"
+              :reset-nonce="ruleSelectorResetNonce"
+              compact
+              @update:scope-mode="handleRuleScopeModeUpdate"
+              @update:selected-ids="handleRuleSelectedNodesUpdate"
+              @update:confirm-global-scope="handleRuleConfirmGlobalUpdate"
+            />
+            <fieldset :disabled="busy" class="m-0 space-y-2 rounded-xl border border-border/80 bg-muted/15 p-3.5">
+              <legend class="sr-only">
+                通知渠道（可选）
+              </legend>
+              <p class="text-sm font-medium text-foreground">
+                通知渠道（可选）
+              </p>
+              <p class="text-xs text-muted-foreground">
+                不选择渠道时，仅记录站内告警事件。
+              </p>
+              <div v-if="selectableChannels.length" class="max-h-64 space-y-2 overflow-auto">
+                <label v-for="item in selectableChannels" :key="item.id" class="flex min-h-9 items-center gap-2 text-sm" :class="item.missing ? 'text-destructive' : ''">
+                  <input v-model="rule.channel_ids" type="checkbox" :value="item.id" class="size-4 accent-primary">
+                  {{ item.label }}
+                </label>
+              </div>
+              <p v-else class="py-2 text-xs text-muted-foreground">
+                暂无已配置的通知渠道，可在「通知渠道」页签中新增。
+              </p>
+              <div v-if="hasMissingChannels" class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 p-2.5 text-xs">
+                <span class="text-destructive">草稿包含已失效渠道，请取消勾选或移除后再保存。</span>
+                <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="clearMissingChannels">
+                  移除失效渠道
+                </Button>
+              </div>
+            </fieldset>
+          </div>
+          <div class="space-y-2 border-t border-border/70 pt-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelRuleEdit($event)">
+                取消编辑
+              </Button>
+              <div class="flex flex-wrap items-center gap-2">
+                <span v-if="needsGlobalConfirmation && !confirmGlobalScope" class="text-xs text-amber-800 dark:text-amber-300">
+                  请先勾选上方范围扩大确认
+                </span>
+                <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule">
+                  重新同步
+                </Button>
+                <Button type="submit" class="min-h-11" :disabled="busy || editingRuleMissing">
+                  {{ ruleBusy ? '正在保存…' : '保存规则' }}
+                </Button>
+              </div>
             </div>
-            <div v-if="hasMissingChannels" class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 p-2 text-xs">
-              <span class="text-destructive">草稿包含已失效渠道，请取消勾选或移除后再保存。</span>
-              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="clearMissingChannels">
-                移除失效渠道
+            <p v-if="ruleValidationError" role="alert" class="text-sm text-destructive">
+              {{ ruleValidationError }}
+            </p>
+            <p v-if="ruleAlert" role="alert" class="text-sm text-destructive">
+              {{ ruleAlert }}
+            </p>
+            <p v-if="ruleSuccess" role="status" class="text-sm text-success">
+              {{ ruleSuccess }}
+            </p>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div
+      v-show="activeTab === 'channels'"
+      id="alerts-panel-channels"
+      role="tabpanel"
+      aria-labelledby="alerts-tab-channels"
+      class="space-y-4"
+    >
+      <p class="text-sm text-muted-foreground">
+        渠道默认关闭。显式启用后向配置的 HTTPS 地址发送节点名称与 ID、规则、状态、时间及简短原因；不发送 IP、凭据或原始指标快照。请妥善保管 URL 中的令牌。
+      </p>
+      <div v-if="showChannelDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+        <p role="alert" class="text-sm text-destructive">
+          {{ deleteError }}
+        </p>
+        <Button v-if="deleteNeedsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete()">
+          重新同步
+        </Button>
+      </div>
+      <div v-if="removingTarget === null && channelDeleteLocks.length" class="space-y-2">
+        <div v-for="entry in channelDeleteLocks" :key="entry.key" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+          <p role="alert" class="text-sm text-destructive">
+            {{ formatPendingAlert(entry.message, entry.resyncError) }}
+          </p>
+          <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncDelete(entry)">
+            重新同步
+          </Button>
+        </div>
+      </div>
+      <p v-if="removingTarget === null && lastDeleteKind === 'channels' && deleteSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+        {{ deleteSuccess }}
+      </p>
+      <div v-if="!channelEditorOpen && (channelAlert || showChannelResync)" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+        <p v-if="channelAlert" role="alert" class="text-sm text-destructive">
+          {{ channelAlert }}
+        </p>
+        <Button v-if="showChannelResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncChannel">
+          重新同步
+        </Button>
+      </div>
+      <p v-if="!channelEditorOpen && channelSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
+        {{ channelSuccess }}
+      </p>
+
+      <div class="overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+        <p v-if="!channels.length" class="p-4 text-sm text-muted-foreground">
+          尚无通知渠道。点击右上角“新增渠道”配置 Webhook，渠道默认保持关闭。
+        </p>
+        <ul v-else aria-label="通知渠道列表" class="divide-y divide-border/70">
+          <li
+            v-for="item in channels"
+            :key="item.id"
+            :data-editing="channelEditorOpen && channel.id === item.id ? 'true' : undefined"
+            class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors"
+            :class="channelEditorOpen && channel.id === item.id ? 'bg-emerald-500/8 dark:bg-emerald-500/12' : ''"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <p class="font-medium break-words">
+                {{ item.name }}
+              </p>
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium">
+                <span
+                  class="size-2 shrink-0 rounded-full"
+                  :class="item.enabled ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-muted-foreground/50'"
+                  aria-hidden="true"
+                />
+                <span :class="item.enabled ? 'text-emerald-800 dark:text-emerald-300' : 'text-muted-foreground'">
+                  {{ item.enabled ? '已启用' : '已停用' }}
+                </span>
+              </span>
+              <Badge v-if="channelEditorOpen && channel.id === item.id" variant="default">
+                正在编辑
+              </Badge>
+              <Badge v-if="channelEditorOpen && channel.id === item.id && hasUnsavedChannel" variant="outline">
+                未保存
+              </Badge>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editChannel(item, $event)">
+                编辑
+              </Button>
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'channels', id: item.id, name: item.name })">
+                删除
               </Button>
             </div>
-          </fieldset>
-        </div>
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <Button type="submit" class="min-h-11" :disabled="busy || editingRuleMissing">
-              {{ ruleBusy ? '正在保存…' : '保存规则' }}
-            </Button>
-            <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule">
-              重新同步
-            </Button>
-            <Button v-if="rule.id" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelRuleEdit($event)">
-              取消编辑
-            </Button>
-          </div>
-          <p v-if="ruleValidationError" role="alert" class="text-sm text-destructive">
-            {{ ruleValidationError }}
-          </p>
-          <p v-if="ruleAlert" role="alert" class="text-sm text-destructive">
-            {{ ruleAlert }}
-          </p>
-          <p v-if="ruleSuccess" role="status" class="text-sm text-success">
-            {{ ruleSuccess }}
-          </p>
-        </div>
-      </form>
-    </CardX>
-
-    <CardX title="告警事件">
-      <p v-if="!incidents.length" class="text-sm text-muted-foreground">
-        尚无告警事件。
-      </p>
-      <div v-else class="max-h-[32rem] overflow-auto">
-        <table class="w-full text-left text-sm">
-          <caption class="sr-only">
-            最近告警事件
-          </caption>
-          <thead>
-            <tr class="border-b">
-              <th class="p-2">
-                节点
-              </th>
-              <th class="p-2">
-                状态
-              </th>
-              <th class="p-2">
-                说明
-              </th>
-              <th class="p-2">
-                更新时间
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="incident in incidents" :key="incident.id" class="border-b">
-              <th class="p-2 font-medium">
-                {{ nodeName(incident.node_id) }}
-                <p v-if="rules.some(item => item.id === incident.rule_id && item.metric === 'traffic')" class="mt-1 max-w-xs text-xs font-normal text-muted-foreground">
-                  {{ trafficSelectionDetails(nodes.find(item => item.id === incident.node_id)?.selected_traffic) }}
-                  <span v-if="nodes.find(item => item.id === incident.node_id)?.selected_traffic?.percentage == null"> · 当前不可判定，保留既有事件状态</span>
-                </p>
-              </th>
-              <td class="p-2">
-                {{ incidentStatus(incident.status) }}
-              </td>
-              <td class="p-2">
-                {{ incident.message }}
-              </td>
-              <td class="whitespace-nowrap p-2">
-                {{ date(incident.updated_at_unix_ms) }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
+          </li>
+        </ul>
       </div>
-    </CardX>
 
-    <CardX v-if="failures.length" title="最近通知投递失败">
-      <ul class="max-h-64 space-y-2 overflow-auto text-sm">
-        <li v-for="(failure, index) in failures" :key="index">
-          <span class="text-muted-foreground">{{ date(failure.happened_at_unix_ms) }}</span> · {{ failure.subject }}
-        </li>
-      </ul>
-    </CardX>
+      <section v-if="channelEditorOpen" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+        <div class="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3">
+          <Button
+            type="button"
+            variant="ghost"
+            class="-ml-2 min-h-10 px-2 text-emerald-800 hover:text-emerald-900 dark:text-emerald-300 dark:hover:text-emerald-200"
+            :disabled="busy"
+            @click="cancelChannelEdit($event)"
+          >
+            <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
+            返回通知渠道
+          </Button>
+          <h3 ref="channelFormHeadingRef" tabindex="-1" class="text-base font-semibold outline-none">
+            {{ channel.id ? '编辑渠道' : '新增渠道' }}
+          </h3>
+          <Badge v-if="channel.id && (channelBaseline.name || removedChannelName)" variant="secondary">
+            {{ channelBaseline.name || removedChannelName }}
+          </Badge>
+          <Badge v-if="hasUnsavedChannel" variant="outline">
+            未保存
+          </Badge>
+        </div>
+
+        <p v-if="editingChannelMissing" role="alert" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive">
+          当前正在编辑的通知渠道「{{ channelBaseline.name || removedChannelName || channel.id }}」在最新同步中已不存在，无法继续保存。当前未保存输入仍保留在表单中，请点击“取消编辑”返回列表。
+        </p>
+        <p v-else-if="hasUnsavedChannel" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+          <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+          通知渠道表单有未保存修改；仅在切换通知渠道、离开栏目或主动刷新时提示，不会影响告警规则草稿。
+        </p>
+
+        <form class="space-y-4" :aria-busy="busy" @submit.prevent="saveChannel">
+          <fieldset :disabled="busy" class="m-0 grid gap-4 border-0 p-0 sm:grid-cols-2">
+            <legend class="sr-only">
+              Webhook 通知渠道参数
+            </legend>
+            <label class="grid gap-1.5 text-sm">渠道名称<Input v-model="channel.name" class="h-11" required maxlength="128" /></label>
+            <label class="grid gap-1.5 text-sm">Webhook URL<Input v-model="channel.url" class="h-11" type="url" pattern="https://.*" autocomplete="off" required maxlength="2048" placeholder="https://" /></label>
+            <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2"><input v-model="channel.enabled" type="checkbox" class="size-4 accent-primary">启用渠道并允许发送上述告警信息</label>
+          </fieldset>
+          <div class="space-y-2 border-t border-border/70 pt-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelChannelEdit($event)">
+                取消编辑
+              </Button>
+              <div class="flex flex-wrap items-center gap-2">
+                <Button v-if="showChannelResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncChannel">
+                  重新同步
+                </Button>
+                <Button type="submit" class="min-h-11" :disabled="busy || editingChannelMissing">
+                  {{ channelBusy ? '正在保存…' : '保存渠道' }}
+                </Button>
+              </div>
+            </div>
+            <p v-if="channelAlert" role="alert" class="text-sm text-destructive">
+              {{ channelAlert }}
+            </p>
+            <p v-if="channelSuccess" role="status" class="text-sm text-success">
+              {{ channelSuccess }}
+            </p>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <div
+      v-show="activeTab === 'incidents'"
+      id="alerts-panel-incidents"
+      role="tabpanel"
+      aria-labelledby="alerts-tab-incidents"
+      class="space-y-4"
+    >
+      <div class="overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+        <div class="border-b border-border/70 px-4 py-3">
+          <h3 class="text-sm font-semibold">
+            告警事件
+          </h3>
+        </div>
+        <p v-if="!incidents.length" class="p-4 text-sm text-muted-foreground">
+          尚无告警事件。
+        </p>
+        <div v-else class="max-h-[32rem] overflow-auto">
+          <table class="w-full text-left text-sm">
+            <caption class="sr-only">
+              最近告警事件
+            </caption>
+            <thead>
+              <tr class="border-b border-border/70 bg-muted/25 text-xs text-muted-foreground">
+                <th class="px-4 py-2.5 font-medium">
+                  节点
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  状态
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  说明
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  更新时间
+                </th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border/70">
+              <tr v-for="incident in incidents" :key="incident.id">
+                <th class="px-4 py-3 font-medium">
+                  {{ nodeName(incident.node_id) }}
+                  <p v-if="rules.some(item => item.id === incident.rule_id && item.metric === 'traffic')" class="mt-1 max-w-xs text-xs font-normal text-muted-foreground">
+                    {{ trafficSelectionDetails(nodes.find(item => item.id === incident.node_id)?.selected_traffic) }}
+                    <span v-if="nodes.find(item => item.id === incident.node_id)?.selected_traffic?.percentage == null"> · 当前不可判定，保留既有事件状态</span>
+                  </p>
+                </th>
+                <td class="px-4 py-3">
+                  {{ incidentStatus(incident.status) }}
+                </td>
+                <td class="px-4 py-3">
+                  {{ incident.message }}
+                </td>
+                <td class="whitespace-nowrap px-4 py-3 text-muted-foreground">
+                  {{ date(incident.updated_at_unix_ms) }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div v-if="failures.length" class="overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
+        <div class="border-b border-border/70 px-4 py-3">
+          <h3 class="text-sm font-semibold">
+            最近通知投递失败
+          </h3>
+        </div>
+        <ul class="max-h-64 divide-y divide-border/70 overflow-auto text-sm">
+          <li v-for="(failure, index) in failures" :key="index" class="px-4 py-2.5">
+            <span class="text-muted-foreground">{{ date(failure.happened_at_unix_ms) }}</span> · {{ failure.subject }}
+          </li>
+        </ul>
+      </div>
+    </div>
 
     <Dialog :open="draftGuardOpen" @update:open="value => { if (!value) cancelDraftGuard() }">
       <DialogContent @close-auto-focus="restoreDraftGuardFocus">
@@ -1508,5 +1851,5 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  </div>
+  </section>
 </template>
