@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ComponentPublicInstance } from 'vue'
 import type { RouteLocationNormalized } from 'vue-router'
 import type { AlertRule, Incident, ManagedNode, NotificationChannel } from '@/utils/admin'
 import type { AlertChannelSummary, NodeScopeMode, NodeTargetScopeSummary } from '@/utils/adminEditing'
@@ -99,10 +100,18 @@ function emptyRule(): AlertRule {
 }
 
 type AlertsViewTab = 'rules' | 'channels' | 'incidents'
+type AlertsEditorFocusOrigin = { kind: 'create' } | { kind: 'item', id: string }
 
 const activeTab = ref<AlertsViewTab>('rules')
 const ruleEditorOpen = ref(false)
 const channelEditorOpen = ref(false)
+const sectionHeadingRef = ref<HTMLElement | null>(null)
+const createRuleButtonRef = ref<HTMLElement | null>(null)
+const createChannelButtonRef = ref<HTMLElement | null>(null)
+const ruleEditButtonEls = new Map<string, HTMLElement>()
+const channelEditButtonEls = new Map<string, HTMLElement>()
+let ruleReturnOrigin: AlertsEditorFocusOrigin | null = null
+let channelReturnOrigin: AlertsEditorFocusOrigin | null = null
 
 const channel = ref<NotificationChannel>(emptyChannel())
 const channelBaseline = ref<NotificationChannel>(emptyChannel())
@@ -401,12 +410,86 @@ function ruleChannelSummary(item: AlertRule): AlertChannelSummary {
   return summarizeAlertChannels(item.channel_ids, props.channels)
 }
 
+function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
+  if (el instanceof HTMLElement)
+    return el
+  if (el && '$el' in el && el.$el instanceof HTMLElement)
+    return el.$el
+  return null
+}
+
+function setCreateRuleButtonRef(el: Element | ComponentPublicInstance | null): void {
+  createRuleButtonRef.value = resolveElement(el)
+}
+
+function setCreateChannelButtonRef(el: Element | ComponentPublicInstance | null): void {
+  createChannelButtonRef.value = resolveElement(el)
+}
+
+function setRuleEditButtonRef(id: string, el: Element | ComponentPublicInstance | null): void {
+  const resolved = resolveElement(el)
+  if (resolved)
+    ruleEditButtonEls.set(id, resolved)
+  else
+    ruleEditButtonEls.delete(id)
+}
+
+function setChannelEditButtonRef(id: string, el: Element | ComponentPublicInstance | null): void {
+  const resolved = resolveElement(el)
+  if (resolved)
+    channelEditButtonEls.set(id, resolved)
+  else
+    channelEditButtonEls.delete(id)
+}
+
 function focusChannelFormHeading(): void {
   void nextTick(() => scrollAndFocusHeading(channelFormHeadingRef.value))
 }
 
 function focusRuleFormHeading(): void {
   void nextTick(() => scrollAndFocusHeading(ruleFormHeadingRef.value))
+}
+
+function focusAfterRuleEditorClose(): void {
+  const origin = ruleReturnOrigin
+  ruleReturnOrigin = null
+  void nextTick(() => {
+    let candidate: HTMLElement | null = null
+    if (origin?.kind === 'item')
+      candidate = ruleEditButtonEls.get(origin.id) ?? null
+    else if (origin?.kind === 'create')
+      candidate = createRuleButtonRef.value
+    if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
+      candidate.focus({ preventScroll: true })
+      return
+    }
+    if (createRuleButtonRef.value?.isConnected && !(createRuleButtonRef.value instanceof HTMLButtonElement && createRuleButtonRef.value.disabled)) {
+      createRuleButtonRef.value.focus({ preventScroll: true })
+      return
+    }
+    sectionHeadingRef.value?.focus({ preventScroll: true })
+  })
+}
+
+function focusAfterChannelEditorClose(): void {
+  const origin = channelReturnOrigin
+  channelReturnOrigin = null
+  void nextTick(() => {
+    let candidate: HTMLElement | null = null
+    if (origin?.kind === 'item')
+      candidate = channelEditButtonEls.get(origin.id) ?? null
+    else if (origin?.kind === 'create')
+      candidate = createChannelButtonRef.value
+    if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
+      candidate.focus({ preventScroll: true })
+      return
+    }
+    if (createChannelButtonRef.value?.isConnected && !(createChannelButtonRef.value instanceof HTMLButtonElement && createChannelButtonRef.value.disabled)) {
+      createChannelButtonRef.value.focus({ preventScroll: true })
+      return
+    }
+    sectionHeadingRef.value?.focus({ preventScroll: true })
+  })
 }
 
 function applyResetChannel(clearFeedback = true): void {
@@ -703,6 +786,7 @@ function startCreateChannel(event?: MouseEvent): void {
     return
   }
   if (!hasUnsavedChannel.value) {
+    channelReturnOrigin = { kind: 'create' }
     applyResetChannel(true)
     channelEditorOpen.value = true
     focusChannelFormHeading()
@@ -712,6 +796,7 @@ function startCreateChannel(event?: MouseEvent): void {
     'channel:__new__',
     '新增通知渠道',
     () => {
+      channelReturnOrigin = { kind: 'create' }
       applyResetChannel(true)
       channelEditorOpen.value = true
     },
@@ -734,6 +819,7 @@ function editChannel(item: NotificationChannel, event?: MouseEvent): void {
     return
   }
   if (!hasUnsavedChannel.value) {
+    channelReturnOrigin = { kind: 'item', id: item.id }
     applyEditChannel(item)
     channelEditorOpen.value = true
     focusChannelFormHeading()
@@ -743,6 +829,7 @@ function editChannel(item: NotificationChannel, event?: MouseEvent): void {
     `channel:${item.id}`,
     `通知渠道「${item.name}」`,
     () => {
+      channelReturnOrigin = { kind: 'item', id: item.id }
       applyEditChannel(item)
       channelEditorOpen.value = true
     },
@@ -762,6 +849,7 @@ function cancelChannelEdit(event?: MouseEvent): void {
   if (!hasUnsavedChannel.value) {
     applyResetChannel(true)
     channelEditorOpen.value = false
+    focusAfterChannelEditorClose()
     return
   }
   draftGuard.requestSwitch(
@@ -772,6 +860,7 @@ function cancelChannelEdit(event?: MouseEvent): void {
       channelEditorOpen.value = false
     },
     triggerEl,
+    focusAfterChannelEditorClose,
   )
 }
 
@@ -789,6 +878,7 @@ function startCreateRule(event?: MouseEvent): void {
     return
   }
   if (!hasUnsavedRule.value) {
+    ruleReturnOrigin = { kind: 'create' }
     applyResetRule(true)
     ruleEditorOpen.value = true
     focusRuleFormHeading()
@@ -798,6 +888,7 @@ function startCreateRule(event?: MouseEvent): void {
     'rule:__new__',
     '新增告警规则',
     () => {
+      ruleReturnOrigin = { kind: 'create' }
       applyResetRule(true)
       ruleEditorOpen.value = true
     },
@@ -820,6 +911,7 @@ function editRule(item: AlertRule, event?: MouseEvent): void {
     return
   }
   if (!hasUnsavedRule.value) {
+    ruleReturnOrigin = { kind: 'item', id: item.id }
     applyEditRule(item)
     ruleEditorOpen.value = true
     focusRuleFormHeading()
@@ -829,6 +921,7 @@ function editRule(item: AlertRule, event?: MouseEvent): void {
     `rule:${item.id}`,
     `告警规则「${item.name}」`,
     () => {
+      ruleReturnOrigin = { kind: 'item', id: item.id }
       applyEditRule(item)
       ruleEditorOpen.value = true
     },
@@ -848,6 +941,7 @@ function cancelRuleEdit(event?: MouseEvent): void {
   if (!hasUnsavedRule.value) {
     applyResetRule(true)
     ruleEditorOpen.value = false
+    focusAfterRuleEditorClose()
     return
   }
   draftGuard.requestSwitch(
@@ -858,6 +952,7 @@ function cancelRuleEdit(event?: MouseEvent): void {
       ruleEditorOpen.value = false
     },
     triggerEl,
+    focusAfterRuleEditorClose,
   )
 }
 
@@ -924,6 +1019,7 @@ async function saveChannel(): Promise<void> {
   const submittedRevision = channelEditRevision.value
   const urlChanged = payload.url !== channelBaseline.value.url
   pendingUncertainChannelSave.value = null
+  let closedChannelEditor = false
   const result = await channelAction.run(async () => {
     await getSharedApi().post('admin/channels', payload)
   }, {
@@ -931,8 +1027,11 @@ async function saveChannel(): Promise<void> {
     onCommitted: () => {
       applyResetChannel(false)
       channelEditorOpen.value = false
+      closedChannelEditor = true
     },
   })
+  if (closedChannelEditor && !channelEditorOpen.value)
+    focusAfterChannelEditorClose()
   if (result === 'uncertain') {
     // Store minimal metadata only (never copy webhook URL / tokens into secondary state, shared locks, or alerts).
     pendingUncertainChannelSave.value = {
@@ -1056,6 +1155,7 @@ async function saveRule(): Promise<void> {
   })
   const submittedRevision = ruleEditRevision.value
   pendingUncertainRuleSave.value = null
+  let closedRuleEditor = false
   const result = await ruleAction.run(async () => {
     await getSharedApi().post('admin/alert-rules', submitted)
   }, {
@@ -1063,8 +1163,11 @@ async function saveRule(): Promise<void> {
     onCommitted: () => {
       applyResetRule(false)
       ruleEditorOpen.value = false
+      closedRuleEditor = true
     },
   })
+  if (closedRuleEditor && !ruleEditorOpen.value)
+    focusAfterRuleEditorClose()
   if (result === 'uncertain') {
     if (shouldGuardGlobalScope(submitted)) {
       unverifiedScopedRuleTarget.value = {
@@ -1293,14 +1396,14 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
 <template>
   <section aria-labelledby="alerts-title" class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="alerts-title" class="text-lg font-semibold tracking-tight">
+      <h2 id="alerts-title" ref="sectionHeadingRef" tabindex="-1" class="text-lg font-semibold tracking-tight outline-none">
         通知与告警
       </h2>
       <div class="flex flex-wrap items-center gap-2">
-        <Button v-if="activeTab === 'rules'" type="button" class="min-h-11" :disabled="busy" @click="startCreateRule($event)">
+        <Button v-if="activeTab === 'rules'" :ref="setCreateRuleButtonRef" type="button" class="min-h-11" :disabled="busy" @click="startCreateRule($event)">
           新增规则
         </Button>
-        <Button v-else-if="activeTab === 'channels'" type="button" class="min-h-11" :disabled="busy" @click="startCreateChannel($event)">
+        <Button v-else-if="activeTab === 'channels'" :ref="setCreateChannelButtonRef" type="button" class="min-h-11" :disabled="busy" @click="startCreateChannel($event)">
           新增渠道
         </Button>
       </div>
@@ -1437,7 +1540,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
               </span>
 
               <div class="flex flex-wrap items-center justify-end gap-2">
-                <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editRule(item, $event)">
+                <Button :ref="el => setRuleEditButtonRef(item.id, el)" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editRule(item, $event)">
                   编辑
                 </Button>
                 <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'alert-rules', id: item.id, name: item.name })">
@@ -1553,7 +1656,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
                 <Button v-if="showRuleResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncRule">
                   重新同步
                 </Button>
-                <Button type="submit" class="min-h-11" :disabled="busy || editingRuleMissing">
+                <Button type="submit" class="min-h-11" :disabled="busy || editingRuleMissing || (needsGlobalConfirmation && !confirmGlobalScope)">
                   {{ ruleBusy ? '正在保存…' : '保存规则' }}
                 </Button>
               </div>
@@ -1649,7 +1752,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
               </Badge>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editChannel(item, $event)">
+              <Button :ref="el => setChannelEditButtonRef(item.id, el)" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editChannel(item, $event)">
                 编辑
               </Button>
               <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove({ kind: 'channels', id: item.id, name: item.name })">

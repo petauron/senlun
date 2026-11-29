@@ -57,6 +57,14 @@ interface PendingUncertainNodeSave {
   resyncError: string
 }
 
+interface PendingCommittedNodeSave {
+  nodeId: string
+  nodeName: string
+  submitted: NodeDraftSnapshot
+  message: string
+  resyncError: string
+}
+
 interface PendingDangerConfirm {
   action: NodeDangerActionKind
   nodeId: string
@@ -70,6 +78,8 @@ interface IssuedSecretNotice {
   nodeName?: string
 }
 
+const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
+
 const props = defineProps<{ nodes: ManagedNode[], refresh: () => Promise<void> }>()
 const emit = defineEmits<{ nodeDeleted: [id: string] }>()
 const route = useRoute()
@@ -78,7 +88,7 @@ const auth = useAuthStore()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 
 const isDesktop = ref(typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-  ? window.matchMedia('(min-width: 1024px)').matches
+  ? window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY).matches
   : true)
 let desktopMediaQuery: MediaQueryList | null = null
 
@@ -198,13 +208,38 @@ const advancedExpanded = ref(false)
 const tagsEditorExpanded = ref(false)
 const dangerExpanded = ref(false)
 const pendingUncertainSaves = ref<Record<string, PendingUncertainNodeSave>>({})
+const pendingCommittedSaves = ref<Record<string, PendingCommittedNodeSave>>({})
 const pendingUncertainDangers = nodeDangerUncertainLocks
 let forceResetNextSync = false
 
 const showEditForm = computed(() => !isDesktop.value || isDesktopEditing.value)
-const selectedTagPreview = computed(() => parseTags(selected.value?.tags))
-const selectedSummarySubtitle = computed(() => {
+const currentPendingSave = computed(() => {
+  const id = selected.value?.id
+  if (!id)
+    return null
+  return pendingUncertainSaves.value[id] ?? null
+})
+const currentPendingCommittedSave = computed(() => {
+  const id = selected.value?.id
+  if (!id)
+    return null
+  return pendingCommittedSaves.value[id] ?? null
+})
+const summaryNode = computed<ManagedNode | undefined>(() => {
   const node = selected.value
+  if (!node)
+    return undefined
+  const committed = currentPendingCommittedSave.value
+  if (!committed)
+    return node
+  return {
+    ...node,
+    ...committed.submitted.draft,
+  }
+})
+const selectedTagPreview = computed(() => parseTags(summaryNode.value?.tags))
+const selectedSummarySubtitle = computed(() => {
+  const node = summaryNode.value
   if (!node)
     return ''
   return [
@@ -277,6 +312,7 @@ const {
   error: saveError,
   resyncError: saveResyncError,
   success: saveSuccess,
+  outcome: saveOutcome,
   needsResync: saveNeedsResync,
 } = saveAction
 const {
@@ -296,13 +332,6 @@ const hasUnsavedChanges = computed(() => isNodeDraftDirty({
   newTagText: newTagText.value,
 }, savedBaseline.value))
 
-const currentPendingSave = computed(() => {
-  const id = selected.value?.id
-  if (!id)
-    return null
-  return pendingUncertainSaves.value[id] ?? null
-})
-
 const saveAlert = computed(() => {
   const pending = currentPendingSave.value
   if (pending) {
@@ -310,9 +339,15 @@ const saveAlert = computed(() => {
       ? `${pending.message}（重新同步失败：${pending.resyncError}）`
       : pending.message
   }
+  const committed = currentPendingCommittedSave.value
+  if (committed) {
+    return committed.resyncError
+      ? `${committed.message}（重新同步失败：${committed.resyncError}）`
+      : committed.message
+  }
   return saveError.value
 })
-const showSaveResync = computed(() => saveNeedsResync.value || Boolean(currentPendingSave.value))
+const showSaveResync = computed(() => saveNeedsResync.value || Boolean(currentPendingSave.value) || Boolean(currentPendingCommittedSave.value))
 
 const activeConfirmMeta = computed(() => confirmTarget.value
   ? NODE_DANGER_ACTIONS[confirmTarget.value.action]
@@ -419,6 +454,20 @@ function clearFiltersAndFocusSearch(): void {
   })
 }
 
+function loadDraftFromSnapshot(nodeId: string, snapshot: NodeDraftSnapshot): void {
+  draft.value = cloneNodeDraft(snapshot.draft)
+  savedBaseline.value = {
+    draft: cloneNodeDraft(snapshot.draft),
+    expires: snapshot.expires,
+    quotaGiB: snapshot.quotaGiB,
+  }
+  loadedNodeId.value = nodeId
+  expires.value = snapshot.expires
+  quotaGiB.value = snapshot.quotaGiB
+  newTagText.value = ''
+  tagError.value = ''
+}
+
 function loadDraftFromNode(node: ManagedNode | undefined): void {
   if (!node) {
     draft.value = null
@@ -430,15 +479,48 @@ function loadDraftFromNode(node: ManagedNode | undefined): void {
     tagError.value = ''
     return
   }
-  const snapshot = createNodeDraftSnapshot(node)
-  draft.value = cloneNodeDraft(snapshot.draft)
-  savedBaseline.value = snapshot
-  loadedNodeId.value = node.id
-  expires.value = snapshot.expires
-  quotaGiB.value = snapshot.quotaGiB
-  newTagText.value = ''
-  tagError.value = ''
+  loadDraftFromSnapshot(node.id, createNodeDraftSnapshot(node))
 }
+
+function loadDraftForSelectedNode(node: ManagedNode | undefined): void {
+  if (!node) {
+    loadDraftFromNode(undefined)
+    return
+  }
+  const committed = pendingCommittedSaves.value[node.id]
+  if (committed) {
+    loadDraftFromSnapshot(node.id, committed.submitted)
+    return
+  }
+  loadDraftFromNode(node)
+}
+
+watch(
+  () => props.nodes,
+  (nextNodes, prevNodes) => {
+    const entries = Object.keys(pendingCommittedSaves.value)
+    if (!entries.length)
+      return
+    const prevById = new Map((prevNodes ?? []).map(item => [item.id, item]))
+    const nextById = new Map(nextNodes.map(item => [item.id, item]))
+    let changed = false
+    const remaining: Record<string, PendingCommittedNodeSave> = {}
+    for (const id of entries) {
+      const nextNode = nextById.get(id)
+      const prevNode = prevById.get(id)
+      if (!nextNode || (prevNode && nextNode !== prevNode)) {
+        changed = true
+        continue
+      }
+      remaining[id] = pendingCommittedSaves.value[id]!
+    }
+    if (changed) {
+      pendingCommittedSaves.value = remaining
+      if (!saveBusy.value && saveOutcome.value === 'refresh_failed' && !currentPendingCommittedSave.value)
+        saveAction.clearFeedback()
+    }
+  },
+)
 
 watch(selected, (node, prevNode) => {
   const nextId = node?.id ?? null
@@ -498,7 +580,7 @@ watch(selected, (node, prevNode) => {
     return
   }
   forceResetNextSync = false
-  loadDraftFromNode(node)
+  loadDraftForSelectedNode(node)
 }, { immediate: true })
 
 async function restoreListScrollAndFocus(): Promise<void> {
@@ -541,7 +623,7 @@ watch(
 
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    desktopMediaQuery = window.matchMedia('(min-width: 1024px)')
+    desktopMediaQuery = window.matchMedia(ADMIN_NODES_DESKTOP_MEDIA_QUERY)
     isDesktop.value = desktopMediaQuery.matches
     desktopMediaQuery.addEventListener('change', handleViewportChange)
   }
@@ -643,6 +725,7 @@ const unregisterDraft = draftRegistry?.register({
     pageStatusNotice.value = ''
     try {
       await props.refresh()
+      pendingCommittedSaves.value = {}
       if (activeId && pendingUncertainSaves.value[activeId]) {
         const nextSaves = { ...pendingUncertainSaves.value }
         delete nextSaves[activeId]
@@ -831,7 +914,7 @@ watch(
 )
 
 watch(isDesktop, (desktop, prevDesktop) => {
-  if (desktop && !prevDesktop && (hasUnsavedChanges.value || Boolean(currentPendingSave.value)))
+  if (desktop && !prevDesktop && (hasUnsavedChanges.value || Boolean(currentPendingSave.value) || Boolean(currentPendingCommittedSave.value) || saveNeedsResync.value))
     isDesktopEditing.value = true
 })
 
@@ -857,8 +940,9 @@ function requestExitDesktopEdit(event?: MouseEvent): void {
       isDesktopEditing.value = false
       advancedExpanded.value = false
       tagsEditorExpanded.value = false
-      loadDraftFromNode(selected.value)
-      saveAction.clearFeedback()
+      loadDraftForSelectedNode(selected.value)
+      if (!currentPendingSave.value && !currentPendingCommittedSave.value && !saveNeedsResync.value && saveOutcome.value === 'failed')
+        saveAction.clearFeedback()
     },
     triggerEl,
     () => {
@@ -868,7 +952,7 @@ function requestExitDesktopEdit(event?: MouseEvent): void {
 }
 
 function viewMonitor(): void {
-  if (!draft.value || selected.value?.hidden)
+  if (!draft.value || summaryNode.value?.hidden)
     return
   adminNodesViewState.value = {
     ...adminNodesViewState.value,
@@ -925,9 +1009,19 @@ function clearPendingSave(nodeId: string): void {
   pendingUncertainSaves.value = next
 }
 
+function clearPendingCommittedSave(nodeId: string): void {
+  if (!pendingCommittedSaves.value[nodeId])
+    return
+  const next = { ...pendingCommittedSaves.value }
+  delete next[nodeId]
+  pendingCommittedSaves.value = next
+}
+
 async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: string): Promise<void> {
   if (bannerMessage)
     pageStatusNotice.value = bannerMessage
+  clearPendingSave(deletedId)
+  clearPendingCommittedSave(deletedId)
   if (pinnedNodeId.value === deletedId)
     pinnedNodeId.value = null
   if (removedNodeLabel.value?.id === deletedId)
@@ -975,6 +1069,7 @@ async function save(): Promise<void> {
   }
   pageStatusNotice.value = ''
   clearPendingSave(node.id)
+  clearPendingCommittedSave(node.id)
   const result = await saveAction.run(async () => {
     await getSharedApi().post(`admin/nodes/${encodeURIComponent(node.id)}`, node)
   }, {
@@ -997,7 +1092,19 @@ async function save(): Promise<void> {
       }
     },
   })
-  if (result === 'uncertain') {
+  if (result === 'refresh_failed') {
+    pendingCommittedSaves.value = {
+      ...pendingCommittedSaves.value,
+      [node.id]: {
+        nodeId: node.id,
+        nodeName: node.name,
+        submitted: submittedSnapshot,
+        message: saveError.value,
+        resyncError: '',
+      },
+    }
+  }
+  else if (result === 'uncertain') {
     pendingUncertainSaves.value = {
       ...pendingUncertainSaves.value,
       [node.id]: {
@@ -1114,6 +1221,22 @@ async function execute(): Promise<void> {
 async function resyncSave(): Promise<void> {
   const pending = currentPendingSave.value
   if (!pending) {
+    const committed = currentPendingCommittedSave.value
+    if (committed) {
+      committed.resyncError = ''
+      const ok = await saveAction.resync({
+        verify: () => {
+          clearPendingCommittedSave(committed.nodeId)
+          return {
+            resolved: true,
+            message: '已重新同步最新状态',
+          }
+        },
+      })
+      if (!ok && pendingCommittedSaves.value[committed.nodeId])
+        pendingCommittedSaves.value[committed.nodeId]!.resyncError = saveResyncError.value
+      return
+    }
     await saveAction.resync('已重新同步最新状态')
     return
   }
@@ -1138,13 +1261,18 @@ async function resyncSave(): Promise<void> {
       if (applied) {
         let editedAfterSubmit = false
         if (selected.value?.id === pending.nodeId) {
-          savedBaseline.value = serverSnapshot
-          editedAfterSubmit = isNodeDraftDirty({
-            draft: draft.value,
-            expires: expires.value,
-            quotaGiB: quotaGiB.value,
-            newTagText: newTagText.value,
-          }, serverSnapshot)
+          if (!showEditForm.value || !hasUnsavedChanges.value) {
+            loadDraftFromNode(freshNode)
+          }
+          else {
+            savedBaseline.value = serverSnapshot
+            editedAfterSubmit = isNodeDraftDirty({
+              draft: draft.value,
+              expires: expires.value,
+              quotaGiB: quotaGiB.value,
+              newTagText: newTagText.value,
+            }, serverSnapshot)
+          }
         }
         return {
           resolved: true,
@@ -1325,7 +1453,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
       </Button>
     </div>
 
-    <div :class="isDesktop ? 'grid items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]' : 'space-y-4'">
+    <div :class="isDesktop ? 'grid items-start gap-4 min-[1000px]:grid-cols-[280px_minmax(0,1fr)]' : 'space-y-4'">
       <section v-if="showNodeList" aria-label="节点列表" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
         <div class="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
           <h3 class="text-sm font-semibold">
@@ -1496,24 +1624,24 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
           </p>
         </section>
 
-        <template v-else-if="selection.mode === 'selected' && draft && selected">
+        <template v-else-if="selection.mode === 'selected' && draft && selected && summaryNode">
           <section v-if="!showEditForm" class="rounded-xl border border-border/80 bg-card text-card-foreground shadow-2xs">
             <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 px-4 py-4">
               <div class="min-w-0 space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 ref="editorHeadingRef" tabindex="-1" class="text-lg font-semibold outline-none">
-                    {{ selected.name }}
+                    {{ summaryNode.name }}
                   </h2>
-                  <Badge v-if="selected.disabled" variant="destructive">
+                  <Badge v-if="summaryNode.disabled" variant="destructive">
                     凭据已撤销
                   </Badge>
                   <Badge v-else variant="secondary">
                     凭据未撤销
                   </Badge>
-                  <Badge v-if="selected.hidden" variant="secondary">
+                  <Badge v-if="summaryNode.hidden" variant="secondary">
                     已隐藏
                   </Badge>
-                  <span class="font-mono text-xs text-muted-foreground">{{ selected.id.slice(0, 8) }}</span>
+                  <span class="font-mono text-xs text-muted-foreground">{{ summaryNode.id.slice(0, 8) }}</span>
                 </div>
                 <p class="text-xs text-muted-foreground">
                   {{ selectedSummarySubtitle }}
@@ -1524,13 +1652,27 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               </Button>
             </div>
 
+            <div v-if="saveAlert || showSaveResync || saveSuccess" class="space-y-2 border-b border-border/70 px-4 py-3">
+              <div v-if="saveAlert || showSaveResync" class="flex flex-wrap items-center justify-between gap-2">
+                <p v-if="saveAlert" role="alert" class="text-sm text-destructive">
+                  {{ saveAlert }}
+                </p>
+                <Button v-if="showSaveResync" variant="outline" type="button" class="min-h-11 shrink-0" :disabled="busy" @click="resyncSave">
+                  重新同步
+                </Button>
+              </div>
+              <p v-if="saveSuccess" role="status" class="text-sm text-success">
+                {{ saveSuccess }}
+              </p>
+            </div>
+
             <dl class="divide-y divide-border/70 text-sm">
               <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
                   监控可见性
                 </dt>
                 <dd class="font-medium text-foreground">
-                  {{ selected.hidden ? '已隐藏（管理列表保留）' : '未隐藏' }}
+                  {{ summaryNode.hidden ? '已隐藏（管理列表保留）' : '未隐藏' }}
                 </dd>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
@@ -1544,12 +1686,12 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   未设置
                 </dd>
               </div>
-              <div v-if="selected.public_remark" class="flex flex-wrap items-start justify-between gap-3 px-4 py-3">
+              <div v-if="summaryNode.public_remark" class="flex flex-wrap items-start justify-between gap-3 px-4 py-3">
                 <dt class="shrink-0 text-muted-foreground">
                   公开备注
                 </dt>
                 <dd class="max-w-lg whitespace-pre-line break-words text-right text-foreground">
-                  {{ selected.public_remark }}
+                  {{ summaryNode.public_remark }}
                 </dd>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
@@ -1557,7 +1699,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   节点互测
                 </dt>
                 <dd class="font-medium text-foreground">
-                  {{ formatNodePeerProbeSummary(selected) }}
+                  {{ formatNodePeerProbeSummary(summaryNode) }}
                 </dd>
               </div>
               <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
@@ -1566,32 +1708,35 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 </dt>
                 <dd class="space-y-0.5 text-right">
                   <p class="font-medium text-foreground">
-                    {{ selected.traffic_source === 'provider' ? '服务商记录流量' : '本地网卡周期流量' }}
+                    {{ summaryNode.traffic_source === 'provider' ? '服务商记录流量' : '本地网卡周期流量' }}
                   </p>
                   <p class="text-xs text-muted-foreground">
-                    {{ trafficSelectionDetails(selected.selected_traffic) }}
+                    {{ trafficSelectionDetails(summaryNode.selected_traffic) }}
                   </p>
                 </dd>
               </div>
               <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
-                  周期额度
+                  本地周期额度
                 </dt>
                 <dd class="space-y-0.5 text-right">
                   <p class="font-medium text-foreground">
-                    {{ formatNodeQuotaSummary(selected) }}
+                    {{ formatNodeQuotaSummary(summaryNode) }}
                   </p>
-                  <p v-if="selected.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground">
-                    下次重置：{{ utcTime(selected.traffic_next_reset_unix_ms) }}
+                  <p v-if="summaryNode.traffic_source === 'provider'" class="text-xs text-muted-foreground">
+                    仅用于本地统计，不代表服务商额度或计费周期
+                  </p>
+                  <p v-if="summaryNode.traffic_next_reset_unix_ms != null" class="text-xs text-muted-foreground">
+                    本地下次重置：{{ utcTime(summaryNode.traffic_next_reset_unix_ms) }}
                   </p>
                 </dd>
               </div>
-              <div v-if="selected.price > 0 || selected.expired_at_unix_ms != null" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <div v-if="summaryNode.price > 0 || summaryNode.expired_at_unix_ms != null" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
                   费用与周期
                 </dt>
                 <dd class="font-medium text-foreground">
-                  {{ selected.price }} {{ selected.currency }} / {{ selected.billing_cycle_days }} 天{{ selected.auto_renewal ? ' · 自动续费' : '' }}
+                  {{ summaryNode.price }} {{ summaryNode.currency }} / {{ summaryNode.billing_cycle_days }} 天{{ summaryNode.auto_renewal ? ' · 自动续费' : '' }}
                 </dd>
               </div>
             </dl>
@@ -1599,10 +1744,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
             <div class="space-y-2 border-t border-border/70 px-4 py-3.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
-                  <Button variant="outline" type="button" class="min-h-11" :disabled="selected.hidden" @click="viewMonitor">
+                  <Button variant="outline" type="button" class="min-h-11" :disabled="summaryNode.hidden" @click="viewMonitor">
                     查看监控
                   </Button>
-                  <AdminTrafficCorrection :node="selected" :disabled="busy" :refresh="props.refresh" />
+                  <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
                 </div>
                 <button
                   type="button"
@@ -1614,7 +1759,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   {{ dangerExpanded ? '收起危险操作' : '危险操作…' }}
                 </button>
               </div>
-              <p v-if="selected.hidden" class="text-xs text-muted-foreground">
+              <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
                 此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
               </p>
             </div>
@@ -1644,7 +1789,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 <Icon icon="lucide:arrow-left" class="size-4" aria-hidden="true" />
                 返回摘要
               </Button>
-              <Button variant="outline" type="button" class="min-h-11" :disabled="selected.hidden" @click="viewMonitor">
+              <Button variant="outline" type="button" class="min-h-11" :disabled="summaryNode.hidden" @click="viewMonitor">
                 查看监控
               </Button>
             </div>
@@ -1653,18 +1798,18 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 ref="editorHeadingRef" tabindex="-1" class="text-lg font-semibold outline-none">
-                    {{ selected.name }}
+                    {{ summaryNode.name }}
                   </h2>
-                  <Badge v-if="selected.disabled" variant="destructive">
+                  <Badge v-if="summaryNode.disabled" variant="destructive">
                     凭据已撤销
                   </Badge>
                   <Badge v-else variant="secondary">
                     凭据未撤销
                   </Badge>
-                  <Badge v-if="selected.hidden" variant="secondary">
+                  <Badge v-if="summaryNode.hidden" variant="secondary">
                     已隐藏
                   </Badge>
-                  <span class="font-mono text-xs text-muted-foreground">{{ selected.id.slice(0, 8) }}</span>
+                  <span class="font-mono text-xs text-muted-foreground">{{ summaryNode.id.slice(0, 8) }}</span>
                 </div>
               </div>
 
@@ -1842,7 +1987,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     <p class="text-xs text-muted-foreground">
                       仅调整当前本地统计周期的累计值，独立提交生效，不会覆盖上方尚未保存的节点配置修改。
                     </p>
-                    <AdminTrafficCorrection :node="selected" :disabled="busy" :refresh="props.refresh" />
+                    <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
                   </div>
                 </div>
               </form>
@@ -1873,7 +2018,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 <p v-if="saveSuccess" role="status" class="text-sm text-success">
                   {{ saveSuccess }}
                 </p>
-                <p v-if="selected.hidden" class="text-xs text-muted-foreground">
+                <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
                   此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
                 </p>
               </div>

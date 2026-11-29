@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ComponentPublicInstance } from 'vue'
 import { Icon } from '@iconify/vue'
 import { computed, nextTick, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -15,6 +16,9 @@ type SecurityFlow = 'password' | 'totp-setup' | 'totp-disable'
 const auth = useAuthStore()
 const router = useRouter()
 const activeFlow = ref<SecurityFlow | null>(null)
+const overviewHeadingRef = ref<HTMLElement | null>(null)
+const passwordTriggerRef = ref<HTMLElement | null>(null)
+const totpTriggerRef = ref<HTMLElement | null>(null)
 const flowHeadingRef = ref<HTMLElement | null>(null)
 const currentPassword = ref('')
 const newPassword = ref('')
@@ -25,6 +29,22 @@ const pendingTotp = ref<{ secret: string, otpauth_url: string, expires_in: numbe
 const confirm = ref<'password' | 'disable' | null>(null)
 const securityAction = useAdminAction()
 const { busy, error } = securityAction
+
+function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
+  if (el instanceof HTMLElement)
+    return el
+  if (el && '$el' in el && el.$el instanceof HTMLElement)
+    return el.$el
+  return null
+}
+
+function setPasswordTriggerRef(el: Element | ComponentPublicInstance | null): void {
+  passwordTriggerRef.value = resolveElement(el)
+}
+
+function setTotpTriggerRef(el: Element | ComponentPublicInstance | null): void {
+  totpTriggerRef.value = resolveElement(el)
+}
 
 const flowTitle = computed(() => {
   if (activeFlow.value === 'password')
@@ -56,9 +76,28 @@ function openFlow(flow: SecurityFlow): void {
 function closeFlow(): void {
   if (busy.value)
     return
+  const previousFlow = activeFlow.value
   resetFlowInputs()
   securityAction.clearFeedback()
   activeFlow.value = null
+  void nextTick(() => {
+    const target = previousFlow === 'password'
+      ? passwordTriggerRef.value
+      : totpTriggerRef.value
+    if (target?.isConnected && !(target instanceof HTMLButtonElement && target.disabled)) {
+      target.focus({ preventScroll: true })
+      return
+    }
+    overviewHeadingRef.value?.focus({ preventScroll: true })
+  })
+}
+
+function cancelPendingTotp(): void {
+  if (busy.value)
+    return
+  pendingTotp.value = null
+  totpCode.value = ''
+  void nextTick(() => flowHeadingRef.value?.focus({ preventScroll: true }))
 }
 
 async function signInAgain(): Promise<void> {
@@ -101,7 +140,7 @@ async function execute(): Promise<void> {
 <template>
   <section aria-labelledby="security-title" class="space-y-4">
     <template v-if="activeFlow === null">
-      <h2 id="security-title" class="text-lg font-semibold tracking-tight">
+      <h2 id="security-title" ref="overviewHeadingRef" tabindex="-1" class="text-lg font-semibold tracking-tight outline-none">
         账号安全
       </h2>
 
@@ -115,7 +154,7 @@ async function execute(): Promise<void> {
               保留密码管理器自动填充支持；修改密码后将注销全部会话，需重新登录。
             </p>
           </div>
-          <Button type="button" variant="outline" class="min-h-11 shrink-0" :disabled="busy" @click="openFlow('password')">
+          <Button :ref="setPasswordTriggerRef" type="button" variant="outline" class="min-h-11 shrink-0" :disabled="busy" @click="openFlow('password')">
             修改密码
           </Button>
         </div>
@@ -146,6 +185,7 @@ async function execute(): Promise<void> {
           </div>
           <Button
             v-if="auth.status?.totp_enabled"
+            :ref="setTotpTriggerRef"
             type="button"
             variant="outline"
             class="min-h-11 shrink-0"
@@ -156,6 +196,7 @@ async function execute(): Promise<void> {
           </Button>
           <Button
             v-else
+            :ref="setTotpTriggerRef"
             type="button"
             variant="outline"
             class="min-h-11 shrink-0"
@@ -270,7 +311,7 @@ async function execute(): Promise<void> {
             </p>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3.5">
-            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="pendingTotp = null; totpCode = ''">
+            <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="cancelPendingTotp">
               取消设置
             </Button>
             <Button type="submit" class="min-h-11" :disabled="busy">

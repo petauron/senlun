@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ComponentPublicInstance } from 'vue'
 import type { RouteLocationNormalized } from 'vue-router'
 import type { ManagedNode, ProbeTask } from '@/utils/admin'
 import type { NodeScopeMode, NodeTargetScopeSummary } from '@/utils/adminEditing'
@@ -51,6 +52,8 @@ interface PendingProbeRemoveTarget {
   name: string
 }
 
+type ProbeEditorFocusOrigin = { kind: 'create' } | { kind: 'task', id: string }
+
 const props = defineProps<{ probes: ProbeTask[], nodes: ManagedNode[], refresh: () => Promise<void> }>()
 const emit = defineEmits<{ probeDeleted: [id: string] }>()
 const auth = useAuthStore()
@@ -84,7 +87,11 @@ const confirmGlobalScope = ref(false)
 const editRevision = ref(0)
 const refreshBusy = ref(false)
 const removingTarget = ref<PendingProbeRemoveTarget | null>(null)
+const sectionHeadingRef = ref<HTMLElement | null>(null)
+const createTaskButtonRef = ref<HTMLElement | null>(null)
 const formHeadingRef = ref<HTMLElement | null>(null)
+const taskEditButtonEls = new Map<string, HTMLElement>()
+let editorReturnOrigin: ProbeEditorFocusOrigin | null = null
 const pendingUncertainSave = ref<PendingUncertainProbeSave | null>(null)
 const saveValidationError = ref('')
 const pendingDeleteLocks = probeDeleteUncertainLocks
@@ -224,8 +231,49 @@ function scopeSummary(task: ProbeTask): NodeTargetScopeSummary {
   return summarizeNodeTargetScope(task.node_ids, props.nodes)
 }
 
+function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
+  if (el instanceof HTMLElement)
+    return el
+  if (el && '$el' in el && el.$el instanceof HTMLElement)
+    return el.$el
+  return null
+}
+
+function setCreateTaskButtonRef(el: Element | ComponentPublicInstance | null): void {
+  createTaskButtonRef.value = resolveElement(el)
+}
+
+function setTaskEditButtonRef(id: string, el: Element | ComponentPublicInstance | null): void {
+  const resolved = resolveElement(el)
+  if (resolved)
+    taskEditButtonEls.set(id, resolved)
+  else
+    taskEditButtonEls.delete(id)
+}
+
 function focusFormHeading(): void {
   void nextTick(() => scrollAndFocusHeading(formHeadingRef.value))
+}
+
+function focusAfterEditorClose(): void {
+  const origin = editorReturnOrigin
+  editorReturnOrigin = null
+  void nextTick(() => {
+    let candidate: HTMLElement | null = null
+    if (origin?.kind === 'task')
+      candidate = taskEditButtonEls.get(origin.id) ?? null
+    else if (origin?.kind === 'create')
+      candidate = createTaskButtonRef.value
+    if (candidate?.isConnected && !(candidate instanceof HTMLButtonElement && candidate.disabled)) {
+      candidate.focus({ preventScroll: true })
+      return
+    }
+    if (createTaskButtonRef.value?.isConnected && !(createTaskButtonRef.value instanceof HTMLButtonElement && createTaskButtonRef.value.disabled)) {
+      createTaskButtonRef.value.focus({ preventScroll: true })
+      return
+    }
+    sectionHeadingRef.value?.focus({ preventScroll: true })
+  })
 }
 
 function applyResetDraft(clearFeedback = true): void {
@@ -427,6 +475,7 @@ function startCreateTask(event?: MouseEvent): void {
     '__new__',
     '新增探测任务',
     () => {
+      editorReturnOrigin = { kind: 'create' }
       applyResetDraft(true)
       editorOpen.value = true
     },
@@ -451,6 +500,7 @@ function editTask(task: ProbeTask, event?: MouseEvent): void {
     task.id,
     `探测任务「${task.name}」`,
     () => {
+      editorReturnOrigin = { kind: 'task', id: task.id }
       applyEditTask(task)
       editorOpen.value = true
     },
@@ -475,6 +525,7 @@ function cancelEdit(event?: MouseEvent): void {
       editorOpen.value = false
     },
     triggerEl,
+    focusAfterEditorClose,
   )
 }
 
@@ -552,6 +603,7 @@ async function save(): Promise<void> {
   })
   const submittedRevision = editRevision.value
   pendingUncertainSave.value = null
+  let closedEditor = false
   const result = await saveAction.run(async () => {
     await getSharedApi().post('admin/probes', submitted)
   }, {
@@ -559,8 +611,11 @@ async function save(): Promise<void> {
     onCommitted: () => {
       applyResetDraft(false)
       editorOpen.value = false
+      closedEditor = true
     },
   })
+  if (closedEditor && !editorOpen.value)
+    focusAfterEditorClose()
   if (result === 'uncertain') {
     if (shouldGuardGlobalScope(submitted)) {
       unverifiedScopedTarget.value = {
@@ -755,7 +810,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
 <template>
   <section aria-labelledby="probes-title" class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="probes-title" class="text-lg font-semibold tracking-tight">
+      <h2 id="probes-title" ref="sectionHeadingRef" tabindex="-1" class="text-lg font-semibold tracking-tight outline-none">
         探测任务
       </h2>
       <div class="flex flex-wrap items-center gap-2">
@@ -770,7 +825,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
         >
           {{ showHistory ? '收起历史结果' : '查看历史结果' }}
         </Button>
-        <Button type="button" class="min-h-11" :disabled="busy" @click="startCreateTask($event)">
+        <Button :ref="setCreateTaskButtonRef" type="button" class="min-h-11" :disabled="busy" @click="startCreateTask($event)">
           新增任务
         </Button>
       </div>
@@ -879,7 +934,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
             </div>
 
             <div class="flex flex-wrap items-center justify-end gap-2">
-              <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editTask(task, $event)">
+              <Button :ref="el => setTaskEditButtonRef(task.id, el)" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="editTask(task, $event)">
                 编辑
               </Button>
               <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="openRemove(task)">
@@ -1001,7 +1056,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<'probes'>):
               <Button v-if="showSaveResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSave">
                 重新同步
               </Button>
-              <Button type="submit" class="min-h-11" :disabled="busy || editingTaskMissing">
+              <Button type="submit" class="min-h-11" :disabled="busy || editingTaskMissing || (needsGlobalConfirmation && !confirmGlobalScope)">
                 {{ saveBusy ? '正在保存…' : '保存任务' }}
               </Button>
             </div>
