@@ -391,6 +391,25 @@ const hasUnsavedChanges = computed(() => isNodeDraftDirty({
   quotaGiB: quotaGiB.value,
   newTagText: newTagText.value,
 }, savedBaseline.value))
+const REVOKED_NODE_SAVE_ERROR = '此节点的 Agent 凭据已撤销，配置为只读，已阻止本次保存。'
+const isSelectedRevoked = computed(() => Boolean(selected.value?.disabled))
+const isNodeConfigLocked = computed(() => busy.value || isSelectedRevoked.value)
+const revokedReadOnlyNotice = computed(() => hasUnsavedChanges.value
+  ? '此节点的 Agent 凭据已撤销，配置已锁定为只读；当前未保存草稿已保留供核对，无法提交保存。'
+  : '此节点的 Agent 凭据已撤销，配置为只读。')
+const tagsToggleLabel = computed(() => {
+  if (isSelectedRevoked.value) {
+    return tagsEditorExpanded.value
+      ? '收起标签详情'
+      : '查看标签详情'
+  }
+  return tagsEditorExpanded.value
+    ? '收起标签编辑'
+    : '编辑标签'
+})
+const hiddenNodeNotice = computed(() => isSelectedRevoked.value
+  ? '此节点已从监控页面和探测历史中隐藏；凭据已撤销，无法再修改可见性。'
+  : '此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。')
 
 const saveAlert = computed(() => {
   let definiteFailure = saveValidationError.value
@@ -998,7 +1017,7 @@ onBeforeUnmount(() => {
 })
 
 function addTag(): void {
-  if (!draft.value)
+  if (!draft.value || isNodeConfigLocked.value)
     return
   const text = newTagText.value.trim()
   if (!text || invalidTagPattern.test(text)) {
@@ -1183,7 +1202,7 @@ watch(isDesktop, (desktop, prevDesktop) => {
 })
 
 function enterDesktopEdit(): void {
-  if (busy.value)
+  if (isNodeConfigLocked.value)
     return
   isDesktopEditing.value = true
   void nextTick(() => editorHeadingRef.value?.focus({ preventScroll: true }))
@@ -1311,8 +1330,13 @@ async function finishDeletedNodeNavigation(deletedId: string, bannerMessage?: st
 }
 
 async function save(): Promise<void> {
-  if (!draft.value)
+  if (!draft.value || !selected.value || busy.value)
     return
+  if (selected.value.disabled) {
+    saveValidationError.value = REVOKED_NODE_SAVE_ERROR
+    saveSuccess.value = ''
+    return
+  }
   saveValidationError.value = ''
   const remarkError = validatePublicRemark(draft.value.public_remark)
   if (remarkError) {
@@ -1560,7 +1584,9 @@ async function resyncSave(): Promise<void> {
       }
       return {
         resolved: true,
-        message: `已同步最新状态：服务端节点「${pending.nodeName}」与刚才提交不一致，已保留当前输入，请核对后再决定是否重新保存。`,
+        message: freshNode.disabled
+          ? `已同步最新状态：节点「${pending.nodeName}」的 Agent 凭据已撤销，配置为只读且无法再保存；已保留当前输入供核对。`
+          : `已同步最新状态：服务端节点「${pending.nodeName}」与刚才提交不一致，已保留当前输入，请核对后再决定是否重新保存。`,
       }
     },
   })
@@ -1965,10 +1991,25 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   {{ selectedSummarySubtitle }}
                 </p>
               </div>
-              <Button type="button" class="min-h-11" :disabled="busy" @click="enterDesktopEdit">
+              <Button
+                type="button"
+                class="min-h-11"
+                :disabled="isNodeConfigLocked"
+                :aria-describedby="isSelectedRevoked ? 'node-revoked-readonly-notice' : undefined"
+                @click="enterDesktopEdit"
+              >
                 编辑节点
               </Button>
             </div>
+
+            <p
+              v-if="isSelectedRevoked"
+              id="node-revoked-readonly-notice"
+              role="status"
+              class="border-b border-amber-500/40 bg-amber-50/70 px-4 py-2.5 text-sm text-amber-950 dark:bg-amber-500/10 dark:text-amber-200"
+            >
+              {{ revokedReadOnlyNotice }}
+            </p>
 
             <div v-if="saveAlert || showSaveResync || saveSuccess" class="space-y-2 border-b border-border/70 px-4 py-3">
               <div v-if="saveAlert || showSaveResync" class="flex flex-wrap items-center justify-between gap-2">
@@ -2071,7 +2112,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   <Button variant="outline" type="button" class="min-h-11" :disabled="summaryNode.hidden" @click="viewMonitor">
                     查看监控
                   </Button>
-                  <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
+                  <AdminTrafficCorrection :node="summaryNode" :disabled="isNodeConfigLocked" :refresh="props.refresh" />
                 </div>
                 <button
                   type="button"
@@ -2084,7 +2125,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 </button>
               </div>
               <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
-                此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
+                {{ hiddenNodeNotice }}
               </p>
             </div>
           </section>
@@ -2137,27 +2178,39 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 </div>
               </div>
 
+              <p
+                v-if="isSelectedRevoked"
+                id="node-revoked-readonly-notice"
+                :role="hasUnsavedChanges ? 'alert' : 'status'"
+                class="border-b border-amber-500/40 bg-amber-50/70 px-4 py-2.5 text-sm text-amber-950 dark:bg-amber-500/10 dark:text-amber-200"
+              >
+                {{ revokedReadOnlyNotice }}
+              </p>
+
               <form
                 id="node-edit-form"
                 class="divide-y divide-border/70"
                 :aria-busy="busy"
+                :aria-describedby="isSelectedRevoked ? 'node-revoked-readonly-notice' : undefined"
                 @invalid.capture="advancedExpanded = true"
                 @submit.prevent="save"
               >
-                <fieldset :disabled="busy" class="m-0 space-y-4 border-0 p-4">
-                  <legend class="sr-only">
-                    显示与分组
-                  </legend>
-                  <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    <label class="grid gap-1.5 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
-                    <label class="grid gap-1.5 text-sm">地区代码<Input v-model="draft.region" class="h-11" placeholder="例如 SG" maxlength="16" /></label>
-                    <label class="grid gap-1.5 text-sm">分组<Input v-model="draft.group" class="h-11" maxlength="128" /></label>
-                    <label class="grid gap-1.5 text-sm">排序权重<Input v-model="draft.weight" class="h-11" type="number" min="-2147483648" max="2147483647" step="1" required /></label>
-                    <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2">
-                      <input v-model="draft.hidden" type="checkbox" class="size-4 accent-primary">
-                      从监控视图隐藏（管理列表保留）
-                    </label>
-                  </div>
+                <div class="space-y-4 p-4">
+                  <fieldset :disabled="isNodeConfigLocked" class="m-0 border-0 p-0">
+                    <legend class="sr-only">
+                      显示与分组
+                    </legend>
+                    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      <label class="grid gap-1.5 text-sm">名称<Input v-model="draft.name" class="h-11" required maxlength="128" /></label>
+                      <label class="grid gap-1.5 text-sm">地区代码<Input v-model="draft.region" class="h-11" placeholder="例如 SG" maxlength="16" /></label>
+                      <label class="grid gap-1.5 text-sm">分组<Input v-model="draft.group" class="h-11" maxlength="128" /></label>
+                      <label class="grid gap-1.5 text-sm">排序权重<Input v-model="draft.weight" class="h-11" type="number" min="-2147483648" max="2147483647" step="1" required /></label>
+                      <label class="flex min-h-11 items-center gap-2 text-sm sm:col-span-2">
+                        <input v-model="draft.hidden" type="checkbox" class="size-4 accent-primary">
+                        从监控视图隐藏（管理列表保留）
+                      </label>
+                    </div>
+                  </fieldset>
 
                   <div class="space-y-2 border-t border-border/60 pt-4 text-sm">
                     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2165,12 +2218,13 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       <button
                         v-if="!isDesktop"
                         type="button"
-                        class="inline-flex min-h-9 items-center text-xs font-medium text-emerald-800 underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
+                        :disabled="busy"
+                        class="inline-flex min-h-11 items-center text-xs font-medium text-emerald-800 underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 dark:text-emerald-300"
                         :aria-expanded="tagsEditorExpanded"
                         aria-controls="node-tags-editor"
                         @click="tagsEditorExpanded = !tagsEditorExpanded"
                       >
-                        {{ tagsEditorExpanded ? '收起标签编辑' : '编辑标签' }}
+                        {{ tagsToggleLabel }}
                       </button>
                     </div>
                     <div v-if="tagPreview.length" class="flex flex-wrap gap-1.5" aria-label="标签预览">
@@ -2179,7 +2233,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     <p v-else-if="!isDesktop && !tagsEditorExpanded" class="text-xs text-muted-foreground">
                       未设置标签
                     </p>
-                    <div v-show="isDesktop || tagsEditorExpanded" id="node-tags-editor" class="space-y-2.5 pt-1">
+                    <fieldset v-show="isDesktop || tagsEditorExpanded" id="node-tags-editor" :disabled="isNodeConfigLocked" class="m-0 space-y-2.5 border-0 p-0 pt-1">
+                      <legend class="sr-only">
+                        小面板标签配置
+                      </legend>
                       <Input id="node-tags" v-model="draft.tags" class="h-11" placeholder="马来西亚<gray>;V4<green>;V6<green>;带宽1G<violet>" maxlength="512" aria-describedby="node-tags-help" />
                       <p id="node-tags-help" class="text-xs text-muted-foreground">
                         可添加地区、线路、协议和带宽等信息；用分号分隔，颜色格式为 标签文字&lt;颜色英文名&gt;。也可以用下方按钮添加。
@@ -2187,23 +2244,28 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       <div class="flex flex-wrap items-end gap-2">
                         <label class="grid min-w-36 flex-1 gap-1">标签文字<Input v-model="newTagText" class="h-11" maxlength="40" placeholder="例如：带宽1G" @keydown.enter.prevent="addTag" /></label>
                         <label class="grid gap-1">颜色
-                          <SelectControl v-model="newTagColor" aria-label="颜色" :disabled="busy" :options="tagColors" />
+                          <SelectControl v-model="newTagColor" aria-label="颜色" :disabled="isNodeConfigLocked" :options="tagColors" />
                         </label>
-                        <Button type="button" variant="outline" class="min-h-11" @click="addTag">
+                        <Button type="button" variant="outline" class="min-h-11" :disabled="isNodeConfigLocked" @click="addTag">
                           添加标签
                         </Button>
                       </div>
                       <p v-if="tagError" role="alert" class="text-destructive">
                         {{ tagError }}
                       </p>
-                    </div>
+                    </fieldset>
                   </div>
 
-                  <label class="grid gap-1.5 border-t border-border/60 pt-4 text-sm">
-                    公开备注
-                    <textarea v-model="draft.public_remark" rows="3" maxlength="2048" class="rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
-                  </label>
-                </fieldset>
+                  <fieldset :disabled="isNodeConfigLocked" class="m-0 border-0 p-0">
+                    <legend class="sr-only">
+                      公开备注
+                    </legend>
+                    <label class="grid gap-1.5 border-t border-border/60 pt-4 text-sm">
+                      公开备注
+                      <textarea v-model="draft.public_remark" rows="3" maxlength="2048" class="rounded-md border border-input bg-background px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50" />
+                    </label>
+                  </fieldset>
+                </div>
 
                 <div v-if="!isDesktop" class="p-0">
                   <button
@@ -2227,7 +2289,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 </div>
 
                 <div v-show="isDesktop || advancedExpanded" id="node-advanced-panel" class="divide-y divide-border/70">
-                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                  <fieldset :disabled="isNodeConfigLocked" class="m-0 space-y-3 border-0 p-4">
                     <legend class="sr-only">
                       网络与互测
                     </legend>
@@ -2241,10 +2303,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                         登记地址用于节点互测，启用 IP 信息查询后也用于 Net.Coffee。探测 Agent 仅接收分配的地址，互测面板不显示地址。
                       </p>
                       <label class="grid gap-1.5 text-sm">节点互测协议
-                        <SelectControl v-model="draft.peer_probe.kind" aria-label="节点互测协议" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'tcp', label: 'TCP 443' }, { value: 'icmp', label: 'ICMP Ping' }]" />
+                        <SelectControl v-model="draft.peer_probe.kind" aria-label="节点互测协议" :disabled="isNodeConfigLocked || draft.peer_probe.disabled" :options="[{ value: 'tcp', label: 'TCP 443' }, { value: 'icmp', label: 'ICMP Ping' }]" />
                       </label>
                       <label class="grid gap-1.5 text-sm">节点互测地址族
-                        <SelectControl v-model="draft.peer_probe.family" aria-label="节点互测地址族" :disabled="busy || draft.peer_probe.disabled" :options="[{ value: 'auto', label: '自动（优先 IPv4）' }, { value: 'ipv4', label: 'IPv4' }, { value: 'ipv6', label: 'IPv6' }]" />
+                        <SelectControl v-model="draft.peer_probe.family" aria-label="节点互测地址族" :disabled="isNodeConfigLocked || draft.peer_probe.disabled" :options="[{ value: 'auto', label: '自动（优先 IPv4）' }, { value: 'ipv4', label: 'IPv4' }, { value: 'ipv6', label: 'IPv6' }]" />
                       </label>
                       <label class="flex min-h-11 items-center gap-2 text-sm">
                         <input v-model="draft.peer_probe.disabled" type="checkbox" class="size-4 accent-primary">
@@ -2253,7 +2315,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     </div>
                   </fieldset>
 
-                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                  <fieldset :disabled="isNodeConfigLocked" class="m-0 space-y-3 border-0 p-4">
                     <legend class="sr-only">
                       费用与到期
                     </legend>
@@ -2275,7 +2337,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     </div>
                   </fieldset>
 
-                  <fieldset :disabled="busy" class="m-0 space-y-3 border-0 p-4">
+                  <fieldset :disabled="isNodeConfigLocked" class="m-0 space-y-3 border-0 p-4">
                     <legend class="sr-only">
                       流量周期
                     </legend>
@@ -2284,7 +2346,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     </h3>
                     <div class="grid gap-4 sm:grid-cols-3">
                       <label class="grid gap-1.5 text-sm sm:col-span-3">卡片、列表及额度告警的数据来源
-                        <SelectControl aria-label="流量数据来源" :model-value="draft.traffic_source ?? 'local'" :disabled="busy" :options="[{ value: 'local', label: '本地网卡周期流量' }, { value: 'provider', label: '服务商记录流量' }]" @update:model-value="draft.traffic_source = $event" />
+                        <SelectControl aria-label="流量数据来源" :model-value="draft.traffic_source ?? 'local'" :disabled="isNodeConfigLocked" :options="[{ value: 'local', label: '本地网卡周期流量' }, { value: 'provider', label: '服务商记录流量' }]" @update:model-value="draft.traffic_source = $event" />
                       </label>
                       <p class="text-xs text-muted-foreground sm:col-span-3">
                         保存后同时应用于此节点的流量显示与额度告警。服务商未配置、过期或失败时不会切回本地；下列额度、计数方式及重置日只用于本地统计。切换会结束旧来源的阈值评估，不发送恢复通知。
@@ -2298,7 +2360,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                         </template>
                       </p>
                       <label class="grid gap-1.5 text-sm">每周期额度（GiB；0 为不限）<Input v-model="quotaGiB" class="h-11" type="number" min="0" :max="Number.MAX_SAFE_INTEGER / 1024 ** 3" step="any" required /></label>
-                      <label class="grid gap-1.5 text-sm">流量计数方式<SelectControl v-model="draft.traffic_limit_type" aria-label="流量计数方式" :disabled="busy" :options="[{ value: 'sum', label: '上传 + 下载' }, { value: 'max', label: '上传、下载中较大值' }, { value: 'min', label: '上传、下载中较小值' }, { value: 'up', label: '仅上传' }, { value: 'down', label: '仅下载' }]" /></label>
+                      <label class="grid gap-1.5 text-sm">流量计数方式<SelectControl v-model="draft.traffic_limit_type" aria-label="流量计数方式" :disabled="isNodeConfigLocked" :options="[{ value: 'sum', label: '上传 + 下载' }, { value: 'max', label: '上传、下载中较大值' }, { value: 'min', label: '上传、下载中较小值' }, { value: 'up', label: '仅上传' }, { value: 'down', label: '仅下载' }]" /></label>
                       <label class="grid gap-1.5 text-sm">每月重置日（1–31，UTC）<Input v-model="draft.traffic_reset_day" class="h-11" type="number" min="1" max="31" step="1" required /></label>
                       <p class="text-xs text-muted-foreground sm:col-span-3">
                         按 UTC 00:00 重置；当月没有所选日期时，在该月最后一天重置。新日期立即生效，现有计数保留至下一个新日期。流量是近似统计，账单以服务商为准。
@@ -2319,7 +2381,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     <p class="text-xs text-muted-foreground">
                       仅调整当前本地统计周期的累计值，独立提交生效，不会覆盖上方尚未保存的节点配置修改。
                     </p>
-                    <AdminTrafficCorrection :node="summaryNode" :disabled="busy" :refresh="props.refresh" />
+                    <AdminTrafficCorrection :node="summaryNode" :disabled="isNodeConfigLocked" :refresh="props.refresh" />
                   </div>
                 </div>
               </form>
@@ -2327,11 +2389,11 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               <div class="space-y-2 border-t border-border/70 px-4 py-3.5">
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <div class="min-w-0">
-                    <p v-if="hasUnsavedChanges" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+                    <p v-if="hasUnsavedChanges && !isSelectedRevoked" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
                       <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
                       有未保存修改；后台状态刷新不会覆盖未保存的节点输入。
                     </p>
-                    <p v-else class="text-xs text-muted-foreground">
+                    <p v-else-if="!isSelectedRevoked" class="text-xs text-muted-foreground">
                       修改节点字段后点击保存生效。
                     </p>
                   </div>
@@ -2339,7 +2401,13 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                     <Button v-if="showSaveResync" variant="outline" type="button" class="min-h-11" :disabled="busy" @click="resyncSave">
                       重新同步
                     </Button>
-                    <Button form="node-edit-form" class="min-h-11" type="submit" :disabled="busy">
+                    <Button
+                      form="node-edit-form"
+                      class="min-h-11"
+                      type="submit"
+                      :disabled="isNodeConfigLocked"
+                      :aria-describedby="isSelectedRevoked ? 'node-revoked-readonly-notice' : undefined"
+                    >
                       {{ saveBusy ? '正在处理…' : '保存节点' }}
                     </Button>
                   </div>
@@ -2351,7 +2419,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   {{ saveSuccess }}
                 </p>
                 <p v-if="summaryNode.hidden" class="text-xs text-muted-foreground">
-                  此节点已从监控页面和探测历史中隐藏。取消隐藏并保存后可查看。
+                  {{ hiddenNodeNotice }}
                 </p>
               </div>
             </section>

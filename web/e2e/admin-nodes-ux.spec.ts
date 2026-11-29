@@ -449,10 +449,22 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
   // Revoked node disables rotate & revoke, scopes guidance to danger region, and offers direct enroll access on mobile.
   await page.goto('/admin?section=nodes&node=cc778899-0000-0000-0000-000000000003')
   await expect(page.getByRole('heading', { name: 'Gamma US', exact: true })).toBeVisible()
+  await expect(page.locator('#node-revoked-readonly-notice')).toContainText('配置为只读')
+  await expect(page.getByRole('button', { name: '查看监控' })).toBeEnabled()
+  if (isDesktop) {
+    await expect(page.getByRole('button', { name: '编辑节点' })).toBeDisabled()
+  }
+  else {
+    await expect(page.getByLabel('名称', { exact: true })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '保存节点' })).toBeDisabled()
+    await page.getByRole('button', { name: '查看标签详情' }).click()
+    await expect(page.locator('#node-tags')).toBeDisabled()
+  }
   await page.getByRole('button', { name: /危险操作/ }).click()
   const dangerRegion = page.getByRole('region', { name: '危险操作' })
   await expect(dangerRegion.getByRole('button', { name: '轮换 Agent 凭据' })).toBeDisabled()
   await expect(dangerRegion.getByRole('button', { name: '撤销 Agent 凭据' })).toBeDisabled()
+  await expect(dangerRegion.getByRole('button', { name: '删除节点' })).toBeEnabled()
   await expect(dangerRegion.getByText('独立新节点')).toBeVisible()
   if (!isDesktop) {
     await dangerRegion.getByRole('button', { name: '打开接入节点面板' }).click()
@@ -505,6 +517,57 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
   await expect(page.getByRole('button', { name: '收起接入节点' })).toHaveAttribute('aria-expanded', 'true')
   await expect(page.getByRole('button', { name: '生成一次性注册令牌' })).toBeVisible()
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
+})
+
+test('revocation during a node refresh keeps the draft but prevents saving', async ({ page }) => {
+  await login(page, '/admin')
+  await waitForNode(page.request)
+  const state = await (await page.request.get('/api/admin/state')).json()
+  const [node] = buildSyntheticNodes(state.nodes[0])
+  let saveRequests = 0
+  let revokeOnRefresh = false
+  const refreshGate: { release?: () => void } = {}
+
+  await page.route('**/api/admin/state', async (route) => {
+    if (revokeOnRefresh && !refreshGate.release) {
+      await new Promise<void>((resolve) => {
+        refreshGate.release = resolve
+      })
+    }
+    const currentNode = { ...node, disabled: revokeOnRefresh }
+    await route.fulfill({
+      json: {
+        ...state,
+        nodes: [currentNode],
+      },
+    })
+  })
+  await page.route(/\/api\/admin\/nodes\/[^/]+$/, async (route) => {
+    saveRequests++
+    await route.fulfill({ status: 404 })
+  })
+
+  await page.goto(`/admin?section=nodes&node=${node.id}`)
+  if (await page.evaluate(() => innerWidth >= 1000))
+    await page.getByRole('button', { name: '编辑节点' }).click()
+  const remark = page.getByLabel('公开备注')
+  await expect(remark).toBeEnabled()
+
+  revokeOnRefresh = true
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect.poll(() => Boolean(refreshGate.release)).toBe(true)
+  await remark.fill('Draft preserved after revocation')
+  refreshGate.release?.()
+
+  await expect(page.locator('#node-revoked-readonly-notice')).toContainText('草稿已保留')
+  await expect(remark).toHaveValue('Draft preserved after revocation')
+  await expect(remark).toBeDisabled()
+  await expect(page.getByRole('button', { name: '保存节点' })).toBeDisabled()
+  await page.locator('#node-edit-form').evaluate((form) => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  })
+  await expect(page.getByRole('alert').filter({ hasText: '已阻止本次保存' })).toBeVisible()
+  expect(saveRequests).toBe(0)
 })
 
 test('401 session expiry while saving a dirty node exits cleanly to login without a discard prompt', async ({ page }) => {
