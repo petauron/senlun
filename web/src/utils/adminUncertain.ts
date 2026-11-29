@@ -136,6 +136,13 @@ export function setAlertConfigDeleteUncertainLock(
   return true
 }
 
+export function getThemeDeleteUncertainLock(short: string): PendingUncertainThemeDeleteLock | undefined {
+  const locks = themeDeleteUncertainLocks.value
+  return Object.hasOwn(locks, short)
+    ? locks[short]
+    : undefined
+}
+
 export function setThemeDeleteUncertainLock(
   startGeneration: number,
   loggedIn: boolean,

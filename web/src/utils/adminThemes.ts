@@ -21,6 +21,15 @@ export interface ThemeDeleteVerification {
   message: string
 }
 
+export interface ThemeSettingsBaseline {
+  theme: string
+  value: Record<string, unknown>
+}
+
+export type ParsedThemeSettings
+  = | { ok: true, value: Record<string, unknown> }
+    | { ok: false, error: string }
+
 export function isBuiltinTheme(short: string): boolean {
   return short.toLowerCase() === 'emerald'
 }
@@ -104,4 +113,62 @@ export function verifyThemeDeleteResync(
     stillActive: false,
     message: `已核对最新状态：主题「${name}」（${short}）仍在列表中，可确认后再决定是否重试删除。`,
   }
+}
+
+export function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b)
+    return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object')
+    return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+      return false
+    return a.every((item, index) => sameJsonValue(item, b[index]))
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA)
+  const keysB = Object.keys(objB)
+  if (keysA.length !== keysB.length)
+    return false
+  return keysA.every(key => Object.hasOwn(objB, key) && sameJsonValue(objA[key], objB[key]))
+}
+
+export function formatThemeSettingsJson(settings: Record<string, unknown> | null | undefined): string {
+  return JSON.stringify(settings ?? {}, null, 2)
+}
+
+export function parseThemeSettingsJson(text: string): ParsedThemeSettings {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  }
+  catch {
+    return {
+      ok: false,
+      error: '主题设置必须是有效的 JSON 对象。',
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: '主题设置必须是 JSON 对象。',
+    }
+  }
+  return {
+    ok: true,
+    value: parsed as Record<string, unknown>,
+  }
+}
+
+export function isThemeSettingsDraftDirty(
+  draftText: string,
+  baseline: ThemeSettingsBaseline | null,
+): boolean {
+  if (!baseline)
+    return false
+  const parsed = parseThemeSettingsJson(draftText)
+  if (!parsed.ok)
+    return true
+  return !sameJsonValue(parsed.value, baseline.value)
 }

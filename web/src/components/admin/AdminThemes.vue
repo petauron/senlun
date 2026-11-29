@@ -1,19 +1,25 @@
 <script setup lang="ts">
-import type { ThemeListing, ThemeManifest } from '@/utils/adminThemes'
+import type { RouteLocationNormalized } from 'vue-router'
+import type { ThemeListing, ThemeManifest, ThemeSettingsBaseline } from '@/utils/adminThemes'
 import type { PendingUncertainThemeDeleteLock } from '@/utils/adminUncertain'
 import { Icon } from '@iconify/vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useAdminAction } from '@/composables/useAdminAction'
+import { ADMIN_DRAFT_REGISTRY_KEY, useAdminDraftGuard } from '@/composables/useAdminDraftGuard'
 import { useAuthStore } from '@/stores/auth'
 import { createSerializedRefresh } from '@/utils/adminRefresh'
 import {
   canDeleteTheme,
+  formatThemeSettingsJson,
   isActiveTheme,
   isBuiltinTheme,
+  isThemeSettingsDraftDirty,
   isUncertainThemeDeleteError,
   localizedThemeValue,
+  parseThemeSettingsJson,
+  sameJsonValue,
   themeDeleteBlockedReason,
   themeDisplayName,
   themeProtectionNote,
@@ -21,6 +27,7 @@ import {
   verifyThemeDeleteResync,
 } from '@/utils/adminThemes'
 import {
+  getThemeDeleteUncertainLock,
   isSameActiveSession,
   setThemeDeleteUncertainLock,
   themeDeleteUncertainLocks,
@@ -33,29 +40,60 @@ interface PendingThemeRemoveTarget {
   name: string
 }
 
+interface PendingUncertainThemeSettingsSave {
+  theme: string
+  submitted: Record<string, unknown>
+  message: string
+  resyncError: string
+}
+
+const SETTINGS_MISMATCH_MESSAGE = '同步期间活动主题发生变化，未覆盖当前设置；请点击“重新同步”核对后再保存。'
+
 const auth = useAuthStore()
+const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
 const listing = ref<ThemeListing | null>(null)
 const selectedFile = ref<File | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const installExpanded = ref(false)
 const trusted = ref(false)
 const settingsDraft = ref('{}')
+const savedSettingsBaseline = ref<ThemeSettingsBaseline | null>(null)
+const settingsSyncMismatch = ref(false)
+const settingsValidationError = ref('')
+const pendingUncertainSettings = ref<PendingUncertainThemeSettingsSave | null>(null)
 const loadError = ref('')
 const refreshLoading = ref(false)
 const removingTarget = ref<PendingThemeRemoveTarget | null>(null)
 const deleteSuggestsResync = ref(false)
 const pendingDeleteLocks = themeDeleteUncertainLocks
 let disposed = false
+watch(settingsDraft, () => {
+  settingsValidationError.value = ''
+})
 
 const themeRefresher = createSerializedRefresh<void, void>(
   async (_options, isLatest) => {
     if (disposed)
       return
     const response = await getSharedApi().get<{ data: ThemeListing }>('admin/theme/list')
+    if (disposed)
+      return
     const publicSettings = await getSharedApi().getPublicSettings()
     if (!disposed && isLatest()) {
       listing.value = response.data
-      settingsDraft.value = JSON.stringify(publicSettings.theme_settings ?? {}, null, 2)
+      const theme = response.data.active
+      const builtin = isBuiltinTheme(theme)
+      settingsSyncMismatch.value = publicSettings.theme !== theme || (!builtin && !publicSettings.theme_settings)
+      if (!settingsSyncMismatch.value) {
+        const previous = savedSettingsBaseline.value
+        const next = builtin ? null : { theme, value: publicSettings.theme_settings ?? {} }
+        const preserveDraft = previous?.theme === theme
+          && isThemeSettingsDraftDirty(settingsDraft.value, previous)
+          && isThemeSettingsDraftDirty(settingsDraft.value, next)
+        if (!preserveDraft)
+          settingsDraft.value = formatThemeSettingsJson(next?.value)
+        savedSettingsBaseline.value = next
+      }
       loadError.value = ''
     }
   },
@@ -70,6 +108,7 @@ function refresh(): Promise<void> {
 }
 
 const themeAction = useAdminAction(refresh)
+const settingsAction = useAdminAction(refresh)
 const deleteAction = useAdminAction(refresh)
 
 const {
@@ -79,6 +118,13 @@ const {
   needsResync: themeNeedsResync,
 } = themeAction
 const {
+  busy: settingsBusy,
+  error: settingsError,
+  resyncError: settingsResyncError,
+  success: settingsSuccess,
+  needsResync: settingsNeedsResync,
+} = settingsAction
+const {
   busy: deleteBusy,
   error: deleteError,
   resyncError: deleteResyncError,
@@ -87,13 +133,39 @@ const {
   needsResync: deleteNeedsResync,
 } = deleteAction
 
-const busy = computed(() => themeBusy.value || deleteBusy.value || refreshLoading.value)
+watch(
+  [() => savedSettingsBaseline.value?.theme ?? '', settingsSyncMismatch],
+  ([nextTheme, nextMismatch], [prevTheme, prevMismatch]) => {
+    if (settingsBusy.value)
+      return
+    if (prevTheme && nextTheme !== prevTheme) {
+      settingsAction.clearFeedback()
+      return
+    }
+    if (prevMismatch && !nextMismatch && !pendingUncertainSettings.value && !settingsNeedsResync.value)
+      settingsAction.clearFeedback()
+  },
+)
+
+const mutationBusy = computed(() => themeBusy.value || settingsBusy.value || deleteBusy.value)
+const busy = computed(() => mutationBusy.value || refreshLoading.value)
+const activeThirdPartyTheme = computed(() => {
+  const active = listing.value?.active
+  return active && !isBuiltinTheme(active)
+    ? active
+    : null
+})
+const hasLoadedSettingsForActive = computed(() => activeThirdPartyTheme.value !== null
+  && savedSettingsBaseline.value?.theme === activeThirdPartyTheme.value)
+const canSaveSettings = computed(() => hasLoadedSettingsForActive.value && !settingsSyncMismatch.value)
+const hasUnsavedSettings = computed(() => isThemeSettingsDraftDirty(settingsDraft.value, savedSettingsBaseline.value))
+
 const activeDeleteLocks = computed(() => Object.values(pendingDeleteLocks.value))
 const activeRemovingUncertain = computed(() => {
   const target = removingTarget.value
   if (!target)
     return null
-  return pendingDeleteLocks.value[target.short] ?? null
+  return getThemeDeleteUncertainLock(target.short)
 })
 const removingTargetBlockedReason = computed(() => {
   const target = removingTarget.value
@@ -103,6 +175,8 @@ const removingTargetBlockedReason = computed(() => {
 })
 const showListDeleteRefreshAlert = computed(() => removingTarget.value === null && deleteOutcome.value === 'refresh_failed' && Boolean(deleteError.value))
 const showDialogResync = computed(() => Boolean(activeRemovingUncertain.value) || deleteSuggestsResync.value)
+const showSettingsResync = computed(() => settingsNeedsResync.value || Boolean(pendingUncertainSettings.value) || settingsSyncMismatch.value)
+const showTopSettingsMismatchAlert = computed(() => settingsSyncMismatch.value && !activeThirdPartyTheme.value && !hasUnsavedSettings.value)
 
 function formatPendingAlert(message: string, resyncFailure: string): string {
   return resyncFailure
@@ -110,8 +184,76 @@ function formatPendingAlert(message: string, resyncFailure: string): string {
     : message
 }
 
+const settingsAlert = computed(() => {
+  const pending = pendingUncertainSettings.value
+  if (pending)
+    return formatPendingAlert(pending.message, pending.resyncError)
+  if (settingsSyncMismatch.value)
+    return formatPendingAlert(SETTINGS_MISMATCH_MESSAGE, settingsResyncError.value)
+  return settingsError.value
+})
+
+function isStayingOnThemesSection(to: RouteLocationNormalized): boolean {
+  return to.name === 'admin' && to.query.section === 'themes'
+}
+
+const draftGuard = useAdminDraftGuard({
+  isLoggedIn: () => auth.loggedIn,
+  isDirty: () => hasUnsavedSettings.value,
+  isBusy: () => mutationBusy.value,
+  isStayingInSameContext: isStayingOnThemesSection,
+})
+
+const {
+  pending: draftGuardPending,
+  isOpen: draftGuardOpen,
+  cancel: cancelDraftGuard,
+  confirm: confirmDraftGuard,
+  restoreFocus: restoreDraftGuardFocus,
+} = draftGuard
+
+const draftGuardSwitchTarget = computed(() => {
+  const action = draftGuardPending.value
+  if (action?.kind === 'switch')
+    return action.targetLabel
+  return ''
+})
+
+const draftGuardConfirmLabel = computed(() => {
+  const action = draftGuardPending.value
+  if (action?.kind === 'switch')
+    return '放弃修改并切换'
+  return '放弃修改并离开'
+})
+
+async function reloadInitial(): Promise<void> {
+  loadError.value = ''
+  try {
+    await refresh()
+  }
+  catch (cause) {
+    if (!disposed && auth.loggedIn) {
+      loadError.value = cause instanceof Error
+        ? cause.message
+        : String(cause)
+    }
+  }
+}
+
+const unregisterDraft = draftRegistry?.register({
+  section: 'themes',
+  isDirty: () => hasUnsavedSettings.value,
+  isBusy: () => busy.value,
+  requestRefresh: () => {
+    if (busy.value)
+      return true
+    void reloadInitial()
+    return true
+  },
+})
+
 function unlockUncertainDelete(short: string): void {
-  if (!pendingDeleteLocks.value[short])
+  if (!getThemeDeleteUncertainLock(short))
     return
   const next = { ...pendingDeleteLocks.value }
   delete next[short]
@@ -144,9 +286,10 @@ async function install(): Promise<void> {
   })
 }
 
-async function activate(short: string): Promise<void> {
+async function performActivate(short: string): Promise<void> {
   if (busy.value)
     return
+  const sessionGen = getSessionGeneration()
   loadError.value = ''
   if (deleteOutcome.value === 'saved')
     deleteAction.clearFeedback()
@@ -156,39 +299,131 @@ async function activate(short: string): Promise<void> {
     message: isBuiltinTheme(short)
       ? '已恢复内置 Emerald 主题。'
       : '主题已启用，刷新首页即可查看。',
+    onCommitted: () => {
+      if (disposed || !isSameActiveSession(sessionGen, auth.loggedIn))
+        return
+      pendingUncertainSettings.value = null
+      settingsValidationError.value = ''
+      settingsSyncMismatch.value = false
+      settingsAction.clearFeedback()
+      savedSettingsBaseline.value = null
+      settingsDraft.value = '{}'
+      if (listing.value) {
+        listing.value = {
+          ...listing.value,
+          active: short,
+        }
+      }
+    },
   })
 }
 
+function activate(theme: ThemeManifest, event?: MouseEvent): void {
+  if (busy.value || !listing.value || isActiveTheme(theme, listing.value.active))
+    return
+  const triggerEl = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
+  draftGuard.requestSwitch(
+    theme.short,
+    themeDisplayName(theme),
+    () => {
+      void performActivate(theme.short)
+    },
+    triggerEl,
+  )
+}
+
 async function saveSettings(): Promise<void> {
-  const short = listing.value?.active
-  if (!short || isBuiltinTheme(short) || busy.value)
+  if (!canSaveSettings.value || !savedSettingsBaseline.value || busy.value)
+    return
+  const targetTheme = savedSettingsBaseline.value.theme
+  if (isBuiltinTheme(targetTheme))
     return
   loadError.value = ''
-  let value: unknown
-  try {
-    value = JSON.parse(settingsDraft.value)
-  }
-  catch {
-    themeAction.clearFeedback()
-    themeError.value = '主题设置必须是有效的 JSON 对象。'
+  const parsed = parseThemeSettingsJson(settingsDraft.value)
+  if (!parsed.ok) {
+    settingsValidationError.value = parsed.error
+    settingsSuccess.value = ''
     return
   }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    themeAction.clearFeedback()
-    themeError.value = '主题设置必须是 JSON 对象。'
-    return
-  }
+  settingsValidationError.value = ''
+  pendingUncertainSettings.value = null
   if (deleteOutcome.value === 'saved')
     deleteAction.clearFeedback()
-  await themeAction.run(async () => {
-    await getSharedApi().post(`admin/theme/settings?theme=${encodeURIComponent(short)}`, value)
+  const sessionGen = getSessionGeneration()
+  const submittedValue = parsed.value
+  const result = await settingsAction.run(async () => {
+    await getSharedApi().post(`admin/theme/settings?theme=${encodeURIComponent(targetTheme)}`, submittedValue)
   }, {
     message: '主题设置已保存。',
+    onCommitted: () => {
+      if (disposed || !isSameActiveSession(sessionGen, auth.loggedIn))
+        return
+      const formatted = formatThemeSettingsJson(submittedValue)
+      savedSettingsBaseline.value = {
+        theme: targetTheme,
+        value: submittedValue,
+      }
+      settingsSyncMismatch.value = false
+      settingsDraft.value = formatted
+    },
   })
+  if (result === 'uncertain' && !disposed && isSameActiveSession(sessionGen, auth.loggedIn)) {
+    pendingUncertainSettings.value = {
+      theme: targetTheme,
+      submitted: submittedValue,
+      message: settingsError.value,
+      resyncError: '',
+    }
+  }
 }
 
 async function resyncThemeAction(): Promise<void> {
   await themeAction.resync('已重新同步主题列表。')
+}
+
+async function resyncSettings(): Promise<void> {
+  if (busy.value)
+    return
+  settingsValidationError.value = ''
+  const sessionGen = getSessionGeneration()
+  const pending = pendingUncertainSettings.value
+  if (pending)
+    pending.resyncError = ''
+  const ok = await settingsAction.resync({
+    verify: () => {
+      if (disposed || !isSameActiveSession(sessionGen, auth.loggedIn))
+        return { resolved: false, error: '' }
+      if (settingsSyncMismatch.value)
+        return { resolved: false, error: SETTINGS_MISMATCH_MESSAGE }
+      if (!pending)
+        return { resolved: true, message: '已重新同步主题设置。' }
+
+      pendingUncertainSettings.value = null
+      const current = savedSettingsBaseline.value
+      if (current?.theme !== pending.theme) {
+        return {
+          resolved: true,
+          message: '活动主题已切换，无法核实原主题设置是否生效。',
+        }
+      }
+      if (sameJsonValue(pending.submitted, current.value)) {
+        return {
+          resolved: true,
+          message: hasUnsavedSettings.value
+            ? '已核实：上次提交的主题设置已生效，之后的修改仍未保存。'
+            : '已核实：主题设置已在服务端生效。',
+        }
+      }
+      return {
+        resolved: true,
+        message: '已同步最新状态：服务端主题设置与刚才提交不一致，已保留当前输入，请核对后再决定是否重新保存。',
+      }
+    },
+  })
+  if (!disposed && !ok && settingsResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn) && pendingUncertainSettings.value)
+    pendingUncertainSettings.value.resyncError = settingsResyncError.value
 }
 
 function openRemove(theme: ThemeManifest): void {
@@ -298,27 +533,17 @@ async function resyncDelete(entry?: PendingUncertainThemeDeleteLock): Promise<vo
       }
     },
   })
-  if (!disposed && !ok && deleteResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn) && pendingDeleteLocks.value[entry.short])
-    pendingDeleteLocks.value[entry.short]!.resyncError = deleteResyncError.value
-}
-
-async function reloadInitial(): Promise<void> {
-  loadError.value = ''
-  try {
-    await refresh()
-  }
-  catch (cause) {
-    if (!disposed) {
-      loadError.value = cause instanceof Error
-        ? cause.message
-        : String(cause)
-    }
+  if (!disposed && !ok && deleteResyncError.value && isSameActiveSession(sessionGen, auth.loggedIn)) {
+    const lock = getThemeDeleteUncertainLock(entry.short)
+    if (lock)
+      lock.resyncError = deleteResyncError.value
   }
 }
 
 onMounted(() => void reloadInitial())
 onBeforeUnmount(() => {
   disposed = true
+  unregisterDraft?.()
 })
 </script>
 
@@ -352,6 +577,14 @@ onBeforeUnmount(() => {
     <p v-if="themeSuccess" role="status" class="rounded-xl border border-border/80 bg-card px-3.5 py-2.5 text-sm text-success">
       {{ themeSuccess }}
     </p>
+    <div v-if="showTopSettingsMismatchAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
+      <p role="alert" class="text-sm text-destructive">
+        {{ formatPendingAlert(SETTINGS_MISMATCH_MESSAGE, settingsResyncError) }}
+      </p>
+      <Button type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSettings">
+        重新同步
+      </Button>
+    </div>
     <div v-if="showListDeleteRefreshAlert" class="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/40 bg-card p-3">
       <p role="alert" class="text-sm text-destructive">
         {{ deleteError }}
@@ -398,7 +631,7 @@ onBeforeUnmount(() => {
             <span class="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
             当前使用
           </span>
-          <Button v-else type="button" variant="outline" class="min-h-11" :disabled="busy" @click="activate(theme.short)">
+          <Button v-else type="button" variant="outline" class="min-h-11" :disabled="busy" @click="activate(theme, $event)">
             启用主题
           </Button>
           <Button
@@ -406,7 +639,7 @@ onBeforeUnmount(() => {
             type="button"
             variant="outline"
             class="min-h-11"
-            :disabled="busy || Boolean(pendingDeleteLocks[theme.short])"
+            :disabled="busy || Boolean(getThemeDeleteUncertainLock(theme.short))"
             @click="openRemove(theme)"
           >
             删除主题
@@ -505,7 +738,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="listing && !isBuiltinTheme(listing.active)" class="space-y-3 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
+    <div v-if="activeThirdPartyTheme || hasUnsavedSettings" class="space-y-3 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">
       <div>
         <h3 class="text-sm font-semibold">
           当前主题设置
@@ -516,14 +749,59 @@ onBeforeUnmount(() => {
       </div>
       <label class="grid gap-1.5 text-sm">
         设置 JSON
-        <textarea v-model="settingsDraft" class="min-h-40 w-full rounded-md border border-input bg-background p-3 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" spellcheck="false" :disabled="busy" />
+        <textarea v-model="settingsDraft" class="min-h-40 w-full rounded-md border border-input bg-background p-3 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" spellcheck="false" :disabled="busy" :readonly="!hasLoadedSettingsForActive" />
       </label>
-      <div class="flex justify-end">
-        <Button type="button" class="min-h-11" :disabled="busy" @click="saveSettings">
-          保存主题设置
-        </Button>
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+        <div class="min-w-0">
+          <p v-if="hasUnsavedSettings" role="status" class="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-300">
+            <span class="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+            有未保存修改；切换主题或离开前会提示确认。
+          </p>
+          <p v-else-if="!hasLoadedSettingsForActive" class="text-xs text-muted-foreground">
+            尚未同步当前活动主题设置，请先重新同步后再编辑或保存。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button v-if="showSettingsResync" type="button" variant="outline" class="min-h-11" :disabled="busy" @click="resyncSettings">
+            重新同步
+          </Button>
+          <Button type="button" class="min-h-11" :disabled="busy || !canSaveSettings" @click="saveSettings">
+            {{ settingsBusy ? '正在保存…' : '保存主题设置' }}
+          </Button>
+        </div>
       </div>
+      <p v-if="settingsValidationError" role="alert" class="text-sm text-destructive">
+        {{ settingsValidationError }}
+      </p>
+      <p v-if="settingsAlert" role="alert" class="text-sm text-destructive">
+        {{ settingsAlert }}
+      </p>
+      <p v-if="settingsSuccess" role="status" class="text-sm text-success">
+        {{ settingsSuccess }}
+      </p>
     </div>
+
+    <Dialog :open="draftGuardOpen" @update:open="value => { if (!value) cancelDraftGuard() }">
+      <DialogContent @close-auto-focus="restoreDraftGuardFocus">
+        <DialogHeader>
+          <DialogTitle>放弃未保存修改？</DialogTitle>
+          <DialogDescription v-if="draftGuardSwitchTarget">
+            切换到主题「{{ draftGuardSwitchTarget }}」会丢弃当前主题设置的未保存修改，不会保存任何更改。
+          </DialogDescription>
+          <DialogDescription v-else>
+            离开主题管理栏目会丢弃当前主题设置的未保存修改，不会保存任何更改。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button type="button" variant="outline" class="min-h-11" @click="cancelDraftGuard">
+            取消，继续编辑
+          </Button>
+          <Button type="button" variant="destructive" class="min-h-11" @click="confirmDraftGuard">
+            {{ draftGuardConfirmLabel }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Dialog :open="removingTarget !== null" @update:open="value => { if (!value) closeRemove() }">
       <DialogContent :show-close="!busy" @interact-outside="event => { if (busy) event.preventDefault() }" @escape-key-down="event => { if (busy) event.preventDefault() }">

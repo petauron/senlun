@@ -394,3 +394,79 @@ test('admin themes handles definite conflict, uncertain 503/502 resync recovery,
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
+
+test('unrelated theme deletion and an uncertain settings save preserve the active draft', async ({ page }) => {
+  await login(page, '/admin')
+
+  const active = 'example-active'
+  let publicTheme = active
+  let themes = [
+    { name: 'Example Active', short: active, version: '1.0.0' },
+    { name: 'Constructor Theme', short: 'constructor', version: '1.0.0' },
+  ]
+  let saveCalls = 0
+  const themeSettings = { title: 'Saved Theme' }
+  const response = (data: unknown) => ({ status: 'success', message: '', data })
+
+  await page.route('**/api/admin/theme/list', route => route.fulfill({
+    json: response({ active, themes }),
+  }))
+  await page.route('**/api/public', route => route.fulfill({
+    json: response({
+      private_site: true,
+      sitename: 'Senlun',
+      theme: publicTheme,
+      theme_settings: publicTheme === active ? themeSettings : { title: 'Other Theme' },
+    }),
+  }))
+  await page.route('**/api/admin/theme/delete', async (route) => {
+    const { theme } = route.request().postDataJSON()
+    themes = themes.filter(item => item.short !== theme)
+    await route.fulfill({ json: response({ theme }) })
+  })
+  await page.route(/\/api\/admin\/theme\/settings\?/, async (route) => {
+    saveCalls++
+    expect(new URL(route.request().url()).searchParams.get('theme')).toBe(active)
+    await route.fulfill({
+      status: 502,
+      json: { error: { message: 'Synthetic settings save uncertainty' } },
+    })
+  })
+
+  await page.goto('/admin?section=themes')
+  const input = page.getByLabel('设置 JSON')
+  const saveButton = page.getByRole('button', { name: '保存主题设置' })
+  const draft = JSON.stringify({ title: 'Unsaved Draft' }, null, 2)
+  await expect(input).toHaveValue(JSON.stringify(themeSettings, null, 2))
+  await input.fill(draft)
+
+  const themeRow = page.getByRole('listitem').filter({ hasText: 'Constructor Theme' })
+  await themeRow.getByRole('button', { name: '删除主题', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '删除主题' })
+  await dialog.getByRole('button', { name: '确认删除主题' }).click()
+  await expect(themeRow).toHaveCount(0)
+  await expect(saveButton).toBeEnabled()
+  await expect(input).toHaveValue(draft)
+
+  publicTheme = 'example-other'
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.getByRole('alert').filter({ hasText: '同步期间活动主题发生变化' })).toBeVisible()
+  await expect(saveButton).toBeDisabled()
+  await expect(input).toHaveValue(draft)
+
+  publicTheme = active
+  await page.getByRole('button', { name: '重新同步', exact: true }).click()
+  await expect(saveButton).toBeEnabled()
+  await saveButton.click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Synthetic settings save uncertainty' })).toBeVisible()
+  await page.getByRole('button', { name: '重新同步', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已保留当前输入' })).toBeVisible()
+  await expect(input).toHaveValue(draft)
+  expect(saveCalls).toBe(1)
+
+  await page.getByRole('navigation', { name: '管理页面' }).getByRole('link', { name: '节点', exact: true }).click()
+  const discard = page.getByRole('dialog', { name: '放弃未保存修改？' })
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: '取消，继续编辑' }).click()
+  await expect(input).toHaveValue(draft)
+})
