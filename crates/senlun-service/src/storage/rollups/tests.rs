@@ -289,8 +289,9 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
     let id = &node.node_id;
     let now = minute();
     let empty = matching_history(&storage, id, None, 4, now);
-    assert!(empty["records"].as_array().unwrap().is_empty());
-    assert!(empty["summary"].as_array().unwrap().is_empty());
+    let empty_array: [Value; 0] = [];
+    assert_eq!(empty["records"].as_array().unwrap().as_slice(), empty_array);
+    assert_eq!(empty["summary"].as_array().unwrap().as_slice(), empty_array);
 
     let first = task(&storage, id);
     let second = task(&storage, id);
@@ -328,7 +329,7 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
         let all = matching_history(&storage, id, None, hours, now);
         let records = all["records"].as_array().unwrap();
         assert_eq!(records.len(), 100);
-        for (i, pair) in records.chunks_exact(2).enumerate() {
+        for (i, pair) in records.as_chunks::<2>().0.iter().enumerate() {
             let at = start + (50 - u64::try_from(i).unwrap()) * MINUTE;
             for (record, task_id) in pair.iter().zip(ids) {
                 assert_eq!(record["received_at_unix_ms"], at);
@@ -337,7 +338,7 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
         }
         assert_eq!(all["tasks"].as_array().unwrap().len(), 2);
         assert_eq!(all["summary"].as_array().unwrap().len(), 2);
-        assert!(!all["chart"].as_array().unwrap().is_empty());
+        assert_ne!(all["chart"].as_array().unwrap().as_slice(), empty_array);
         assert_eq!(all["chart_source_points"], 103 + extra);
         assert_eq!(all["history_resolution_ms"], MINUTE);
         let window = u64::from(hours) * 60 * MINUTE;
