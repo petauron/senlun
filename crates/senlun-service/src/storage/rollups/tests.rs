@@ -22,9 +22,9 @@ fn total(storage: &Storage) -> u64 {
 
 // Capture each raw record before eviction so expected groups are independent
 // of both history queries and of the persisted minute payload.
-fn add_snapshot(db: &Connection, node: &str, at: u64, up: u32) -> SnapshotMinute {
+fn add_snapshot(db: &Connection, node: &str, at: u64, up: u16) -> SnapshotMinute {
     let mut snapshot = sample(at, u64::from(up), u64::from(up) * 2);
-    snapshot.cpu_usage_percent = f64::from(up);
+    snapshot.cpu_usage_percent = f32::from(up);
     crate::storage::insert_snapshot(db, node, &snapshot, to_i64(at).unwrap()).unwrap();
     let sql = format!("SELECT {SNAPSHOT_COLUMNS} FROM hot.snapshots WHERE sample_id=?1");
     let args = [&snapshot.sample_id];
