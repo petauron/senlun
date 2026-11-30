@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
 import { login } from './auth'
+import { createSyntheticNodeRpc } from './synthetic-node-rpc'
 
 test('real Agent is visible through the Emerald card, list, search, detail, and history flow', async ({ page }, testInfo) => {
   const consoleErrors: string[] = []
@@ -633,68 +634,31 @@ test('probe auto-refresh pauses without blocking range changes or manual refresh
 })
 
 test('homepage search matches public_remark while keeping optional remark compatibility', async ({ page }) => {
-  await page.route('**/api/rpc2', async (route) => {
-    const body = route.request().postDataJSON() as { method?: string } | null
-    const response = await route.fetch()
-    if (body?.method !== 'common:getDashboard') {
-      await route.fulfill({ response })
-      return
-    }
-    const payload = await response.json() as {
-      result?: {
-        clients?: Record<string, Record<string, unknown>>
-        statuses?: Record<string, Record<string, unknown>>
-      }
-    }
-    const clients = payload.result?.clients ?? {}
-    const statuses = payload.result?.statuses ?? {}
-    const templateEntry = Object.entries(clients)[0]
-    if (templateEntry) {
-      const [templateId, templateClient] = templateEntry
-      const templateStatus = statuses[templateId]
-      templateClient.public_remark = ''
-      delete templateClient.remark
-
-      const publicOnlyId = '00000000-0000-4000-8000-000000000317'
-      const publicClient: Record<string, unknown> = {
-        ...templateClient,
-        uuid: publicOnlyId,
-        name: 'public-remark-node',
-        region: 'JP',
-        os: 'linux',
-        group: '',
-        tags: '',
-        public_remark: 'LineOne\nAlpha-Core Public Note',
-      }
-      delete publicClient.remark
-      clients[publicOnlyId] = publicClient
-
-      const legacyOnlyId = '00000000-0000-4000-8000-000000000318'
-      clients[legacyOnlyId] = {
-        ...templateClient,
-        uuid: legacyOnlyId,
-        name: 'legacy-remark-node',
-        region: 'JP',
-        os: 'linux',
-        group: '',
-        tags: '',
-        public_remark: '',
-        remark: 'Beta-Legacy Note',
-      }
-
-      if (templateStatus) {
-        statuses[publicOnlyId] = {
-          ...templateStatus,
-          client: publicOnlyId,
-        }
-        statuses[legacyOnlyId] = {
-          ...templateStatus,
-          client: legacyOnlyId,
-        }
-      }
-    }
-    await route.fulfill({ response, json: payload })
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: '00000000-0000-4000-8000-000000000317',
+      name: 'public-remark-node',
+      region: 'JP',
+      os: 'linux',
+      group: '',
+      tags: '',
+      public_remark: 'LineOne\nAlpha-Core Public Note',
+    },
+    {
+      uuid: '00000000-0000-4000-8000-000000000318',
+      name: 'legacy-remark-node',
+      region: 'JP',
+      os: 'linux',
+      group: '',
+      tags: '',
+      public_remark: '',
+      remark: 'Beta-Legacy Note',
+    },
+  ], (template) => {
+    template.public_remark = ''
+    delete template.remark
   })
+  await page.route('**/api/rpc2', route => serveNodes(route, route.request().postDataJSON()))
 
   await login(page)
   const baseNode = page.getByText('e2e-node', { exact: true })
