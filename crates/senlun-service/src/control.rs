@@ -19,6 +19,16 @@ const MAX_CHANNELS: usize = 16;
 const MAX_NODE_ASSIGNMENTS: usize = 10_000;
 const MAX_INCIDENTS: usize = 1_000;
 
+const PROBE_DUPLICATE_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM probe_results WHERE node_id=?1 AND sample_id=?2)
+         OR EXISTS(SELECT 1 FROM probe_minutes m,json_each(m.data,'$.recent_ids') i
+             WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)";
+const PROBE_BUCKET_COUNT_SQL: &str = "SELECT
+    coalesce((SELECT sum(samples) FROM (SELECT samples FROM probe_minutes
+        WHERE node_id=?1 AND task_id=?2 AND bucket_ms=?3 LIMIT 33)),0) +
+    (SELECT count(*) FROM hot.probe_results WHERE node_id=?1 AND task_id=?2
+        AND received_at_ms>=?3 AND received_at_ms<?3+60000 AND persisted=0)";
+
 #[derive(Clone)]
 pub(crate) struct DashboardProbeConfig {
     pub hours: u32,
@@ -339,7 +349,8 @@ fn list<T: DeserializeOwned>(
 }
 
 fn list_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
-    let mut statement = db.prepare("SELECT rowid,data FROM probe_tasks ORDER BY rowid LIMIT ?1")?;
+    let mut statement =
+        db.prepare_cached("SELECT rowid,data FROM probe_tasks ORDER BY rowid LIMIT ?1")?;
     let rows = statement.query_map([i64::try_from(MAX_CONFIG_ROWS).unwrap_or(128)], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -393,11 +404,8 @@ pub(crate) fn options_or_none(
     id: &str,
 ) -> Result<Option<NodeOptions>, StorageError> {
     let value: Option<String> = db
-        .query_row(
-            "SELECT data FROM node_options WHERE node_id=?1",
-            [id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT data FROM node_options WHERE node_id=?1")?
+        .query_row([id], |row| row.get(0))
         .optional()?;
     value.map(|value| decode(&value)).transpose()
 }
@@ -856,18 +864,50 @@ impl Storage {
         batch: &ProbeBatch,
         now: u64,
     ) -> Result<(), StorageError> {
+        Self::ingest_probes_with_tasks(tx, token, batch, now, &mut None)
+    }
+
+    pub(crate) fn ingest_probes_with_tasks(
+        tx: &Connection,
+        token: &str,
+        batch: &ProbeBatch,
+        now: u64,
+        cached: &mut Option<Result<Vec<ProbeDefinition>, &'static str>>,
+    ) -> Result<(), StorageError> {
         if batch.schema_version != 1 || batch.results.len() > 16 {
             return Err(StorageError::InvalidInput("invalid probe batch"));
         }
         let node = authenticated_node(tx, token)?;
-        let tasks = list_probe_tasks(tx)?;
+        // Configuration is immutable during ingestion. Share decode failures too,
+        // while propagating database errors to abort the entire transaction.
+        let tasks = match cached {
+            Some(tasks) => tasks,
+            None => cached.insert(match list_probe_tasks(tx) {
+                Ok(tasks) => Ok(tasks),
+                Err(StorageError::InvalidInput(message)) => Err(message),
+                Err(error) => return Err(error),
+            }),
+        };
+        let tasks = tasks
+            .as_ref()
+            .map_err(|&message| StorageError::InvalidInput(message))?;
+        Self::record_probes_with_tasks(tx, &node, batch, now, tasks)
+    }
+
+    fn record_probes_with_tasks(
+        tx: &Connection,
+        node: &str,
+        batch: &ProbeBatch,
+        now: u64,
+        tasks: &[ProbeDefinition],
+    ) -> Result<(), StorageError> {
         for result in &batch.results {
             let task = tasks
                 .iter()
                 .find(|t| {
                     t.id == result.task_id
                         && t.enabled
-                        && (t.node_ids.is_empty() || t.node_ids.contains(&node))
+                        && (t.node_ids.is_empty() || t.node_ids.iter().any(|id| id == node))
                 })
                 .ok_or(StorageError::InvalidInput(
                     "probe not assigned to this node",
@@ -897,27 +937,28 @@ impl Storage {
             {
                 return Err(StorageError::InvalidInput("invalid probe result"));
             }
-            let duplicate: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM probe_results WHERE node_id=?1 AND sample_id=?2)
-                 OR EXISTS(SELECT 1 FROM probe_minutes m,json_each(m.data,'$.recent_ids') i
-                    WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)",
-                params![node, result.sample_id,integer(now)],
-                |row| row.get(0),
-            )?;
+            let duplicate: bool = tx
+                .prepare_cached(PROBE_DUPLICATE_SQL)?
+                .query_row(params![node, result.sample_id, integer(now)], |r| r.get(0))?;
             if duplicate {
                 continue;
             }
             // A slow probe followed by a fast one may legitimately arrive together.
             // Bound the receive-time window without trusting the Agent clock.
-            let recent:u32=tx.query_row("SELECT count(*) FROM probe_results WHERE node_id=?1 AND task_id=?2 AND received_at_ms>?3",params![node,task.id,integer(now.saturating_sub(task.interval_seconds*1000))],|row|row.get(0))?;
+            let cutoff = integer(now.saturating_sub(task.interval_seconds * 1000));
+            let recent: u32 = tx
+                .prepare_cached(
+                    "SELECT count(*) FROM probe_results
+                     WHERE node_id=?1 AND task_id=?2 AND received_at_ms>?3",
+                )?
+                .query_row(params![node, task.id, cutoff], |row| row.get(0))?;
             if recent >= 2 {
                 return Err(StorageError::RateLimited);
             }
             let bucket = integer(now / 60_000 * 60_000);
-            let in_bucket:i64=tx.query_row("SELECT
-                coalesce((SELECT sum(samples) FROM (SELECT samples FROM probe_minutes WHERE node_id=?1 AND task_id=?2 AND bucket_ms=?3 LIMIT 33)),0)+
-                (SELECT count(*) FROM hot.probe_results WHERE node_id=?1 AND task_id=?2
-                    AND received_at_ms>=?3 AND received_at_ms<?3+60000 AND persisted=0)",params![node,task.id,bucket],|r|r.get(0))?;
+            let in_bucket: i64 = tx
+                .prepare_cached(PROBE_BUCKET_COUNT_SQL)?
+                .query_row(params![node, task.id, bucket], |r| r.get(0))?;
             if in_bucket >= 32 {
                 return Err(StorageError::RateLimited);
             }
@@ -1000,13 +1041,17 @@ impl Storage {
 }
 
 pub(crate) fn authenticated_node(db: &Connection, token: &str) -> Result<String, StorageError> {
-    db.query_row(
-        "SELECT id FROM nodes WHERE token_hash=?1 AND disabled_at_ms IS NULL",
-        [hash_token(token)],
-        |row| row.get(0),
-    )
-    .optional()?
-    .ok_or(StorageError::Unauthorized)
+    authenticated_node_hash(db, &hash_token(token))
+}
+
+pub(crate) fn authenticated_node_hash(
+    db: &Connection,
+    token_hash: &str,
+) -> Result<String, StorageError> {
+    db.prepare_cached("SELECT id FROM nodes WHERE token_hash=?1 AND disabled_at_ms IS NULL")?
+        .query_row([token_hash], |row| row.get(0))
+        .optional()?
+        .ok_or(StorageError::Unauthorized)
 }
 
 pub(crate) fn visible(db: &Connection, node: &str) -> Result<bool, StorageError> {
@@ -1203,22 +1248,30 @@ fn carry_existing_traffic(options: Option<&NodeOptions>, now: u64) -> bool {
     })
 }
 
+const TRAFFIC_PERIOD_SQL: &str =
+    "SELECT cycle_start_ms,used_up,used_down,raw_up,raw_down FROM traffic_periods WHERE node_id=?1";
+
 pub(crate) fn update_traffic(
     tx: &Connection,
     node: &str,
     snapshot: &SystemSnapshot,
     now: u64,
+    options: Option<&NodeOptions>,
 ) -> Result<(), StorageError> {
-    let options = options_or_none(tx, node)?;
-    let day = reset_day(options.as_ref());
+    let day = reset_day(options);
     let cycle = integer(period_start(now, day));
-    let carry = carry_existing_traffic(options.as_ref(), now);
-    let old:Option<(i64,i64,i64,i64,i64)>=tx.query_row("SELECT cycle_start_ms,raw_up,raw_down,used_up,used_down FROM traffic_periods WHERE node_id=?1",[node],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let carry = carry_existing_traffic(options, now);
+    let old: Option<(i64, i64, i64, i64, i64)> = tx
+        .prepare_cached(TRAFFIC_PERIOD_SQL)?
+        .query_row([node], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
     let up = integer(snapshot.network_total_transmitted_bytes);
     let down = integer(snapshot.network_total_received_bytes);
     let (used_up, used_down) = old.map_or(
         (0, 0),
-        |(previous, raw_up, raw_down, total_up, total_down)| {
+        |(previous, total_up, total_down, raw_up, raw_down)| {
             // A lower aggregate can mean an interface disappeared, not a reboot.
             // Rebaseline that direction without counting its entire remaining
             // lifetime total again. Bytes across the discontinuity are unknown.
@@ -1251,9 +1304,7 @@ fn local_usage(
     now: u64,
 ) -> Result<Option<(u64, u64)>, StorageError> {
     let totals: Option<(i64, i64, i64)> = db
-        .prepare_cached(
-            "SELECT cycle_start_ms,used_up,used_down FROM traffic_periods WHERE node_id=?1",
-        )?
+        .prepare_cached(TRAFFIC_PERIOD_SQL)?
         .query_row([node], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     Ok(totals.and_then(|(cycle, up, down)| {

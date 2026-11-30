@@ -70,6 +70,23 @@ fn rejected_probe_batch_does_not_remove_other_requests_or_leave_partial_results(
         node_ids: vec![node.node_id.clone()],
     };
     storage.save_probe(&mut task).unwrap();
+    let mut other_task = task.clone();
+    other_task.id.clear();
+    storage.save_probe(&mut other_task).unwrap();
+    let mut unassigned = task.clone();
+    unassigned.id.clear();
+    unassigned.node_ids = vec![crate::control_tests::enroll_node(&storage).node_id];
+    storage.save_probe(&mut unassigned).unwrap();
+    // A second task lookup after a successful insert would expose malformed JSON.
+    storage
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP VIEW probe_tasks AS SELECT rowid AS rowid,
+             CASE WHEN EXISTS(SELECT 1 FROM hot.probe_results) THEN '{' ELSE data END AS data
+             FROM main.probe_tasks",
+        )
+        .unwrap();
     let result = ProbeResult {
         task_id: task.id,
         sample_id: uuid::Uuid::new_v4().to_string(),
@@ -79,41 +96,146 @@ fn rejected_probe_batch_does_not_remove_other_requests_or_leave_partial_results(
         error: None,
     };
     let mut invalid = result.clone();
-    invalid.task_id = "not-assigned".into();
+    invalid.task_id = unassigned.id;
     invalid.sample_id = uuid::Uuid::new_v4().to_string();
     let probes = Input::Probes {
         token: node.agent_token.clone(),
         batch: ProbeBatch {
             schema_version: 1,
-            results: vec![result.clone(), invalid],
+            results: vec![
+                ProbeResult {
+                    sample_id: uuid::Uuid::new_v4().to_string(),
+                    ..result.clone()
+                },
+                invalid,
+            ],
         },
         received_at: now,
     };
-    let valid = Input::Probes {
-        token: node.agent_token.clone(),
+    let single = |token: &str, result| Input::Probes {
+        token: token.into(),
         batch: ProbeBatch {
             schema_version: 1,
             results: vec![result],
         },
         received_at: now,
     };
+    let denied = single("invalid-credential", result.clone());
+    let valid = single(&node.agent_token, result.clone());
+    let cross_task = single(
+        &node.agent_token,
+        ProbeResult {
+            task_id: other_task.id,
+            ..result
+        },
+    );
     let snapshot = input(&node.agent_token, now, 100, 200);
     let results = storage
-        .ingest_batch(&[&snapshot, &probes, &valid, &valid])
+        .ingest_batch(&[&snapshot, &probes, &denied, &valid, &cross_task])
         .unwrap();
     assert!(results[0].is_ok());
     assert!(matches!(results[1], Err(StorageError::InvalidInput(_))));
-    assert!(results[2].is_ok() && results[3].is_ok());
+    assert!(matches!(results[2], Err(StorageError::Unauthorized)));
+    assert!(results[3..].iter().all(Result::is_ok));
     assert_eq!(count(&storage), 1);
-    assert_eq!(
-        storage
+    storage.flush_monitoring(now, true).unwrap();
+    let db = storage.connection().unwrap();
+    assert_eq!(db.execute("DELETE FROM hot.probe_results", []).unwrap(), 1);
+    drop(db);
+    assert!(storage.ingest_batch(&[&cross_task]).unwrap()[0].is_ok());
+    let rows: i64 = storage
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM hot.probe_results", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn batch_reuses_valid_options_and_isolates_strict_decode_failures() {
+    let (_dir, storage, good) = fixture();
+    let bad = crate::control_tests::enroll_node(&storage);
+    let db = storage.connection().unwrap();
+    db.execute(
+        "INSERT INTO node_options(node_id,data) VALUES(?1,'{}'),(?2,'{')",
+        [&good.node_id, &bad.node_id],
+    )
+    .unwrap();
+    // A second lookup after the first ledger write would fail strict decoding.
+    db.execute_batch(
+        r#"CREATE TEMP VIEW node_options AS
+         SELECT o.node_id, CASE WHEN t.node_id IS NULL THEN o.data
+             ELSE '{"unknown_field":true}' END AS data
+         FROM main.node_options o LEFT JOIN metrics.traffic_periods t ON t.node_id=o.node_id"#,
+    )
+    .unwrap();
+    drop(db);
+    let now = unix_time_ms().unwrap();
+    let first = input(&good.agent_token, now, 100, 200);
+    let next = input(&good.agent_token, now + 3000, 125, 240);
+    let invalid = input(&bad.agent_token, now, 100, 200);
+    let results = storage
+        .ingest_batch(&[&invalid, &first, &invalid, &next])
+        .unwrap();
+    assert!(matches!(results[0], Err(StorageError::InvalidInput(_))));
+    assert!(results[1].is_ok());
+    assert!(matches!(results[2], Err(StorageError::InvalidInput(_))));
+    assert!(results[3].is_ok());
+    assert_eq!(count(&storage), 2);
+    let after = input(&good.agent_token, now + 6000, 130, 245);
+    let results = storage.ingest_batch(&[&after, &after]).unwrap();
+    assert!(matches!(results[0], Err(StorageError::InvalidInput(_))));
+    assert!(matches!(results[1], Err(StorageError::InvalidInput(_))));
+    let db = storage.connection().unwrap();
+    let ledger: (String, i64, i64, i64) = db
+        .query_row(
+            "SELECT node_id,used_up,used_down,(SELECT count(*) FROM node_state)
+             FROM traffic_periods",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(ledger, (good.node_id, 25, 40, 1));
+}
+
+#[test]
+fn batch_traffic_reset_distinguishes_missing_options_and_legacy_transition() {
+    // 2026-12-01 00:00 UTC. A missing reset day decodes to zero, which
+    // shares day one's monthly boundary but differs in transition comparisons.
+    const TRANSITION: &str =
+        r#"{"traffic_reset_transition":{"previous_day":1,"effective_at_ms":1798761600000}}"#;
+    let boundary = 1_796_083_200_000;
+    for (options, day, totals) in [
+        (None, 1, (20, 30)),
+        (Some("{}"), 0, (20, 30)),
+        (Some(TRANSITION), 0, (30, 50)),
+    ] {
+        let (_dir, storage, node) = fixture();
+        let db = storage.connection().unwrap();
+        if let Some(data) = options {
+            db.execute(
+                "INSERT INTO node_options(node_id,data) VALUES(?1,?2)",
+                rusqlite::params![node.node_id, data],
+            )
+            .unwrap();
+        }
+        let decoded = crate::control::options_or_none(&db, &node.node_id).unwrap();
+        assert_eq!(crate::control::reset_day(decoded.as_ref()), day);
+        drop(db);
+        let first = input(&node.agent_token, boundary - 6000, 100, 200);
+        let next = input(&node.agent_token, boundary - 3000, 110, 220);
+        let last = input(&node.agent_token, boundary, 130, 250);
+        let results = storage.ingest_batch(&[&first, &next, &last]).unwrap();
+        assert!(results.iter().all(Result::is_ok));
+        let used: (i64, i64) = storage
             .connection()
             .unwrap()
-            .query_row("SELECT count(*) FROM probe_results", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
+            .query_row("SELECT used_up,used_down FROM traffic_periods", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(used, totals);
+    }
 }
 
 #[test]

@@ -23,6 +23,16 @@ pub(crate) mod rollups;
 
 pub(crate) const SCHEMA_VERSION: i64 = 11;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
+const SNAPSHOT_DUPLICATE_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
+         OR EXISTS(SELECT 1 FROM node_state WHERE node_id=?1 AND last_sample_id=?2)
+         OR EXISTS(SELECT 1 FROM snapshot_minutes m,json_each(m.data,'$.recent_ids') i
+             WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)";
+const SNAPSHOT_BUCKET_COUNT_SQL: &str = "SELECT
+    coalesce((SELECT sum(samples) FROM (SELECT samples FROM snapshot_minutes
+        WHERE node_id=?1 AND bucket_ms=?2 LIMIT 65)),0) +
+    (SELECT count(*) FROM hot.snapshots WHERE node_id=?1 AND received_at_ms>=?2
+        AND received_at_ms<?2+60000 AND persisted=0)";
 pub(crate) const RETENTION_PRUNE_BATCH_SIZE: usize = 10_000;
 
 /// Service-local evidence for the currently authenticated monitoring credential.
@@ -525,37 +535,30 @@ impl Storage {
         snapshot: &SystemSnapshot,
         received_at_ms: u64,
     ) -> Result<(), StorageError> {
-        let node_id: Option<String> = transaction
-            .query_row(
-                "SELECT id FROM nodes
-                 WHERE token_hash = ?1 AND disabled_at_ms IS NULL",
-                params![token_hash],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(node_id) = node_id else {
-            return Err(StorageError::Unauthorized);
-        };
+        Self::ingest_snapshot_with_options(transaction, token_hash, snapshot, received_at_ms, None)
+    }
+
+    pub(crate) fn ingest_snapshot_with_options(
+        transaction: &Connection,
+        token_hash: &str,
+        snapshot: &SystemSnapshot,
+        received_at_ms: u64,
+        options: Option<&mut HashMap<String, Option<crate::control::NodeOptions>>>,
+    ) -> Result<(), StorageError> {
+        let node_id = crate::control::authenticated_node_hash(transaction, token_hash)?;
         validate_snapshot_integers(snapshot)?;
 
-        let duplicate: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
-             OR EXISTS(SELECT 1 FROM node_state WHERE node_id=?1 AND last_sample_id=?2)
-             OR EXISTS(SELECT 1 FROM snapshot_minutes m,json_each(m.data,'$.recent_ids') i
-                WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)",
-            params![node_id, snapshot.sample_id,to_i64(received_at_ms)?],
-            |row| row.get(0),
-        )?;
+        let received_at = to_i64(received_at_ms)?;
+        let sample_key = params![node_id, snapshot.sample_id, received_at];
+        let duplicate: bool = transaction
+            .prepare_cached(SNAPSHOT_DUPLICATE_SQL)?
+            .query_row(sample_key, |r| r.get(0))?;
         if duplicate {
             return Ok(());
         }
-        let received_at = to_i64(received_at_ms)?;
         let previous_received_at: Option<i64> = transaction
-            .query_row(
-                "SELECT last_seen_at_ms FROM node_state WHERE node_id = ?1",
-                params![node_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT last_seen_at_ms FROM node_state WHERE node_id = ?1")?
+            .query_row(params![node_id], |row| row.get(0))
             .optional()?;
         if previous_received_at
             .is_some_and(|previous| received_at.saturating_sub(previous) < MIN_SNAPSHOT_SPACING_MS)
@@ -563,21 +566,35 @@ impl Storage {
             return Err(StorageError::RateLimited);
         }
         let bucket = received_at / 60_000 * 60_000;
-        let in_bucket: i64 = transaction.query_row(
-            "SELECT
-            coalesce((SELECT sum(samples) FROM (SELECT samples FROM snapshot_minutes WHERE node_id=?1 AND bucket_ms=?2 LIMIT 65)),0)+
-            (SELECT count(*) FROM hot.snapshots WHERE node_id=?1 AND received_at_ms>=?2
-                AND received_at_ms<?2+60000 AND persisted=0)",
-            params![node_id, bucket],
-            |r| r.get(0),
-        )?;
+        let in_bucket: i64 = transaction
+            .prepare_cached(SNAPSHOT_BUCKET_COUNT_SQL)?
+            .query_row(params![node_id, bucket], |r| r.get(0))?;
         if in_bucket >= 64 {
             return Err(StorageError::RateLimited);
         }
 
         update_node_from_snapshot(transaction, &node_id, snapshot, received_at)?;
         insert_snapshot(transaction, &node_id, snapshot, received_at)?;
-        crate::control::update_traffic(transaction, &node_id, snapshot, received_at_ms)?;
+        if let Some(cached) = options.as_ref().and_then(|cache| cache.get(&node_id)) {
+            return crate::control::update_traffic(
+                transaction,
+                &node_id,
+                snapshot,
+                received_at_ms,
+                cached.as_ref(),
+            );
+        }
+        let loaded = crate::control::options_or_none(transaction, &node_id)?;
+        crate::control::update_traffic(
+            transaction,
+            &node_id,
+            snapshot,
+            received_at_ms,
+            loaded.as_ref(),
+        )?;
+        if let Some(cache) = options {
+            cache.insert(node_id, loaded);
+        }
         Ok(())
     }
 

@@ -367,9 +367,14 @@ use uuid::Uuid;
 pub(crate) fn fixture() -> (TempDir, Storage, senlun_protocol::EnrollmentResponse) {
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    let credentials = enroll_node(&storage);
+    (directory, storage, credentials)
+}
+
+pub(crate) fn enroll_node(storage: &Storage) -> senlun_protocol::EnrollmentResponse {
     let now = unix_time_ms().unwrap();
     let token = storage.create_enrollment(600, now).unwrap();
-    let credentials = storage
+    storage
         .enroll(
             &EnrollmentRequest {
                 protocol_version: PROTOCOL_VERSION,
@@ -382,8 +387,7 @@ pub(crate) fn fixture() -> (TempDir, Storage, senlun_protocol::EnrollmentRespons
             100,
             now,
         )
-        .unwrap();
-    (directory, storage, credentials)
+        .unwrap()
 }
 
 fn utc_midnight(year: i32, month: time::Month, day: u8) -> u64 {

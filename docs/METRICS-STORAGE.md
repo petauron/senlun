@@ -21,6 +21,17 @@ bounded counted distributions instead of introducing approximate sketches.
 - The hot database is capped at 64 MiB. Pending HTTP requests retain the existing
   queue/concurrency/body bounds. Database-full or queue-full conditions fail
   explicitly; samples are not silently dropped to reclaim memory.
+- The design target is 64 nodes in normal operation and up to 128 nodes, with
+  snapshots every 3 seconds and typical probe intervals of 30–60 seconds.
+  At one sample per probe every 5 seconds, 128 nodes running 16 probes each
+  generate 128 × 16 × 120 = 245,760 probe samples in a full ten-minute window.
+  Each row stores three 36-byte text UUIDs. The node/sample unique index stores
+  two more copies, the node/task/time index two, and the node/time index one.
+  Those eight copies alone need 288 bytes per row, or 67.5 MiB in total,
+  exceeding the 64 MiB cap before timestamps, status, record headers, page
+  slack, the pending index, or snapshots. At 64 nodes the same UUIDs alone
+  need 33.75 MiB. For dense probe assignments across 64–128 nodes, use
+  30–60 second intervals and check actual hot database headroom.
 - Completed minutes flush every three seconds and during ingestion. Clean
   shutdown also flushes the partial current minute. A backup flushes the hot
   window owned by its Storage instance; a standalone CLI cannot read another
