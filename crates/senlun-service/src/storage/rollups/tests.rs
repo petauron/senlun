@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control_tests::{fixture, sample},
-    storage::{Storage, hash_token, unix_time_ms},
+    storage::{DashboardView, HistorySeries, Storage, hash_token, unix_time_ms},
 };
 use senlun_protocol::{ProbeBatch, ProbeResult};
 
@@ -56,6 +56,33 @@ fn assert_snapshot_series(
     );
 }
 
+fn assert_chart_series(full: &HistorySeries, chart: &HistorySeries) {
+    assert_eq!(json!(full.coverage), json!(chart.coverage));
+    assert_eq!(full.records.len(), chart.records.len());
+    for (record, projected) in full.records.iter().zip(&chart.records) {
+        let mut expected = record.as_object().unwrap().clone();
+        for key in [
+            "peaks",
+            "extensions",
+            "client",
+            "collected_time",
+            "clock_skew_ms",
+            "samples",
+            "resolution_ms",
+            "load5",
+            "load15",
+            "tcp_connection_count",
+            "udp_connection_count",
+            "gpus",
+            "uptime",
+        ] {
+            assert!(expected.remove(key).is_some(), "missing full field {key}");
+        }
+        assert_eq!(expected.len(), 18);
+        assert_eq!(projected, &Value::Object(expected));
+    }
+}
+
 #[test]
 fn snapshot_history_counts_only_exact_hot_rows_while_minutes_are_covered() {
     let (_dir, storage, node) = fixture();
@@ -67,7 +94,9 @@ fn snapshot_history_counts_only_exact_hot_rows_while_minutes_are_covered() {
     let mut both = first.clone();
     both.merge(&second);
     let check = |from: u64, to: u64, limit, width, groups: &[(&SnapshotMinute, u64)]| {
-        let series = history(&db, node, base + from, base + to, limit).unwrap();
+        let series = history(&db, node, base + from, base + to, limit, HistoryView::Full).unwrap();
+        let chart = history(&db, node, base + from, base + to, limit, HistoryView::Chart).unwrap();
+        assert_chart_series(&series, &chart);
         assert_snapshot_series(&series, base + from, base + to, width, groups);
     };
     for persisted in [false, true] {
@@ -97,14 +126,14 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
     // two samples includes the full cold minute and both actual timestamps.
     let start = base + 2000;
     let end = base + 3000;
-    let series = history(&db, node, start, end, 1000).unwrap();
+    let series = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
     assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
     drop(db);
     drop(storage);
 
     let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
     let db = storage.connection().unwrap();
-    let series = history(&db, node, start, end, 1000).unwrap();
+    let series = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
     assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
     let late = add_snapshot(&db, node, base + 7000, 30);
     pair.merge(&late);
@@ -113,7 +142,9 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
     let end = base + 7000;
     let limit = crate::MAX_HISTORY_POINTS;
     for (hours, width) in [(1, MINUTE), (4, MINUTE), (24, 2 * MINUTE)] {
-        let series = storage.history(node, hours, limit, end).unwrap();
+        let series = storage
+            .history(node, hours, limit, end, HistoryView::Full)
+            .unwrap();
         let mut groups = Vec::new();
         if hours == 24 {
             groups.push((&oldest, MINUTE));
@@ -124,7 +155,7 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
         groups.push((&pair, width));
         assert_snapshot_series(&series, end - u64::from(hours) * hour, end, width, &groups);
     }
-    let series = storage.history(node, 1, 1, end).unwrap();
+    let series = storage.history(node, 1, 1, end, HistoryView::Full).unwrap();
     let width = hour + MINUTE;
     assert_snapshot_series(&series, end - hour, end, width, &[(&pair, width)]);
     assert_eq!(series.records[0]["peaks"]["cpu"], 90.0);
@@ -153,7 +184,9 @@ fn mixed_snapshot_bucket_matches_write_summary_in_both_time_orders() {
         let mut expected = add_snapshot(&db, node, start + hot_offset, 22);
         expected.merge(&cold);
         let end = start + 6000;
-        let series = history(&db, node, start, end, 1).unwrap();
+        let series = history(&db, node, start, end, 1, HistoryView::Full).unwrap();
+        let chart = history(&db, node, start, end, 1, HistoryView::Chart).unwrap();
+        assert_chart_series(&series, &chart);
         assert_snapshot_series(&series, start, end, MINUTE, &[(&expected, MINUTE)]);
     }
 }
@@ -169,7 +202,7 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         storage.ingest(&token, &snapshot, start + offset).unwrap();
     }
     let before = storage
-        .history(&node.node_id, 1, 500, start + 62_000)
+        .history(&node.node_id, 1, 500, start + 62_000, HistoryView::Full)
         .unwrap();
     assert_eq!(before.coverage.source_points, 3);
     assert_eq!(before.records.len(), 3);
@@ -178,14 +211,20 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         .unwrap();
     assert_eq!(total(&storage), 3);
     let history = storage
-        .history(&node.node_id, 1, 500, start + 12 * MINUTE)
+        .history(
+            &node.node_id,
+            1,
+            500,
+            start + 12 * MINUTE,
+            HistoryView::Full,
+        )
         .unwrap();
     assert_eq!(history.coverage.source_points, 3);
     assert_eq!(history.records.len(), 2);
     assert_eq!(history.records[0]["cpu"], 50.0);
     assert_eq!(history.records[0]["peaks"]["cpu"], 90.0);
     let merged = storage
-        .history(&node.node_id, 1, 1, start + 12 * MINUTE)
+        .history(&node.node_id, 1, 1, start + 12 * MINUTE, HistoryView::Full)
         .unwrap();
     assert!((merged.records[0]["cpu"].as_f64().unwrap() - 130.0 / 3.0).abs() < 1e-10);
     assert_eq!(
@@ -222,7 +261,13 @@ fn partial_hot_eviction_switches_the_whole_minute_to_its_summary() {
     );
     drop(db);
     let result = storage
-        .history(&node.node_id, 1, 100, start + HOT_WINDOW + 2000)
+        .history(
+            &node.node_id,
+            1,
+            100,
+            start + HOT_WINDOW + 2000,
+            HistoryView::Full,
+        )
         .unwrap();
     assert_eq!(result.coverage.source_points, 2);
     assert_eq!(result.records.len(), 1);
@@ -247,13 +292,13 @@ fn same_minute_restart_retry_and_continuation_preserve_counts_and_integer_ledger
         .ingest(&token, &sample(start + 7000, 300, 600), start + 7000)
         .unwrap();
     let before = storage
-        .history(&node.node_id, 1, 100, start + 8000)
+        .history(&node.node_id, 1, 100, start + 8000, HistoryView::Full)
         .unwrap();
     assert_eq!(before.coverage.source_points, 3);
     storage.flush_monitoring(start + 9000, true).unwrap();
     assert_eq!(total(&storage), 3);
     let after = storage
-        .history(&node.node_id, 1, 100, start + 10_000)
+        .history(&node.node_id, 1, 100, start + 10_000, HistoryView::Full)
         .unwrap();
     assert_eq!(after.coverage.source_points, 3);
     assert_eq!(
@@ -285,7 +330,7 @@ fn abrupt_restart_can_lose_hot_history_but_not_the_committed_traffic_ledger() {
     );
     assert_eq!(
         storage
-            .history(&node.node_id, 1, 100, start + 8000)
+            .history(&node.node_id, 1, 100, start + 8000, HistoryView::Full)
             .unwrap()
             .coverage
             .source_points,
@@ -879,7 +924,7 @@ fn legacy_minute_above_runtime_limits_migrates_in_bounded_contributions() {
         assert_eq!(count, 8194);
         assert!(largest <= maximum);
     }
-    let history = history(&db, "node-a", 0, 60000, 100).unwrap();
+    let history = history(&db, "node-a", 0, 60000, 100, HistoryView::Full).unwrap();
     assert_eq!(history.coverage.source_points, 8194);
     assert_eq!(history.records.len(), 1);
     assert_eq!(history.records[0]["peaks"]["cpu"], 99.0);
@@ -959,14 +1004,16 @@ fn dashboard_status_and_extensions_survive_minute_only_restart() {
         .unwrap();
     let config = crate::control::DashboardProbeConfig::default();
     let before = storage
-        .emerald_dashboard(90, 100, &config)
+        .emerald_dashboard(90, 100, &config, DashboardView::Full)
         .unwrap()
         .dashboard();
     storage.flush_monitoring(now, true).unwrap();
     drop(storage);
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
     let ids = [node.node_id.clone()];
-    let statuses = storage.emerald_statuses(90, 100, Some(&ids)).unwrap();
+    let statuses = storage
+        .emerald_statuses(90, 100, Some(&ids), DashboardView::Full)
+        .unwrap();
     let clients = storage
         .emerald_clients(90, 100, &config, Some(&ids))
         .unwrap()

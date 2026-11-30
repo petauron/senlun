@@ -3,6 +3,7 @@ use axum::{Json, extract::State};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::storage::HistoryView;
 use crate::{ApiError, AppState, MAX_HISTORY_POINTS, current_time, dashboard_probe_config};
 
 pub(crate) async fn nodes(
@@ -35,7 +36,9 @@ pub(crate) async fn recent(
     }
     let now = current_time()?;
     let series = state
-        .database(move |storage| storage.history(&uuid, 1, MAX_HISTORY_POINTS, now))
+        .database(move |storage| {
+            storage.history(&uuid, 1, MAX_HISTORY_POINTS, now, HistoryView::Full)
+        })
         .await?;
     // Komari's recent endpoint uses nested live snapshots. Senlun's flat metric
     // records are returned here only as a documented best-effort fallback.

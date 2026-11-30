@@ -4,7 +4,9 @@ use super::{
 };
 use crate::{
     control::{ProbeDefinition, visible},
-    storage::{HistoryCoverage, HistorySeries, StorageError, history_row, to_i64},
+    storage::{
+        HistoryCoverage, HistorySeries, HistoryView, StorageError, history_row_for_view, to_i64,
+    },
 };
 use rusqlite::{Connection, params};
 use serde::de::DeserializeOwned;
@@ -79,20 +81,53 @@ fn snapshots(
     db: &Connection,
     hot_args: &[&dyn rusqlite::ToSql],
     cold_args: &[&dyn rusqlite::ToSql],
+    view: HistoryView,
     mut visit: impl FnMut(ReadSnapshotMinute),
 ) -> Result<(), StorageError> {
     let (hot, cold) = snapshot_sql();
     let mut statement = db.prepare_cached(&hot)?;
     let mut rows = statement.query(hot_args)?;
     while let Some(row) = rows.next()? {
-        visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?).into());
+        let record = history_row_for_view(row, view)?;
+        visit(SnapshotMinute::one(record, read_u64(row, 1)?).into());
     }
     let mut statement = db.prepare_cached(&cold)?;
     let mut rows = statement.query(cold_args)?;
     while let Some(row) = rows.next()? {
-        visit(decode_minute(row)?);
+        let mut minute: ReadSnapshotMinute = decode_minute(row)?;
+        if view == HistoryView::Chart {
+            minute.metrics.retain(|key, _| chart_field(key));
+            if let Some(last) = minute.last.as_object_mut() {
+                last.retain(|key, _| chart_field(key));
+            }
+        }
+        visit(minute);
     }
     Ok(())
+}
+
+fn chart_field(key: &str) -> bool {
+    matches!(
+        key,
+        "time"
+            | "cpu"
+            | "gpu"
+            | "ram"
+            | "ram_total"
+            | "swap"
+            | "swap_total"
+            | "load"
+            | "temp"
+            | "disk"
+            | "disk_total"
+            | "net_in"
+            | "net_out"
+            | "net_total_down"
+            | "net_total_up"
+            | "process"
+            | "connections"
+            | "connections_udp"
+    )
 }
 
 pub(crate) fn history(
@@ -101,6 +136,7 @@ pub(crate) fn history(
     start: u64,
     end: u64,
     limit: u32,
+    view: HistoryView,
 ) -> Result<HistorySeries, StorageError> {
     let min_hot_bucket: Option<i64> = db
         .prepare_cached(
@@ -152,7 +188,7 @@ pub(crate) fn history(
         1
     };
     let mut groups = BTreeMap::<u64, ReadSnapshotMinute>::new();
-    snapshots(db, hot_args, cold_args, |summary| {
+    snapshots(db, hot_args, cold_args, view, |summary| {
         let first = summary.first_received;
         let last = summary.last_received;
         coverage.actual_start_unix_ms = Some(
@@ -176,7 +212,7 @@ pub(crate) fn history(
             }
         }
     })?;
-    Ok(history_series(groups, coverage, resolution, width))
+    Ok(history_series(groups, coverage, resolution, width, view))
 }
 
 fn history_series(
@@ -184,12 +220,13 @@ fn history_series(
     mut coverage: HistoryCoverage,
     resolution: u64,
     width: u64,
+    view: HistoryView,
 ) -> HistorySeries {
     let records: Vec<_> = groups
         .into_values()
         .map(|minute| {
             let resolution = resolution.max(if minute.samples > 1 { width } else { 0 });
-            minute.into_record(resolution)
+            minute.into_record(resolution, view)
         })
         .collect();
     coverage.returned_points = records.len();

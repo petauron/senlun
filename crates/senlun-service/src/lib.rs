@@ -52,8 +52,8 @@ mod traffic_correction;
 pub use auth::{AuthConfig, GithubOAuthConfig};
 pub use storage::{AuditEvent, EnrollmentRecord, EnrollmentSecret, NodeReportingRecord};
 use storage::{
-    HistorySeries, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError, hash_token,
-    signed_difference, unix_time_ms,
+    DashboardView, HistorySeries, HistoryView, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError,
+    hash_token, signed_difference, unix_time_ms,
 };
 
 const DEFAULT_RETENTION_DAYS: u32 = 7;
@@ -693,7 +693,7 @@ async fn native_history(
     let now = current_time()?;
     let id = node_id.clone();
     let series = state
-        .database(move |storage| storage.history(&id, hours, limit, now))
+        .database(move |storage| storage.history(&id, hours, limit, now, HistoryView::Full))
         .await?;
     Ok(Json(json!({
         "node_id": node_id,
@@ -769,11 +769,12 @@ async fn rpc_result(
             rpc_nodes(state, headers, request).await
         }
         "common:getDashboard" => {
+            let view = dashboard_view(&request.params)?;
             let offline = state.offline_after_seconds;
             let limit = state.max_nodes;
             let config = dashboard_probe_config(state).await?;
             let mut projection = state
-                .database(move |db| db.emerald_dashboard(offline, limit, &config))
+                .database(move |db| db.emerald_dashboard(offline, limit, &config, view))
                 .await?;
             ip_info::enrich_projection(state, headers, &mut projection).await?;
             Ok(projection.dashboard())
@@ -819,10 +820,14 @@ async fn rpc_nodes(
     let offline = state.offline_after_seconds;
     let limit = state.max_nodes;
     let mut values = if request.method == "common:getNodesLatestStatus" {
+        let view = dashboard_view(&request.params)?;
         state
-            .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref()))
+            .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref(), view))
             .await?
     } else {
+        if dashboard_view(&request.params)? != DashboardView::Full {
+            return Err(ApiError::bad_request("invalid view"));
+        }
         let config = dashboard_probe_config(state).await?;
         let mut projection = state
             .database(move |db| db.emerald_clients(offline, limit, &config, ids.as_deref()))
@@ -842,11 +847,15 @@ async fn rpc_nodes(
 }
 
 async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError> {
+    let view = history_view(rpc_view(params)?)?;
     let requested_hours = params
         .get("hours")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok());
     if params.get("type").and_then(Value::as_str) == Some("ping") {
+        if view != HistoryView::Full {
+            return Err(ApiError::bad_request("invalid view"));
+        }
         return luminaplus::ping_records_data(
             state,
             params.get("uuid").and_then(Value::as_str),
@@ -867,9 +876,34 @@ async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError
         .clamp(1, MAX_HISTORY_POINTS);
     let now = current_time()?;
     let series = state
-        .database(move |storage| storage.history(&node_id, hours, limit, now))
+        .database(move |storage| storage.history(&node_id, hours, limit, now, view))
         .await?;
     Ok(history_result(&series))
+}
+
+fn rpc_view(params: &Value) -> Result<Option<&str>, ApiError> {
+    let Some(view) = params.get("view") else {
+        return Ok(None);
+    };
+    view.as_str()
+        .map(Some)
+        .ok_or_else(|| ApiError::bad_request("invalid view"))
+}
+
+fn history_view(view: Option<&str>) -> Result<HistoryView, ApiError> {
+    match view {
+        None | Some("full") => Ok(HistoryView::Full),
+        Some("chart") => Ok(HistoryView::Chart),
+        _ => Err(ApiError::bad_request("invalid view")),
+    }
+}
+
+fn dashboard_view(params: &Value) -> Result<DashboardView, ApiError> {
+    match rpc_view(params)? {
+        None | Some("full") => Ok(DashboardView::Full),
+        Some("emerald") => Ok(DashboardView::Emerald),
+        _ => Err(ApiError::bad_request("invalid view")),
+    }
 }
 
 fn history_result(series: &HistorySeries) -> Value {
@@ -1016,6 +1050,7 @@ fn version_data() -> Value {
 
 #[derive(Debug, Deserialize)]
 struct LoadQuery {
+    view: Option<String>,
     uuid: String,
     hours: Option<u32>,
 }
@@ -1027,11 +1062,12 @@ async fn load_records(
     if Uuid::parse_str(&query.uuid).is_err() {
         return Err(ApiError::bad_request("uuid is invalid"));
     }
+    let view = history_view(query.view.as_deref())?;
     let hours = history_hours(query.hours, state.retention_days);
     let node_id = query.uuid;
     let now = current_time()?;
     let series = state
-        .database(move |storage| storage.history(&node_id, hours, MAX_HISTORY_POINTS, now))
+        .database(move |storage| storage.history(&node_id, hours, MAX_HISTORY_POINTS, now, view))
         .await?;
     Ok(Json(json!({
         "status": "success",
@@ -1341,9 +1377,9 @@ mod tests {
         }
     }
 
-    fn enroll_dashboard_node(storage: &Storage, now: u64) -> String {
+    fn enroll_without_snapshot(storage: &Storage, now: u64) -> EnrollmentResponse {
         let secret = storage.create_enrollment(60, now).unwrap();
-        let node = storage
+        storage
             .enroll(
                 &EnrollmentRequest {
                     protocol_version: PROTOCOL_VERSION,
@@ -1356,7 +1392,11 @@ mod tests {
                 100,
                 now,
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    fn enroll_dashboard_node(storage: &Storage, now: u64) -> String {
+        let node = enroll_without_snapshot(storage, now);
         storage
             .ingest(
                 &hash_token(&node.agent_token),
@@ -1387,6 +1427,8 @@ mod tests {
         state.storage.revoke_node(&revoked, now + 4).unwrap();
 
         let dashboard = node_rpc(&state, "common:getDashboard", json!({})).await;
+        let explicit = node_rpc(&state, "common:getDashboard", json!({"view":"full"})).await;
+        assert_eq!(dashboard["result"], explicit["result"]);
         let clients = dashboard["result"]["clients"].as_object().unwrap();
         let statuses = dashboard["result"]["statuses"].as_object().unwrap();
         assert_eq!((clients.len(), statuses.len()), (2, 2));
@@ -1444,6 +1486,166 @@ mod tests {
             (2, vec![all[1].clone()])
         );
         assert_eq!(state.storage.native_nodes(2, 1, 90).unwrap(), (2, vec![]));
+    }
+
+    fn insert_dashboard_probe(storage: &Storage, id: &str, received: u64) {
+        let mut task = control::ProbeDefinition {
+            id: String::new(),
+            name: "preview".into(),
+            weight: 0,
+            kind: senlun_protocol::ProbeKind::Tcp,
+            target: "127.0.0.1:8080".into(),
+            interval_seconds: 60,
+            timeout_seconds: 1,
+            enabled: true,
+            node_ids: vec![],
+        };
+        storage.save_probe(&mut task).unwrap();
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,
+                 received_at_ms,latency_ms,success) VALUES(?1,?2,'preview',?3,?3,12,1)",
+                rusqlite::params![id, task.id, i64::try_from(received).unwrap()],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn emerald_dashboard_projects_probes_status_and_traffic() {
+        let (_directory, state) = test_state();
+        let now = unix_time_ms().unwrap();
+        let online = enroll_dashboard_node(&state.storage, now);
+        let offline = enroll_without_snapshot(&state.storage, now).node_id;
+        let received = now - 180_000;
+        insert_dashboard_probe(&state.storage, &online, received);
+        let method = "common:getDashboard";
+        let full = node_rpc(&state, method, json!({})).await;
+        let full = &full["result"];
+        let compact = node_rpc(&state, method, json!({"view":"emerald"})).await;
+        let compact = &compact["result"];
+        assert!(full.get("probe_window").is_none());
+        let window = &compact["probe_window"];
+        assert!(window["start"].as_u64().unwrap() <= now);
+        assert_eq!(window["width"], 360_000);
+        let bucket = (received - window["start"].as_u64().unwrap() - 1) / 360_000;
+        let clients = &compact["clients"];
+        assert!(clients[&online].get("selected_traffic").is_none());
+        assert!(compact["statuses"].get(&offline).is_none());
+        let fallback = &clients[&offline]["selected_traffic"];
+        assert!(fallback.is_object());
+        assert_eq!(fallback, &full["clients"][&offline]["selected_traffic"]);
+        let probe = &clients[&online]["probes"][0];
+        assert_eq!(probe.as_object().unwrap().len(), 7);
+        let index = usize::try_from(bucket).unwrap();
+        assert_eq!(probe["points"][index], json!([12.0, 0.0, 1]));
+        let original = &full["clients"][&online]["probes"][0];
+        for key in [
+            "id",
+            "name",
+            "kind",
+            "samples",
+            "avg_latency_ms",
+            "loss_percent",
+        ] {
+            assert_eq!(probe.get(key).unwrap(), &original[key]);
+        }
+        assert_eq!(probe["points"].as_array().unwrap().len(), 10);
+        for (i, point) in probe["points"].as_array().unwrap().iter().enumerate() {
+            let p = &original["points"][i];
+            assert_eq!(point, &json!([p["latency"], p["loss"], p["samples"]]));
+        }
+        let status = &compact["statuses"][&online];
+        let mut expected = full["statuses"][&online].as_object().unwrap().clone();
+        for key in [
+            "client",
+            "collected_time",
+            "clock_skew_ms",
+            "ram_total",
+            "swap_total",
+            "disk_total",
+            "tcp_connection_count",
+            "udp_connection_count",
+            "gpus",
+        ] {
+            assert!(expected.remove(key).is_some());
+        }
+        assert_eq!(status, &Value::Object(expected));
+        assert_eq!(status["gpu"], 20.0);
+        assert_eq!(status["temp"], 40.0);
+        assert_eq!(status["connections"], 5);
+        assert_eq!(status["connections_udp"], 3);
+        assert!(status["load5"].is_number() && status["load15"].is_number());
+        assert_eq!(
+            status["selected_traffic"],
+            full["clients"][&online]["selected_traffic"]
+        );
+        let latest = node_rpc(
+            &state,
+            "common:getNodesLatestStatus",
+            json!({"uuid":online,"view":"emerald"}),
+        )
+        .await;
+        assert_eq!(&latest["result"], status);
+    }
+
+    #[tokio::test]
+    async fn invalid_projection_params_fail_closed() {
+        let (_directory, state) = test_state();
+        let uuid = Uuid::new_v4().to_string();
+        for method in [
+            "common:getNodes",
+            "common:getDashboard",
+            "common:getNodesLatestStatus",
+            "common:getNodeRecentStatus",
+            "common:getRecords",
+        ] {
+            for view in [json!("unknown"), json!(4), Value::Null] {
+                let response = node_rpc(&state, method, json!({"view":view,"uuid":uuid})).await;
+                assert_eq!(response["error"]["code"], -32602);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn load_history_views_match_across_http_and_rpc() {
+        let (_directory, state) = test_state();
+        let (cookie, _) = initialize_admin(&state).await;
+        let uuid = enroll_dashboard_node(&state.storage, unix_time_ms().unwrap());
+        for view in [None, Some("full"), Some("chart"), Some("unknown")] {
+            let mut params = json!({"uuid":uuid});
+            let mut uri = format!("/api/records/load?uuid={uuid}");
+            if let Some(name) = view {
+                params["view"] = json!(name);
+                uri.push_str("&view=");
+                uri.push_str(name);
+            }
+            let request = Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap();
+            let response = router(state.clone()).oneshot(request).await.unwrap();
+            if view == Some("unknown") {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            let data = &body["data"];
+            assert_eq!(data["count"], 1);
+            assert_eq!(data["coverage"]["source_points"], 1);
+            let record = &data["records"][0];
+            let field_count = if view == Some("chart") { 18 } else { 31 };
+            assert_eq!(record.as_object().unwrap().len(), field_count);
+            assert_eq!(record.get("peaks").is_some(), view != Some("chart"));
+            for method in ["common:getRecords", "common:getNodeRecentStatus"] {
+                let result = node_rpc(&state, method, params.clone()).await;
+                assert_eq!(result["result"]["records"], data["records"]);
+                assert_eq!(result["result"]["count"], data["count"]);
+            }
+        }
     }
 
     #[tokio::test]

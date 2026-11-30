@@ -2,7 +2,7 @@
 //!
 //! Hot tables use SQLite's bounded in-memory database, so savepoints and failed
 //! commits roll back hot samples together with the durable traffic ledger.
-use super::{StorageError, format_timestamp, history_row, to_i64};
+use super::{HistoryView, StorageError, format_timestamp, history_row, to_i64};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -208,9 +208,9 @@ impl ReadSnapshotMinute {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn into_record(self, resolution: u64) -> Value {
+    fn into_record(self, resolution: u64, view: HistoryView) -> Value {
         let mut value = self.last;
-        let mut peaks = serde_json::Map::new();
+        let mut peaks = (view == HistoryView::Full).then(serde_json::Map::new);
         for (name, stat) in self.metrics {
             let keep_last = matches!(
                 name.as_str(),
@@ -241,12 +241,16 @@ impl ReadSnapshotMinute {
                     json!(v.max(0.0) as u64)
                 };
             }
-            peaks.insert(name, json!(stat.max));
+            if let Some(peaks) = &mut peaks {
+                peaks.insert(name, json!(stat.max));
+            }
         }
         value["time"] = json!(format_timestamp(self.last_received));
-        value["samples"] = json!(self.samples);
-        value["resolution_ms"] = json!(resolution);
-        value["peaks"] = Value::Object(peaks);
+        if let Some(peaks) = peaks {
+            value["samples"] = json!(self.samples);
+            value["resolution_ms"] = json!(resolution);
+            value["peaks"] = Value::Object(peaks);
+        }
         value
     }
 }

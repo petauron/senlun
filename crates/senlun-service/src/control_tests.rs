@@ -1,6 +1,6 @@
 use crate::{
     control::{NodeOptions, ProbeDefinition, probe_percentile},
-    storage::{Storage, StorageError, unix_time_ms},
+    storage::{DashboardView, HistoryView, Storage, StorageError, unix_time_ms},
 };
 
 pub(crate) fn sample(now: u64, up: u64, down: u64) -> senlun_protocol::SystemSnapshot {
@@ -75,11 +75,15 @@ fn billing_deltas_reset_and_extended_history_survive_new_snapshots() {
         storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
         50
     );
-    let history = storage.history(&node.node_id, 1, 100, now + 7000).unwrap();
+    let history = storage
+        .history(&node.node_id, 1, 100, now + 7000, HistoryView::Full)
+        .unwrap();
     assert_eq!(history.records[0]["connections"], 5);
     assert_eq!(history.records[0]["gpus"][0]["name"], "test GPU");
     assert_eq!(history.records[0]["gpu"], 20.0);
-    let aggregate = storage.history(&node.node_id, 1, 1, now + 7000).unwrap();
+    let aggregate = storage
+        .history(&node.node_id, 1, 1, now + 7000, HistoryView::Full)
+        .unwrap();
     assert_eq!(aggregate.records.len(), 1);
     assert_eq!(aggregate.records[0]["gpu"], 20.0);
     assert_eq!(aggregate.records[0]["temp"], 40.0);
@@ -711,7 +715,12 @@ fn hidden_metadata_applies_to_all_public_read_models() {
     assert_eq!(storage.native_nodes(0, 100, 90).unwrap().0, 0);
     assert!(
         storage
-            .emerald_dashboard(90, 100, &crate::control::DashboardProbeConfig::default())
+            .emerald_dashboard(
+                90,
+                100,
+                &crate::control::DashboardProbeConfig::default(),
+                DashboardView::Full,
+            )
             .unwrap()
             .dashboard()["clients"]
             .as_object()
@@ -719,7 +728,13 @@ fn hidden_metadata_applies_to_all_public_read_models() {
             .is_empty()
     );
     assert!(matches!(
-        storage.history(&node.node_id, 1, 10, unix_time_ms().unwrap()),
+        storage.history(
+            &node.node_id,
+            1,
+            10,
+            unix_time_ms().unwrap(),
+            HistoryView::Full
+        ),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
@@ -1469,11 +1484,10 @@ fn single_node_probes(
     now: u64,
     config: &crate::control::DashboardProbeConfig,
 ) -> Result<Vec<serde_json::Value>, StorageError> {
-    Ok(
-        crate::control::dashboard_probes(db, std::iter::once(node), tasks, now, config)?
-            .remove(node)
-            .unwrap(),
-    )
+    let nodes = std::iter::once(node);
+    let mut probes =
+        crate::control::dashboard_probes(db, nodes, tasks, now, config, DashboardView::Full)?;
+    Ok(probes.remove(node).unwrap())
 }
 
 #[test]
@@ -1513,6 +1527,7 @@ fn batched_probe_windows_keep_node_task_and_bucket_boundaries_separate() {
         &[first, second],
         now,
         &crate::control::DashboardProbeConfig::default(),
+        DashboardView::Full,
     )
     .unwrap();
     let previews = &result[node.node_id.as_str()];
@@ -1535,6 +1550,7 @@ fn empty_dashboard_probe_selection_needs_no_probe_tables() {
         &[],
         123,
         &crate::control::DashboardProbeConfig::default(),
+        DashboardView::Full,
     )
     .unwrap();
     assert_eq!(result["a"], [] as [serde_json::Value; 0]);
@@ -1603,7 +1619,9 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
     }
     seed_collector_checks(&storage, &first.node_id, &second.node_id);
     let config = crate::control::DashboardProbeConfig::default();
-    let projection = storage.emerald_dashboard(60, 100, &config).unwrap();
+    let projection = storage
+        .emerald_dashboard(60, 100, &config, DashboardView::Full)
+        .unwrap();
     assert_eq!(projection.clients.len(), 2);
     assert!(!projection.clients.contains_key(&hidden.node_id));
     let client = &projection.clients[&first.node_id];
