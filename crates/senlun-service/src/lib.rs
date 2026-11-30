@@ -1442,11 +1442,13 @@ mod tests {
         let first = enroll_dashboard_node(&state.storage, now);
         let second = enroll_dashboard_node(&state.storage, now + 1);
         state.max_nodes = 1;
-        let db = state.storage.connection().unwrap();
         // A client read would need the task definitions and peer directory.
-        db.execute_batch("DROP TABLE probe_tasks; DROP TABLE peer_cache.peer_latencies")
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TABLE probe_tasks; DROP TABLE peer_cache.peer_latencies")
             .unwrap();
-        drop(db);
         let method = "common:getNodesLatestStatus";
         assert_eq!(
             node_rpc(&state, method, json!({"uuid":first})).await["result"]["client"],

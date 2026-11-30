@@ -1533,6 +1533,6 @@ fn empty_dashboard_probe_selection_needs_no_probe_tables() {
         &crate::control::DashboardProbeConfig::default(),
     )
     .unwrap();
-    assert!(result["a"].is_empty());
-    assert!(result["b"].is_empty());
+    assert_eq!(result["a"], [] as [serde_json::Value; 0]);
+    assert_eq!(result["b"], [] as [serde_json::Value; 0]);
 }
