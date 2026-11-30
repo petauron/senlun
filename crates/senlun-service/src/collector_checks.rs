@@ -56,8 +56,8 @@ impl Kind {
             if let Some(family) = row.get::<_, Option<u8>>(2)? {
                 let state: String = row.get(3)?;
                 let error: String = row.get(4)?;
-                let expires = unsigned(row.get(7)?);
-                let expired = matches!(state.as_str(), "pending" | "running") && expires <= now;
+                let deadline = unsigned(row.get(7)?);
+                let expired = matches!(state.as_str(), "pending" | "running") && deadline <= now;
                 checks.push(json!({
                     "family": family,
                     "state": if expired { "failed" } else { &state },
@@ -69,7 +69,7 @@ impl Kind {
         }
         Ok(Checks {
             capability_key: format!("{prefix}_capability"),
-            checks_key: format!("{prefix}_checks"),
+            list_key: format!("{prefix}_checks"),
             nodes,
         })
     }
@@ -77,7 +77,7 @@ impl Kind {
 
 pub(crate) struct Checks {
     capability_key: String,
-    checks_key: String,
+    list_key: String,
     nodes: HashMap<String, (&'static str, Vec<Value>)>,
 }
 
@@ -85,7 +85,7 @@ impl Checks {
     pub(crate) fn decorate(&mut self, id: &str, value: &mut Value) {
         if let Some((capability, checks)) = self.nodes.remove(id) {
             value[&self.capability_key] = json!(capability);
-            value[&self.checks_key] = Value::Array(checks);
+            value[&self.list_key] = Value::Array(checks);
         }
     }
 }
