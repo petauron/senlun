@@ -34,6 +34,8 @@ interface Props {
   persistDescription?: boolean
   /** 保留调用方已有的 aria-describedby 关联 */
   ariaDescribedby?: string
+  /** 允许指针从触发元素移入提示内容 */
+  hoverableContent?: boolean
   /** 仅在触发元素与气泡间隙内对齐悬浮桥，避免越入同排相邻按钮 */
   alignBridgeToTrigger?: boolean
 }
@@ -45,6 +47,7 @@ const props = withDefaults(defineProps<Props>(), {
   disabled: false,
   describeTarget: 'root',
   persistDescription: false,
+  hoverableContent: true,
   alignBridgeToTrigger: false,
 })
 defineSlots<{
@@ -143,8 +146,12 @@ function cancelScheduledPositionUpdate() {
   }
 }
 
-function scheduleHoverClose() {
+function closeHover() {
   cancelScheduledHoverClose()
+  if (!props.hoverableContent) {
+    isHoverOpen.value = false
+    return
+  }
   closeHoverTimer = setTimeout(() => {
     closeHoverTimer = null
     isHoverOpen.value = false
@@ -263,11 +270,11 @@ function handleTriggerPointerEnter(event: PointerEvent) {
 function handleTriggerPointerLeave(event: PointerEvent) {
   if (event.pointerType === 'touch')
     return
-  scheduleHoverClose()
+  closeHover()
 }
 
 function handleTooltipPointerEnter() {
-  if (!hasTooltip.value)
+  if (!props.hoverableContent || !hasTooltip.value)
     return
   cancelScheduledHoverClose()
   isHoverOpen.value = true
@@ -276,7 +283,7 @@ function handleTooltipPointerEnter() {
 function handleTooltipPointerLeave(event: PointerEvent) {
   if (event.pointerType === 'touch')
     return
-  scheduleHoverClose()
+  closeHover()
 }
 
 function handleFocusIn() {
@@ -372,6 +379,7 @@ onBeforeUnmount(() => {
         :class="cn(
           'data-tooltip-content fixed z-40 w-max max-w-[calc(100vw-1rem)] rounded bg-foreground/90 px-1.5 py-1 text-[10px] leading-normal text-background shadow-lg whitespace-normal break-words',
           props.contentClass,
+          !props.hoverableContent && 'pointer-events-none',
         )"
         :style="tooltipStyle"
         @pointerenter="handleTooltipPointerEnter"

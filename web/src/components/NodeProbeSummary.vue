@@ -73,7 +73,9 @@ const rows = computed(() => {
     }
   })
 })
-function sampleTooltip(name: string, point: NodeProbe['points'][number], metric: typeof metrics[number]): string {
+function sampleTooltip(point: NodeProbe['points'][number], metric: typeof metrics[number]): string {
+  if (!point.time)
+    return 'N/A'
   const value = !point.samples
     ? 'N/A'
     : metric === 'loss'
@@ -84,7 +86,7 @@ function sampleTooltip(name: string, point: NodeProbe['points'][number], metric:
   const time = formatDateTime(new Date(point.time), historyHours.value >= 24
     ? 'MM-DD HH:mm'
     : 'HH:mm:ss')
-  return `${name}\n${time}\n${value}`
+  return `${time}\n${value}`
 }
 function panelTooltip(row: { name: string, kind: NodeProbe['kind'], stale: boolean, latency: string, loss: string }, metric: typeof metrics[number]): string {
   if (row.stale)
@@ -133,7 +135,9 @@ function onMetricKeydown(event: KeyboardEvent) {
         <div class="grid h-2 grid-cols-10 items-end gap-px opacity-80 group-hover/panel:opacity-100">
           <DataTooltip
             v-for="(point, i) in row.points" :key="i" placement="top" class="h-full w-full"
-            :content="row.stale ? `${row.name}\nN/A` : sampleTooltip(row.name, point, metric)"
+            content-class="whitespace-pre-wrap"
+            :hoverable-content="false"
+            :content="row.stale ? 'N/A' : sampleTooltip(point, metric)"
           >
             <span
               class="block h-full w-full rounded-[1px] bg-muted-foreground/15 transition-transform duration-150 group-hover/data-tooltip:scale-y-200 motion-reduce:transition-none"
@@ -153,7 +157,9 @@ function onMetricKeydown(event: KeyboardEvent) {
         <div :data-probe-metric="metric" class="grid h-1 grid-cols-10 items-end gap-px transition-all hover:h-2.5 motion-reduce:transition-none">
           <DataTooltip
             v-for="(point, i) in row.points" :key="i" placement="top" class="h-full w-full"
-            :content="row.stale ? `${row.name}\nN/A` : sampleTooltip(row.name, point, metric)"
+            content-class="whitespace-pre-wrap"
+            :hoverable-content="false"
+            :content="row.stale ? 'N/A' : sampleTooltip(point, metric)"
           >
             <span
               class="block h-full w-full rounded-[1px] bg-muted-foreground/15 transition-all group-hover/data-tooltip:opacity-100 motion-reduce:transition-none"
