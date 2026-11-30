@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { NodeProbe } from '@/utils/rpc'
-import { computed } from 'vue'
-import { DataTooltip } from '@/components/ui/data-tooltip'
+import { computed, provide, ref } from 'vue'
+import { DataTooltip, dataTooltipGroupKey } from '@/components/ui/data-tooltip'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/helper'
 import { getProbeToneColor, isIPv6Probe, selectHomeProbes } from '@/utils/nodeHelpers'
@@ -9,6 +9,8 @@ import { failureRateLabel } from '@/utils/probeLabels'
 
 const props = defineProps<{ probes?: NodeProbe[], compact?: boolean, nodeUuid?: string, interactive?: boolean, nodeName?: string, ipVersion?: 'ipv4' | 'ipv6' }>()
 const emit = defineEmits<{ open: [] }>()
+provide(dataTooltipGroupKey, ref<string | null>(null))
+
 const app = useAppStore()
 const metrics = ['latency', 'loss'] as const
 const ipv6DisplayName = /ipv6/gi
