@@ -37,48 +37,49 @@ fn probe_hot_bucket(db: &Connection) -> rusqlite::Result<Option<i64>> {
     .query_row([], |r| r.get(0))
 }
 
-pub(super) fn snapshot_sql() -> (String, String) {
+fn snapshot_selects(hot_columns: &str, cold_columns: &str) -> (String, String) {
     let hot = format!(
-        "SELECT {SNAPSHOT_COLUMNS} FROM hot.snapshots s
+        "SELECT {hot_columns} FROM hot.snapshots s
       WHERE node_id=?1 AND received_at_ms BETWEEN ?2 AND ?3 AND
       (persisted=0 OR NOT EXISTS(SELECT 1 FROM metrics.snapshot_minutes m
         WHERE m.node_id=s.node_id AND m.bucket_ms=(s.received_at_ms/60000)*60000
-        AND NOT ({SNAPSHOT_COVERED}))) ORDER BY received_at_ms,id"
+        AND NOT ({SNAPSHOT_COVERED})))"
     );
     let cold = format!(
-        "SELECT data FROM metrics.snapshot_minutes m WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3
-         AND CASE WHEN ?4 IS NULL OR m.bucket_ms<?4 THEN 1 ELSE NOT ({SNAPSHOT_COVERED}) END
-         ORDER BY bucket_ms"
+        "SELECT {cold_columns} FROM metrics.snapshot_minutes m
+         WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3
+         AND CASE WHEN ?4 IS NULL OR m.bucket_ms<?4 THEN 1 ELSE NOT ({SNAPSHOT_COVERED}) END"
     );
     (hot, cold)
 }
 
-fn snapshots<F>(
+pub(super) fn snapshot_count_sql() -> (String, String) {
+    snapshot_selects("count(*)", "coalesce(sum(m.samples),0), count(*)")
+}
+
+pub(super) fn snapshot_sql() -> (String, String) {
+    let (mut hot, mut cold) = snapshot_selects(SNAPSHOT_COLUMNS, "data");
+    hot.push_str(" ORDER BY received_at_ms,id");
+    cold.push_str(" ORDER BY bucket_ms");
+    (hot, cold)
+}
+
+fn snapshots(
     db: &Connection,
-    node: &str,
-    start: u64,
-    end: u64,
-    min_hot_bucket: Option<i64>,
-    mut visit: F,
-) -> Result<(), StorageError>
-where
-    F: FnMut(SnapshotMinute, u64) -> Result<(), StorageError>,
-{
+    hot_args: &[&dyn rusqlite::ToSql],
+    cold_args: &[&dyn rusqlite::ToSql],
+    mut visit: impl FnMut(SnapshotMinute),
+) -> Result<(), StorageError> {
     let (hot, cold) = snapshot_sql();
     let mut statement = db.prepare(&hot)?;
-    let mut rows = statement.query(params![node, to_i64(start)?, to_i64(end)?])?;
+    let mut rows = statement.query(hot_args)?;
     while let Some(row) = rows.next()? {
-        visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?), 0)?;
+        visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?));
     }
     let mut statement = db.prepare(&cold)?;
-    let mut rows = statement.query(params![
-        node,
-        to_i64(start / MINUTE * MINUTE)?,
-        to_i64(end / MINUTE * MINUTE)?,
-        min_hot_bucket
-    ])?;
+    let mut rows = statement.query(cold_args)?;
     while let Some(row) = rows.next()? {
-        visit(decode(&row.get::<_, String>(0)?)?, MINUTE)?;
+        visit(decode(&row.get::<_, String>(0)?)?);
     }
     Ok(())
 }
@@ -90,22 +91,42 @@ pub(crate) fn history(
     end: u64,
     limit: u32,
 ) -> Result<HistorySeries, StorageError> {
-    let min_hot_bucket = db
+    let min_hot_bucket: Option<i64> = db
         .prepare_cached(
             "SELECT (min(received_at_ms)/60000)*60000 FROM hot.snapshots WHERE persisted=1",
         )?
         .query_row([], |r| r.get(0))?;
-    let mut source = 0;
-    let mut first = None::<u64>;
-    let mut last = None::<u64>;
-    let mut resolution = 0;
-    snapshots(db, node, start, end, min_hot_bucket, |summary, r| {
-        source += summary.samples;
-        first = Some(first.map_or(summary.first_received, |v| v.min(summary.first_received)));
-        last = Some(last.map_or(summary.last_received, |v| v.max(summary.last_received)));
-        resolution = resolution.max(r);
-        Ok(())
+    let hot_args = params![node, to_i64(start)?, to_i64(end)?];
+    let cold_args = params![
+        node,
+        to_i64(start / MINUTE * MINUTE)?,
+        to_i64(end / MINUTE * MINUTE)?,
+        min_hot_bucket
+    ];
+    let (hot, cold) = snapshot_count_sql();
+    let hot_count = db.query_row(&hot, hot_args, |r| read_u64(r, 0))?;
+    let (cold_samples, cold_rows) = db.query_row(&cold, cold_args, |r| {
+        let samples = read_u64(r, 0)?;
+        Ok((samples, read_u64(r, 1)?))
     })?;
+    let source = hot_count.saturating_add(cold_samples);
+    let mut coverage = HistoryCoverage {
+        requested_start_unix_ms: start,
+        requested_end_unix_ms: end,
+        actual_start_unix_ms: None,
+        actual_end_unix_ms: None,
+        source_points: source,
+        returned_points: 0,
+        bucket_ms: 0,
+        downsampled: false,
+    };
+    if source == 0 {
+        return Ok(HistorySeries {
+            coverage,
+            records: Vec::new(),
+        });
+    }
+    let resolution = if cold_rows > 0 { MINUTE } else { 0 };
     let width = if resolution > 0 || source > u64::from(limit) {
         let span = end.saturating_sub(start).saturating_add(1);
         let w = span.div_ceil(u64::from(limit.saturating_sub(1).max(1)));
@@ -118,7 +139,13 @@ pub(crate) fn history(
         1
     };
     let mut groups = BTreeMap::<u64, SnapshotMinute>::new();
-    snapshots(db, node, start, end, min_hot_bucket, |summary, _| {
+    snapshots(db, hot_args, cold_args, |summary| {
+        let first = summary.first_received;
+        let last = summary.last_received;
+        coverage.actual_start_unix_ms =
+            Some(coverage.actual_start_unix_ms.map_or(first, |v| v.min(first)));
+        coverage.actual_end_unix_ms =
+            Some(coverage.actual_end_unix_ms.map_or(last, |v| v.max(last)));
         let key = if limit == 1 {
             0
         } else {
@@ -128,26 +155,15 @@ pub(crate) fn history(
             .entry(key)
             .and_modify(|v| v.merge(&summary))
             .or_insert(summary);
-        Ok(())
     })?;
     let records: Vec<_> = groups
         .into_values()
         .map(|v| v.record(resolution.max(if v.samples > 1 { width } else { 0 })))
         .collect();
-    let downsampled = resolution > 0 || source > records.len() as u64;
-    Ok(HistorySeries {
-        coverage: HistoryCoverage {
-            requested_start_unix_ms: start,
-            requested_end_unix_ms: end,
-            actual_start_unix_ms: first,
-            actual_end_unix_ms: last,
-            source_points: source,
-            returned_points: records.len(),
-            bucket_ms: if downsampled { width } else { 0 },
-            downsampled,
-        },
-        records,
-    })
+    coverage.returned_points = records.len();
+    coverage.downsampled = resolution > 0 || source > records.len() as u64;
+    coverage.bucket_ms = if coverage.downsampled { width } else { 0 };
+    Ok(HistorySeries { records, coverage })
 }
 
 pub(super) fn probe_summary_sql(by_node: bool, by_task: bool) -> (String, String) {

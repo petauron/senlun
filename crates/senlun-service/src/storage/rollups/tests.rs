@@ -20,6 +20,118 @@ fn total(storage: &Storage) -> u64 {
         .unwrap()
 }
 
+// Capture each raw record before eviction so expected groups are independent
+// of both history queries and of the persisted minute payload.
+fn add_snapshot(db: &Connection, node: &str, at: u64, up: u32) -> SnapshotMinute {
+    let mut snapshot = sample(at, u64::from(up), u64::from(up) * 2);
+    snapshot.cpu_usage_percent = f64::from(up);
+    crate::storage::insert_snapshot(db, node, &snapshot, to_i64(at).unwrap()).unwrap();
+    let sql = format!("SELECT {SNAPSHOT_COLUMNS} FROM hot.snapshots WHERE sample_id=?1");
+    let args = [&snapshot.sample_id];
+    let record = db.query_row(&sql, args, history_row).unwrap();
+    SnapshotMinute::one(record, at)
+}
+
+fn assert_snapshot_series(
+    series: &crate::storage::HistorySeries,
+    start: u64,
+    end: u64,
+    bucket: u64,
+    groups: &[(&SnapshotMinute, u64)],
+) {
+    let records: Vec<_> = groups.iter().map(|(s, width)| s.record(*width)).collect();
+    assert_eq!(series.records, records);
+    assert_eq!(
+        json!(series.coverage),
+        json!({
+            "requested_start_unix_ms": start,
+            "requested_end_unix_ms": end,
+            "actual_start_unix_ms": groups.iter().map(|(s, _)| s.first_received).min(),
+            "actual_end_unix_ms": groups.iter().map(|(s, _)| s.last_received).max(),
+            "source_points": groups.iter().map(|(s, _)| s.samples).sum::<u64>(),
+            "returned_points": groups.len(),
+            "bucket_ms": bucket,
+            "downsampled": bucket > 0,
+        })
+    );
+}
+
+#[test]
+fn snapshot_history_counts_only_exact_hot_rows_while_minutes_are_covered() {
+    let (_dir, storage, node) = fixture();
+    let db = storage.connection().unwrap();
+    let node = node.node_id.as_str();
+    let base = minute();
+    let first = add_snapshot(&db, node, base + 1000, 80);
+    let second = add_snapshot(&db, node, base + 4000, 20);
+    let mut both = first.clone();
+    both.merge(&second);
+    let check = |from: u64, to: u64, limit, width, groups: &[(&SnapshotMinute, u64)]| {
+        let series = history(&db, node, base + from, base + to, limit).unwrap();
+        assert_snapshot_series(&series, base + from, base + to, width, groups);
+    };
+    for persisted in [false, true] {
+        if persisted {
+            flush(&db, base + 5000, true).unwrap();
+        }
+        check(2000, 3000, 10, 0, &[]);
+        check(1000, 3999, 10, 0, &[(&first, 0)]);
+        check(1000, 4000, 10, 0, &[(&first, 0), (&second, 0)]);
+        check(1000, 4000, 1, 3001, &[(&both, 3001)]);
+    }
+}
+
+#[test]
+fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart() {
+    let (dir, storage, node) = fixture();
+    let node = node.node_id.as_str();
+    let hour = 60 * MINUTE;
+    let base = 48 * hour;
+    let db = storage.connection().unwrap();
+    let oldest = add_snapshot(&db, node, base - 12 * hour, 10);
+    let older = add_snapshot(&db, node, base - 3 * hour, 20);
+    let mut pair = add_snapshot(&db, node, base + 1000, 90);
+    pair.merge(&add_snapshot(&db, node, base + 4000, 50));
+    flush(&db, base + HOT_WINDOW + 2000, false).unwrap();
+    // Only the second persisted hot row remains. Even a window between the
+    // two samples includes the full cold minute and both actual timestamps.
+    let start = base + 2000;
+    let end = base + 3000;
+    let series = history(&db, node, start, end, 1000).unwrap();
+    assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
+    drop(db);
+    drop(storage);
+
+    let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    let db = storage.connection().unwrap();
+    let series = history(&db, node, start, end, 1000).unwrap();
+    assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
+    let late = add_snapshot(&db, node, base + 7000, 30);
+    pair.merge(&late);
+    drop(db);
+
+    let end = base + 7000;
+    let limit = crate::MAX_HISTORY_POINTS;
+    for (hours, width) in [(1, MINUTE), (4, MINUTE), (24, 2 * MINUTE)] {
+        let series = storage.history(node, hours, limit, end).unwrap();
+        let mut groups = Vec::new();
+        if hours == 24 {
+            groups.push((&oldest, MINUTE));
+        }
+        if hours >= 4 {
+            groups.push((&older, MINUTE));
+        }
+        groups.push((&pair, width));
+        assert_snapshot_series(&series, end - u64::from(hours) * hour, end, width, &groups);
+    }
+    let series = storage.history(node, 1, 1, end).unwrap();
+    let width = hour + MINUTE;
+    assert_snapshot_series(&series, end - hour, end, width, &[(&pair, width)]);
+    assert_eq!(series.records[0]["peaks"]["cpu"], 90.0);
+    assert_eq!(series.records[0]["net_total_up"], 30);
+    assert_eq!(series.records[0]["net_total_down"], 60);
+}
+
 #[test]
 fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows() {
     let (_dir, storage, node) = fixture();
@@ -695,14 +807,27 @@ fn steps(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql], seek: &str) 
     stmt.get_status(rusqlite::StatementStatus::VmStep)
 }
 
-fn history_and_quota_steps(db: &Connection) -> [i32; 10] {
+fn history_and_quota_steps(db: &Connection) -> [i32; 12] {
     let (snapshot_hot, snapshot_cold) = queries::snapshot_sql();
+    let (count_hot, count_cold) = queries::snapshot_count_sql();
     let (dashboard_cold, dashboard_hot) = queries::dashboard_probe_sql();
     let (summary_hot, summary_cold) = queries::probe_summary_sql(true, true);
     let snapshot = "SEARCH h USING INDEX snapshots_node_received (node_id=?";
     let probe = "SEARCH h USING INDEX probe_node_task_time (node_id=? AND task_id=?";
     let keys = r#"[["target","task"]]"#;
     [
+        steps(
+            db,
+            &count_hot,
+            params!["target", 0, 2000],
+            "SEARCH s USING INDEX snapshots_node_received (node_id=?",
+        ),
+        steps(
+            db,
+            &count_cold,
+            params!["target", 0, 0, 0],
+            "SEARCH m USING INDEX snapshot_minutes_node_time (node_id=?",
+        ),
         steps(db, &snapshot_hot, params!["target", 0, 2000], snapshot),
         steps(db, &snapshot_cold, params!["target", 0, 0, 0], snapshot),
         steps(db, &dashboard_hot, params![keys, 0, 2000], probe),
@@ -793,11 +918,13 @@ fn history_skips_hot_seeks_for_minutes_before_the_lower_bound() {
     )
     .unwrap();
     let (_, snapshot) = queries::snapshot_sql();
+    let (_, count) = queries::snapshot_count_sql();
     let (_, summary) = queries::probe_summary_sql(true, true);
     let quantiles = queries::quantiles_sql();
     let persisted = queries::persisted_probe_sql();
     let work = |bound: Option<i64>| {
         [
+            steps(&db, &count, params!["target", 0, 0, bound], "SEARCH h"),
             steps(&db, &snapshot, params!["target", 0, 0, bound], "SEARCH h"),
             steps(
                 &db,
