@@ -339,12 +339,41 @@ impl ProbeTotals {
     }
 }
 
-fn recent(p: &ProbeMinute, resolution: u64) -> Value {
-    json!({"task_id":p.task,"collected_at_unix_ms":p.last_collected,
-        "received_at_unix_ms":p.last_received,"latency_ms":if resolution>0 { p.average() } else { p.last_latency },
-        "success":if resolution>0 { p.samples==p.successful } else { p.last_latency.is_some() },"error":p.last_error,
-        "samples":p.samples,"failed_samples":p.samples-p.successful,
-        "resolution_ms":resolution,"aggregated":resolution>0})
+struct RecentRecord {
+    collected: u64,
+    latency: Option<f64>,
+    success: bool,
+    error: Option<String>,
+    samples: u64,
+    failed: u64,
+    resolution: u64,
+}
+
+impl RecentRecord {
+    fn from_minute(p: ProbeMinute, resolution: u64) -> Self {
+        let (latency, success) = if resolution > 0 {
+            (p.average(), p.samples == p.successful)
+        } else {
+            (p.last_latency, p.last_latency.is_some())
+        };
+        Self {
+            collected: p.last_collected,
+            latency,
+            success,
+            error: p.last_error,
+            samples: p.samples,
+            failed: p.samples - p.successful,
+            resolution,
+        }
+    }
+
+    fn json(self, task: &str, received: u64) -> Value {
+        json!({"task_id":task,"collected_at_unix_ms":self.collected,
+            "received_at_unix_ms":received,"latency_ms":self.latency,
+            "success":self.success,"error":self.error,"samples":self.samples,
+            "failed_samples":self.failed,"resolution_ms":self.resolution,
+            "aggregated":self.resolution>0})
+    }
 }
 
 #[derive(Default)]
@@ -448,16 +477,15 @@ pub(super) fn persisted_probe_sql() -> String {
     )
 }
 
-pub(crate) fn probe_history(
+fn chart_resolution(
     db: &Connection,
     node: &str,
-    tasks: &[ProbeDefinition],
+    ids: &HashSet<&str>,
     start: u64,
     end: u64,
-) -> Result<Value, StorageError> {
-    let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
-    let points_per_task = 1000_usize.min(12000 / tasks.len().max(1));
-    let min_bucket = probe_hot_bucket(db)?;
+    min_bucket: Option<i64>,
+) -> Result<(u64, bool), StorageError> {
+    let points_per_task = 1000_usize.min(12000 / ids.len().max(1));
     let persisted: bool = db.query_row(
         &persisted_probe_sql(),
         params![
@@ -479,6 +507,24 @@ pub(crate) fn probe_history(
     } else {
         width
     };
+    Ok((width, persisted))
+}
+
+pub(crate) fn probe_history(
+    db: &Connection,
+    node: &str,
+    tasks: &[ProbeDefinition],
+    start: u64,
+    end: u64,
+    include_chart: bool,
+) -> Result<Value, StorageError> {
+    let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let min_bucket = probe_hot_bucket(db)?;
+    let resolution_for_chart = if include_chart {
+        Some(chart_resolution(db, node, &ids, start, end, min_bucket)?)
+    } else {
+        None
+    };
     let mut summaries = BTreeMap::<String, ProbeStatistics>::new();
     let mut chart = BTreeMap::<(String, u64), ProbeTotals>::new();
     let mut records = BTreeMap::new();
@@ -496,21 +542,24 @@ pub(crate) fn probe_history(
         start,
         end,
         min_bucket,
-        |p, resolution| {
+        |mut p, resolution| {
             if !ids.contains(p.task.as_str()) {
                 return Ok(());
             }
-            let bucket = p.last_received / width * width;
-            chart.entry((p.task.clone(), bucket)).or_default().add(&p);
-            records.insert(
-                (p.last_received, p.task.clone(), ordinal),
-                recent(&p, resolution),
-            );
-            ordinal += 1;
-            if records.len() > 100 {
-                records.pop_first();
+            if let Some((width, _)) = resolution_for_chart {
+                let bucket = p.last_received / width * width;
+                chart.entry((p.task.clone(), bucket)).or_default().add(&p);
             }
             summaries.entry(p.task.clone()).or_default().add(&p);
+            let key = (p.last_received, std::mem::take(&mut p.task), ordinal);
+            ordinal += 1;
+            if records.len() == 100 {
+                if records.first_key_value().is_some_and(|(old, _)| key < *old) {
+                    return Ok(());
+                }
+                records.pop_first();
+            }
+            records.insert(key, RecentRecord::from_minute(p, resolution));
             Ok(())
         },
     )?;
@@ -526,6 +575,14 @@ pub(crate) fn probe_history(
             "latest_latency_ms":p.latest_success.map(|v|v.1),"p50_latency_ms":p50,"p95_latency_ms":p95,
             "p99_latency_ms":p99,"p99_p50_ratio":ratio}));
     }
+    let records: Vec<_> = records
+        .into_iter()
+        .rev()
+        .map(|((received, task, _), record)| record.json(&task, received))
+        .collect();
+    let Some((width, persisted)) = resolution_for_chart else {
+        return Ok(json!({"records":records,"summary":summary}));
+    };
     let source: u64 = summaries.values().map(|v| v.total.samples).sum();
     let chart: Vec<_> = chart
         .into_iter()
@@ -535,11 +592,12 @@ pub(crate) fn probe_history(
         })
         .collect();
     let tasks:Vec<_>=tasks.iter().map(|t|json!({"id":t.id,"name":t.name,"kind":t.kind,"interval_seconds":t.interval_seconds})).collect();
-    Ok(
-        json!({"tasks":tasks,"records":records.into_values().rev().collect::<Vec<_>>(),"chart":chart,"summary":summary,
-        "chart_source_points":source,"chart_bucket_ms":width,"history_resolution_ms":if persisted {MINUTE} else {0},
-        "range_start_unix_ms":start,"range_end_unix_ms":end}),
-    )
+    Ok(json!({
+        "tasks":tasks,"records":records,"chart":chart,"summary":summary,
+        "chart_source_points":source,"chart_bucket_ms":width,
+        "history_resolution_ms":if persisted {MINUTE} else {0},
+        "range_start_unix_ms":start,"range_end_unix_ms":end
+    }))
 }
 
 pub(crate) fn probe_overview(

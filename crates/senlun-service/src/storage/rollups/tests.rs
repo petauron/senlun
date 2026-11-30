@@ -377,6 +377,103 @@ fn single_task_history_preserves_results_and_visibility() {
     ));
 }
 
+fn matching_history(
+    storage: &Storage,
+    node: &str,
+    task: Option<&str>,
+    hours: u32,
+    now: u64,
+) -> Value {
+    let full = storage.probe_history(node, task, hours, now).unwrap();
+    let projected = storage
+        .projected_probe_history(node, task, hours, now, false)
+        .unwrap();
+    assert_eq!(
+        projected,
+        json!({"records":full["records"],"summary":full["summary"]})
+    );
+    full
+}
+
+#[test]
+fn compatible_history_preserves_recent_order_and_full_window_statistics() {
+    let (_dir, storage, node) = fixture();
+    let id = &node.node_id;
+    let now = minute();
+    let empty = matching_history(&storage, id, None, 4, now);
+    let empty_array: [Value; 0] = [];
+    assert_eq!(empty["records"].as_array().unwrap().as_slice(), empty_array);
+    assert_eq!(empty["summary"].as_array().unwrap().as_slice(), empty_array);
+
+    let first = task(&storage, id);
+    let second = task(&storage, id);
+    let ingest = |at, results| {
+        let batch = ProbeBatch {
+            schema_version: 1,
+            results,
+        };
+        storage
+            .ingest_probes(&node.agent_token, &batch, at)
+            .unwrap();
+    };
+    for age in [30, 6] {
+        let at = now - age * 60 * MINUTE;
+        ingest(at, vec![probe(&second.id, at, Some(100.0))]);
+    }
+    let start = now - 70 * MINUTE;
+    for i in 0..=50_u32 {
+        let at = start + u64::from(i) * MINUTE;
+        let latency = Some(f64::from(i));
+        let mut results = vec![
+            probe(&first.id, at, latency),
+            probe(&second.id, at, latency),
+        ];
+        if i == 50 {
+            results.push(probe(&first.id, at, None));
+        }
+        ingest(at, results);
+    }
+    storage.flush_monitoring(now, false).unwrap();
+    let mut ids = [first.id.as_str(), second.id.as_str()];
+    ids.sort_unstable();
+    ids.reverse();
+    for (hours, extra) in [(4, 0), (24, 1), (168, 2)] {
+        let all = matching_history(&storage, id, None, hours, now);
+        let records = all["records"].as_array().unwrap();
+        assert_eq!(records.len(), 100);
+        for (i, pair) in records.as_chunks::<2>().0.iter().enumerate() {
+            let at = start + (50 - u64::try_from(i).unwrap()) * MINUTE;
+            for (record, task_id) in pair.iter().zip(ids) {
+                assert_eq!(record["received_at_unix_ms"], at);
+                assert_eq!(record["task_id"], task_id);
+            }
+        }
+        assert_eq!(all["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(all["summary"].as_array().unwrap().len(), 2);
+        assert_ne!(all["chart"].as_array().unwrap().as_slice(), empty_array);
+        assert_eq!(all["chart_source_points"], 103 + extra);
+        assert_eq!(all["history_resolution_ms"], MINUTE);
+        let window = u64::from(hours) * 60 * MINUTE;
+        let width = (window + 1).div_ceil(999).div_ceil(MINUTE) * MINUTE;
+        assert_eq!(all["chart_bucket_ms"], width);
+        assert_eq!(all["range_start_unix_ms"], now - window);
+        assert_eq!(all["range_end_unix_ms"], now);
+        let selected = matching_history(&storage, id, Some(&first.id), hours, now);
+        assert_eq!(selected["records"].as_array().unwrap().len(), 51);
+        let latest = &selected["records"][0];
+        assert_eq!(latest["success"], false);
+        assert_eq!(latest["latency_ms"], 50.0);
+        assert_eq!(latest["samples"], 2);
+        assert_eq!(latest["failed_samples"], 1);
+        assert_eq!(latest["resolution_ms"], MINUTE);
+        let summary = &selected["summary"][0];
+        assert_eq!(summary["samples"], 52);
+        assert_eq!(summary["p50_latency_ms"], 25.0);
+        assert_eq!(summary["p95_latency_ms"], 47.5);
+        assert_eq!(summary["p99_latency_ms"], 49.5);
+    }
+}
+
 #[test]
 fn distinct_latencies_and_reverse_source_times_keep_exact_percentiles_and_failures() {
     let (_dir, storage, node) = fixture();

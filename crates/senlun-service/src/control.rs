@@ -1002,6 +1002,17 @@ impl Storage {
         hours: u32,
         now: u64,
     ) -> Result<Value, StorageError> {
+        self.projected_probe_history(node, task_id, hours, now, true)
+    }
+
+    pub(crate) fn projected_probe_history(
+        &self,
+        node: &str,
+        task_id: Option<&str>,
+        hours: u32,
+        now: u64,
+        include_chart: bool,
+    ) -> Result<Value, StorageError> {
         let db = self.connection()?;
         if !visible(&db, node)? {
             return Err(StorageError::NotFound);
@@ -1023,6 +1034,7 @@ impl Storage {
             &tasks,
             now.saturating_sub(u64::from(hours.clamp(1, 8760)) * 3_600_000),
             now,
+            include_chart,
         )
     }
     pub(crate) fn probe_overview(

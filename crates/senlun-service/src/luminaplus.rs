@@ -132,35 +132,38 @@ pub(crate) async fn ping_records_data(
     if uuid.is_none() && task_id.is_none() {
         return Err(ApiError::bad_request("uuid or task_id is required"));
     }
-    let tasks = public_tasks_data(state).await?;
-    let requested_task =
-        task_id.and_then(|id| tasks.iter().find(|task| task["id"].as_u64() == Some(id)));
-    if task_id.is_some() && requested_task.is_none() {
-        return Ok(json!({"count":0,"records":[],"tasks":tasks}));
-    }
+    let raw_tasks = state.database(Storage::public_ping_tasks).await?;
+    let tasks = compat_tasks(&raw_tasks, false)?;
     let task_uuid = if let Some(id) = task_id {
-        let raw_tasks = state.database(Storage::public_ping_tasks).await?;
-        raw_tasks.iter().find_map(|task| {
-            let uuid = task["id"].as_str()?;
-            (numeric_task_id(uuid) == Some(id)).then(|| uuid.to_owned())
-        })
+        let Some((raw, _)) = raw_tasks
+            .iter()
+            .zip(&tasks)
+            .find(|(_, task)| task["id"].as_u64() == Some(id))
+        else {
+            return Ok(json!({"count":0,"records":[],"tasks":tasks}));
+        };
+        let uuid = raw["id"]
+            .as_str()
+            .ok_or_else(|| ApiError::unavailable("invalid probe task"))?;
+        Some(uuid.to_owned())
     } else {
         None
     };
-    if task_id.is_some() && task_uuid.is_none() {
-        return Err(ApiError::unavailable("probe task changed during request"));
-    }
     let hours = history_hours(hours, state.retention_days);
     let now = current_time()?;
     let (raw, mut summary) = if let Some(uuid) = uuid {
         let uuid = uuid.to_owned();
-        let task_uuid = task_uuid.clone();
-        let result = state
-            .database(move |storage| storage.probe_history(&uuid, task_uuid.as_deref(), hours, now))
+        let mut result = state
+            .database(move |storage| {
+                storage.projected_probe_history(&uuid, task_uuid.as_deref(), hours, now, false)
+            })
             .await?;
         (
-            result["records"].as_array().cloned().unwrap_or_default(),
-            result["summary"].clone(),
+            result["records"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+            result["summary"].take(),
         )
     } else {
         let records = state
@@ -244,6 +247,86 @@ mod tests {
         let raw = json!({"samples":1,"failed_samples":0,"latency_ms":7.25});
         assert_eq!(counted_ping_value(&raw).unwrap(), (7.25, 0.0, 1));
         assert!(counted_ping_value(&json!({"samples":1,"failed_samples":2})).is_err());
+    }
+
+    #[tokio::test]
+    async fn uuid_ping_handler_keeps_numeric_ids_and_counted_records() {
+        use senlun_protocol::{ProbeBatch, ProbeKind, ProbeResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::ServiceConfig::with_database(dir.path().join("senlun.db"));
+        let state = AppState::open(&config).unwrap();
+        let storage = &state.storage;
+        let node = crate::control_tests::enroll_node(storage);
+        let mut task = crate::control::ProbeDefinition {
+            id: Uuid::from_u128(42).to_string(),
+            name: "ping".into(),
+            weight: -3,
+            kind: ProbeKind::Tcp,
+            target: "127.0.0.1:8080".into(),
+            interval_seconds: 5,
+            timeout_seconds: 1,
+            enabled: true,
+            node_ids: vec![node.node_id.clone()],
+        };
+        storage.save_probe(&mut task).unwrap();
+        let at = current_time().unwrap();
+        let results = [Some(12.5), None]
+            .into_iter()
+            .map(|latency| ProbeResult {
+                task_id: task.id.clone(),
+                sample_id: Uuid::new_v4().to_string(),
+                collected_at_unix_ms: at,
+                latency_ms: latency,
+                success: latency.is_some(),
+                error: latency.is_none().then(|| "timeout".into()),
+            })
+            .collect();
+        let batch = ProbeBatch {
+            schema_version: 1,
+            results,
+        };
+        storage
+            .ingest_probes(&node.agent_token, &batch, at)
+            .unwrap();
+        let query = PingQuery {
+            uuid: Some(node.node_id.clone()),
+            hours: Some(4),
+            task_id: Some(42),
+        };
+        let unknown = PingQuery {
+            task_id: Some(0),
+            uuid: query.uuid.clone(),
+            hours: query.hours,
+        };
+        let Json(unknown) = ping_records(State(state.clone()), Query(unknown))
+            .await
+            .unwrap();
+        let Json(actual) = ping_records(State(state), Query(query)).await.unwrap();
+        assert_eq!(
+            unknown,
+            json!({"status":"success","message":"","data":{
+                "count":0,"records":[],"tasks":actual["data"]["tasks"]
+            }})
+        );
+        let time = format_timestamp(at);
+        assert_eq!(
+            actual,
+            json!({"status":"success","message":"","data":{
+                "count":2,"records":[
+                    {"task_id":42,"client":node.node_id,"time":time,
+                        "value":-1.0,"loss":100.0,"count":1},
+                    {"task_id":42,"client":node.node_id,"time":time,
+                        "value":12.5,"loss":0.0,"count":1}
+                ],
+                "tasks":[{"id":42,"name":"ping","type":"tcp","interval":5,"weight":-3,
+                    "clients":[node.node_id],"default_on":false,"loss":0,"target":""}],
+                "summary":[{"task_id":42,"samples":2,"loss_percent":50.0,"avg_latency_ms":12.5,
+                    "min_latency_ms":12.5,"max_latency_ms":12.5,"latest_latency_ms":12.5,
+                    "p50_latency_ms":12.5,"p95_latency_ms":12.5,"p99_latency_ms":12.5,
+                    "p99_p50_ratio":0.0}]
+            }})
+        );
     }
 
     #[test]
