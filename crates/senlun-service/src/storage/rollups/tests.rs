@@ -556,11 +556,109 @@ fn legacy_minute_above_runtime_limits_migrates_in_bounded_contributions() {
                 < 1e-10
         );
     }
-    let latest = latest_minutes(&db).unwrap();
+    let latest = latest_minutes(&db, r#"["node-a"]"#).unwrap();
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].0.last["cpu"], 92.0);
     drop(db);
     drop(storage);
     let reopened = Storage::open(&path, 64 * 1024 * 1024).unwrap();
     assert_eq!(total(&reopened), 8194);
+}
+
+#[test]
+fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
+    let (directory, storage, node) = fixture();
+    let start = minute();
+    let task = task(&storage, &node.node_id);
+    let record = |storage: &Storage, offset| {
+        let now = start + offset;
+        storage
+            .ingest_probes(
+                &node.agent_token,
+                &ProbeBatch {
+                    schema_version: 1,
+                    results: vec![probe(&task.id, now, Some(10.0))],
+                },
+                now,
+            )
+            .unwrap();
+    };
+    let count = |storage: &Storage, after| {
+        let db = storage.connection().unwrap();
+        let pairs = [(node.node_id.as_str(), task.id.as_str())];
+        dashboard_probe_windows(&db, &pairs, start + after, start + 10_000, 1000).unwrap()[0]
+            .total
+            .samples
+    };
+    record(&storage, 1000);
+    record(&storage, 4000);
+    storage.flush_monitoring(start + 5000, true).unwrap();
+    // The left boundary excludes the first sample but both persist in hot.
+    assert_eq!(count(&storage, 1000), 1);
+    storage
+        .flush_monitoring(start + HOT_WINDOW + 2000, false)
+        .unwrap();
+    // Partially evicted minutes contribute the entire cold summary.
+    assert_eq!(count(&storage, 1000), 2);
+    drop(storage);
+    let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    assert_eq!(count(&storage, 0), 2);
+    record(&storage, 7000);
+    assert_eq!(count(&storage, 0), 3);
+    storage.flush_monitoring(start + 8000, true).unwrap();
+    assert_eq!(count(&storage, 0), 3);
+}
+
+#[test]
+fn dashboard_status_and_extensions_survive_minute_only_restart() {
+    let (directory, storage, node) = fixture();
+    let now = minute() + 1000;
+    storage
+        .ingest(&hash_token(&node.agent_token), &sample(now, 100, 200), now)
+        .unwrap();
+    let config = crate::control::DashboardProbeConfig::default();
+    let before = storage
+        .emerald_dashboard(90, 100, &config)
+        .unwrap()
+        .dashboard();
+    storage.flush_monitoring(now, true).unwrap();
+    drop(storage);
+    let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    let ids = [node.node_id.clone()];
+    let statuses = storage.emerald_statuses(90, 100, Some(&ids)).unwrap();
+    let clients = storage
+        .emerald_clients(90, 100, &config, Some(&ids))
+        .unwrap()
+        .clients;
+    assert_eq!(json!(statuses), before["statuses"]);
+    assert_eq!(json!(clients), before["clients"]);
+}
+
+#[test]
+fn dashboard_batch_queries_seek_selected_pairs_with_unrelated_history() {
+    let (_dir, storage, _node) = fixture();
+    let db = storage.connection().unwrap();
+    db.execute_batch("WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<511)
+        INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success)
+        SELECT 'node-'||i,'task-'||(i%2),'sample',1000,1000,10,1 FROM seq").unwrap();
+    flush(&db, 2000, true).unwrap();
+    // Keep both sides populated. Only one of the two selected pairs has a hot copy.
+    db.execute("DELETE FROM hot.probe_results WHERE node_id='node-3'", [])
+        .unwrap();
+    let keys = r#"[["node-2","task-0"],["node-3","task-1"]]"#;
+    let (cold, hot) = queries::dashboard_probe_sql();
+    for (sql, cold_path) in [(cold, true), (hot, false)] {
+        let mut stmt = db.prepare(&sql).unwrap();
+        let mut rows = if cold_path {
+            stmt.query(params![keys, 0, 0, 0]).unwrap()
+        } else {
+            stmt.query(params![keys, 1, 2000]).unwrap()
+        };
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(row.get::<_, i64>(0).unwrap(), i64::from(cold_path));
+        assert_eq!(row.get::<_, i64>(1).unwrap(), 1);
+        assert!(rows.next().unwrap().is_none());
+        drop(rows);
+        assert!(stmt.get_status(rusqlite::StatementStatus::FullscanStep) < 10);
+    }
 }

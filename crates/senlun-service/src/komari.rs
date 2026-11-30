@@ -12,14 +12,17 @@ pub(crate) async fn nodes(
     let offline_after = state.offline_after_seconds;
     let max_nodes = state.max_nodes;
     let probe_config = dashboard_probe_config(&state);
-    let dashboard = state
-        .database(move |storage| storage.emerald_dashboard(offline_after, max_nodes, &probe_config))
+    let mut projection = state
+        .database(move |storage| {
+            storage.emerald_clients(offline_after, max_nodes, &probe_config, None)
+        })
         .await?;
-    let clients = dashboard["clients"]
-        .as_object()
-        .ok_or_else(|| ApiError::unavailable("node data unavailable"))?;
-    let mut values = json!(clients.values().cloned().collect::<Vec<Value>>());
-    crate::ip_info::enrich_nodes(&state, &headers, &mut values).await?;
+    crate::ip_info::enrich_projection(&state, &headers, &mut projection).await?;
+    let values = projection
+        .clients
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
     Ok(Json(json!({"status":"success","message":"","data":values})))
 }
 

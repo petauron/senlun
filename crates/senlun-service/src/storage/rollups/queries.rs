@@ -182,6 +182,91 @@ where
     Ok(())
 }
 
+// Driving both range searches from json_each also supplies the accumulator index.
+pub(super) fn dashboard_probe_sql() -> (String, String) {
+    let cold = format!(
+        "SELECT k.key,m.samples,json_extract(m.data,'$.successful'),
+                json_extract(m.data,'$.latency_sum'),json_extract(m.data,'$.last_received')
+         FROM json_each(?1) k CROSS JOIN metrics.probe_minutes m INDEXED BY probe_minutes_node_task_time
+         WHERE m.node_id=json_extract(k.value,'$[0]') AND m.task_id=json_extract(k.value,'$[1]')
+           AND m.bucket_ms BETWEEN ?2 AND ?3
+           AND CASE WHEN ?4 IS NULL OR m.bucket_ms<?4 THEN 1 ELSE NOT ({PROBE_COVERED}) END"
+    );
+    let hot = format!(
+        "SELECT k.key,1,s.success,coalesce(s.latency_ms,0),s.received_at_ms
+         FROM json_each(?1) k CROSS JOIN hot.probe_results s INDEXED BY probe_node_task_time
+         WHERE s.node_id=json_extract(k.value,'$[0]') AND s.task_id=json_extract(k.value,'$[1]')
+           AND s.received_at_ms BETWEEN ?2 AND ?3 AND (s.persisted=0 OR NOT EXISTS (
+             SELECT 1 FROM metrics.probe_minutes m WHERE m.node_id=s.node_id AND m.task_id=s.task_id
+               AND m.bucket_ms=(s.received_at_ms/60000)*60000 AND NOT ({PROBE_COVERED})))"
+    );
+    (cold, hot)
+}
+
+#[derive(Default)]
+pub(crate) struct ProbeWindow {
+    pub total: ProbeTotals,
+    pub hour: ProbeTotals,
+    pub buckets: [ProbeTotals; 10],
+}
+
+pub(crate) fn dashboard_probe_windows(
+    db: &Connection,
+    pairs: &[(&str, &str)],
+    start: u64,
+    now: u64,
+    width: u64,
+) -> Result<Vec<ProbeWindow>, StorageError> {
+    let mut windows: Vec<_> = pairs.iter().map(|_| ProbeWindow::default()).collect();
+    if pairs.is_empty() {
+        return Ok(windows);
+    }
+    let keys = super::encode(&pairs)?;
+    let min_hot_bucket: Option<i64> = db
+        .prepare_cached(
+            "SELECT (min(received_at_ms)/60000)*60000 FROM hot.probe_results WHERE persisted=1",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let (cold, hot) = dashboard_probe_sql();
+    let first = start.saturating_add(1);
+    let mut visit = |rows: &mut rusqlite::Rows<'_>| -> Result<(), StorageError> {
+        while let Some(row) = rows.next()? {
+            let index: usize = row.get(0)?;
+            let window = &mut windows[index];
+            let contribution = ProbeTotals {
+                samples: read_u64(row, 1)?,
+                successful: read_u64(row, 2)?,
+                sum: row.get(3)?,
+                last: read_u64(row, 4)?,
+            };
+            window.total.merge(&contribution);
+            if contribution.last > now.saturating_sub(3_600_000) {
+                window.hour.merge(&contribution);
+            }
+            let bucket = contribution.last.saturating_sub(start).saturating_sub(1) / width;
+            if let Some(target) = usize::try_from(bucket)
+                .ok()
+                .and_then(|i| window.buckets.get_mut(i))
+            {
+                target.merge(&contribution);
+            }
+        }
+        Ok(())
+    };
+    visit(&mut db.prepare_cached(&cold)?.query(params![
+        keys,
+        to_i64(first / MINUTE * MINUTE)?,
+        to_i64(now / MINUTE * MINUTE)?,
+        min_hot_bucket
+    ])?)?;
+    visit(
+        &mut db
+            .prepare_cached(&hot)?
+            .query(params![keys, to_i64(first)?, to_i64(now)?])?,
+    )?;
+    Ok(windows)
+}
+
 #[derive(Default)]
 pub(crate) struct ProbeTotals {
     pub samples: u64,
@@ -190,6 +275,13 @@ pub(crate) struct ProbeTotals {
     pub last: u64,
 }
 impl ProbeTotals {
+    fn merge(&mut self, other: &Self) {
+        self.samples += other.samples;
+        self.successful += other.successful;
+        self.sum += other.sum;
+        self.last = self.last.max(other.last);
+    }
+
     pub(crate) fn add(&mut self, p: &ProbeMinute) {
         self.samples += p.samples;
         self.successful += p.successful;
