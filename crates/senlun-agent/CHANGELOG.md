@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.3...senlun-agent-v0.2.4) (2026-11-30)
+
+
+### Performance Improvements
+
+* reduce agent uploads and reuse peer directories ([#397](https://github.com/petauron/senlun/issues/397)) ([5195216](https://github.com/petauron/senlun/commit/519521666b48806420c064c2f6dbf85ecefd5129)), closes [#391](https://github.com/petauron/senlun/issues/391)
+
 ## [0.2.3](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.2...senlun-agent-v0.2.3) (2026-11-30)
 
 

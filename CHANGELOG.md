@@ -4,6 +4,17 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.8.3](https://github.com/petauron/senlun/compare/v0.8.2...v0.8.3) (2026-11-30)
+
+
+### Performance Improvements
+
+* project compact Emerald dashboards and chart history ([#396](https://github.com/petauron/senlun/issues/396)) ([f15e367](https://github.com/petauron/senlun/commit/f15e367d74356509cfb359bd048a8e67546d9019)), closes [#391](https://github.com/petauron/senlun/issues/391)
+* reduce agent uploads and reuse peer directories ([#397](https://github.com/petauron/senlun/issues/397)) ([5195216](https://github.com/petauron/senlun/commit/519521666b48806420c064c2f6dbf85ecefd5129)), closes [#391](https://github.com/petauron/senlun/issues/391)
+* **service:** batch client projection lookups and scope alert traffic reads ([#394](https://github.com/petauron/senlun/issues/394)) ([878fb81](https://github.com/petauron/senlun/commit/878fb81730eed59075a0eeb02d9734179cbb767d)), closes [#391](https://github.com/petauron/senlun/issues/391)
+* **service:** streamline rollup history and probe summary read decoding ([#392](https://github.com/petauron/senlun/issues/392)) ([7dfa9dc](https://github.com/petauron/senlun/commit/7dfa9dc783cae0a0e414d568f5caf6d627a27d56)), closes [#391](https://github.com/petauron/senlun/issues/391)
+* **web:** scope detail page polling to active node and pause hidden charts ([#393](https://github.com/petauron/senlun/issues/393)) ([c4c374e](https://github.com/petauron/senlun/commit/c4c374e11670b2073be557eb751944734f0e17d2)), closes [#391](https://github.com/petauron/senlun/issues/391)
+
 ## [0.8.2](https://github.com/petauron/senlun/compare/v0.8.1...v0.8.2) (2026-11-30)
 
 
