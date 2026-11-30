@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.2...senlun-agent-v0.2.3) (2026-11-30)
+
+
+### Performance Improvements
+
+* **agent:** avoid duplicate unix statvfs, cache static host metadata, and drain small ACKs ([#380](https://github.com/petauron/senlun/issues/380)) ([4e70a83](https://github.com/petauron/senlun/commit/4e70a83e73027dae5788e16c3f277bbbf58265a5)), closes [#378](https://github.com/petauron/senlun/issues/378)
+
 ## [0.2.2](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.1...senlun-agent-v0.2.2) (2026-11-29)
 
 
