@@ -32,9 +32,12 @@ function onAuthRequired(): void {
 onMounted(async () => {
   window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
   await router.isReady()
-  await syncDashboardRoute(route.name)
+  await syncDashboardRoute(route.name, undefined, route.params.id)
 })
-watch(() => route.name, (name, previous) => void syncDashboardRoute(name, previous))
+watch([
+  () => route.name,
+  () => route.params.id,
+], ([name, id], [previous]) => void syncDashboardRoute(name, previous, id))
 
 onUnmounted(() => {
   window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
