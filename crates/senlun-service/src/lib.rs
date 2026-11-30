@@ -718,22 +718,7 @@ async fn rpc_handler(
     if request.jsonrpc != "2.0" {
         return rpc_error(&request.id, -32600, "Invalid Request");
     }
-    let result = rpc_result(&state, &request).await;
-    let result = match result {
-        Ok(mut value)
-            if matches!(
-                request.method.as_str(),
-                "common:getNodes" | "public:getNodesInformation" | "common:getDashboard"
-            ) =>
-        {
-            match ip_info::enrich_nodes(&state, &headers, &mut value).await {
-                Ok(()) => Ok(value),
-                Err(error) => Err(error),
-            }
-        }
-        other => other,
-    };
-    match result {
+    match rpc_result(&state, &headers, &request).await {
         Ok(result) => Json(json!({ "jsonrpc": "2.0", "result": result, "id": request.id })),
         Err(ApiError {
             status: StatusCode::BAD_REQUEST,
@@ -750,7 +735,11 @@ async fn rpc_handler(
     }
 }
 
-async fn rpc_result(state: &AppState, request: &RpcRequest) -> Result<Value, ApiError> {
+async fn rpc_result(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    request: &RpcRequest,
+) -> Result<Value, ApiError> {
     match request.method.as_str() {
         "rpc.ping" => Ok(json!("pong")),
         "rpc.getVersion"
@@ -776,62 +765,17 @@ async fn rpc_result(state: &AppState, request: &RpcRequest) -> Result<Value, Api
         ])),
         "public:getPublicPingTasks" => Ok(json!(luminaplus::public_tasks_data(state).await?)),
         "common:getNodes" | "public:getNodesInformation" | "common:getNodesLatestStatus" => {
-            let offline_after = state.offline_after_seconds;
-            let max_nodes = state.max_nodes;
-            let probe_config = dashboard_probe_config(state);
-            let dashboard = state
-                .database(move |storage| {
-                    storage.emerald_dashboard(offline_after, max_nodes, &probe_config)
-                })
-                .await?;
-            let key = if request.method == "common:getNodesLatestStatus" {
-                "statuses"
-            } else {
-                "clients"
-            };
-            let mut values = dashboard[key].clone();
-            if let Some(uuid) = request.params.get("uuid").and_then(Value::as_str) {
-                if Uuid::parse_str(uuid).is_err() {
-                    return Err(ApiError::bad_request("uuid is invalid"));
-                }
-                return Ok(values.get(uuid).cloned().unwrap_or(Value::Null));
-            }
-            if let Some(uuids) = request.params.get("uuids").and_then(Value::as_array) {
-                if uuids.len() > usize::try_from(state.max_nodes).unwrap_or(100)
-                    || uuids
-                        .iter()
-                        .any(|id| id.as_str().is_none_or(|id| Uuid::parse_str(id).is_err()))
-                {
-                    return Err(ApiError::bad_request("invalid uuids"));
-                }
-                let mut selected = serde_json::Map::new();
-                for uuid in uuids {
-                    let id = uuid.as_str().unwrap_or_default();
-                    if let Some(value) = values.get(id) {
-                        selected.insert(id.to_owned(), value.clone());
-                    }
-                }
-                values = Value::Object(selected);
-            }
-            if request.method == "public:getNodesInformation" {
-                return Ok(json!(
-                    values
-                        .as_object()
-                        .map(|items| items.values().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                ));
-            }
-            Ok(values)
+            rpc_nodes(state, headers, request).await
         }
         "common:getDashboard" => {
-            let offline_after = state.offline_after_seconds;
-            let max_nodes = state.max_nodes;
-            let probe_config = dashboard_probe_config(state);
-            state
-                .database(move |storage| {
-                    storage.emerald_dashboard(offline_after, max_nodes, &probe_config)
-                })
-                .await
+            let offline = state.offline_after_seconds;
+            let limit = state.max_nodes;
+            let config = dashboard_probe_config(state);
+            let mut projection = state
+                .database(move |db| db.emerald_dashboard(offline, limit, &config))
+                .await?;
+            ip_info::enrich_projection(state, headers, &mut projection).await?;
+            Ok(projection.dashboard())
         }
         "common:getNodeRecentStatus" | "common:getRecords" => {
             rpc_history(state, &request.params).await
@@ -841,6 +785,59 @@ async fn rpc_result(state: &AppState, request: &RpcRequest) -> Result<Value, Api
             message: "method not found".to_owned(),
         }),
     }
+}
+
+fn node_filter(params: &Value, max_nodes: u32) -> Result<Option<Vec<String>>, ApiError> {
+    let valid = |value: &Value| {
+        value
+            .as_str()
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .map(str::to_owned)
+            .ok_or_else(|| ApiError::bad_request("invalid uuid"))
+    };
+    let one = params.get("uuid").map(valid).transpose()?;
+    let many = params
+        .get("uuids")
+        .map(|value| {
+            let ids = value
+                .as_array()
+                .filter(|ids| ids.len() <= usize::try_from(max_nodes).unwrap_or(usize::MAX))
+                .ok_or_else(|| ApiError::bad_request("invalid uuids"))?;
+            ids.iter().map(valid).collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    Ok(one.map(|id| vec![id]).or(many))
+}
+
+async fn rpc_nodes(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    request: &RpcRequest,
+) -> Result<Value, ApiError> {
+    let ids = node_filter(&request.params, state.max_nodes)?;
+    let offline = state.offline_after_seconds;
+    let limit = state.max_nodes;
+    let mut values = if request.method == "common:getNodesLatestStatus" {
+        state
+            .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref()))
+            .await?
+    } else {
+        let config = dashboard_probe_config(state);
+        let mut projection = state
+            .database(move |db| db.emerald_clients(offline, limit, &config, ids.as_deref()))
+            .await?;
+        ip_info::enrich_projection(state, headers, &mut projection).await?;
+        projection.clients
+    };
+    if let Some(id) = request.params["uuid"].as_str() {
+        return Ok(values.remove(id).unwrap_or(Value::Null));
+    }
+    if request.method == "public:getNodesInformation" {
+        return Ok(Value::Array(
+            values.into_iter().map(|(_, value)| value).collect(),
+        ));
+    }
+    Ok(Value::Object(values))
 }
 
 async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError> {
@@ -1290,6 +1287,179 @@ mod tests {
         config.max_database_bytes = 64 * 1024 * 1024;
         let state = AppState::open(&config).expect("test state");
         (directory, state)
+    }
+
+    async fn node_rpc(state: &AppState, method: &str, params: Value) -> Value {
+        let request = RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: method.into(),
+            params,
+            id: json!(1),
+        };
+        let response = rpc_handler(State(state.clone()), HeaderMap::new(), Json(request))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+
+    #[tokio::test]
+    async fn invalid_node_filters_fail_before_database_access() {
+        let (_directory, mut state) = test_state();
+        state.max_nodes = 1;
+        state.database_permit.close();
+        let id = Uuid::new_v4().to_string();
+        for method in [
+            "common:getNodes",
+            "public:getNodesInformation",
+            "common:getNodesLatestStatus",
+        ] {
+            for params in [
+                json!({"uuid":"invalid"}),
+                json!({"uuid":null}),
+                json!({"uuids":id}),
+                json!({"uuids":[false]}),
+                json!({"uuids":[id,id]}),
+                json!({"uuid":id,"uuids":["invalid"]}),
+            ] {
+                assert_eq!(
+                    node_rpc(&state, method, params).await["error"]["code"],
+                    -32602
+                );
+            }
+        }
+    }
+
+    fn enroll_dashboard_node(storage: &Storage, now: u64) -> String {
+        let secret = storage.create_enrollment(60, now).unwrap();
+        let node = storage
+            .enroll(
+                &EnrollmentRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    node_name: "dashboard".into(),
+                    agent_version: "test".into(),
+                    region: "SG".into(),
+                    group: String::new(),
+                },
+                &hash_token(&secret.token),
+                100,
+                now,
+            )
+            .unwrap();
+        storage
+            .ingest(
+                &hash_token(&node.agent_token),
+                &crate::control_tests::sample(now, 100, 200),
+                now,
+            )
+            .unwrap();
+        node.node_id
+    }
+
+    #[tokio::test]
+    async fn dashboard_projections_match_visible_nodes_and_page_order() {
+        let (_directory, state) = test_state();
+        let now = unix_time_ms().unwrap();
+        let first = enroll_dashboard_node(&state.storage, now);
+        let second = enroll_dashboard_node(&state.storage, now + 1);
+        let hidden = enroll_dashboard_node(&state.storage, now + 2);
+        let revoked = enroll_dashboard_node(&state.storage, now + 3);
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute(
+                r#"INSERT INTO node_options(node_id,data) VALUES(?1,'{"hidden":true}')"#,
+                [&hidden],
+            )
+            .unwrap();
+        state.storage.revoke_node(&revoked, now + 4).unwrap();
+
+        let dashboard = node_rpc(&state, "common:getDashboard", json!({})).await;
+        let clients = dashboard["result"]["clients"].as_object().unwrap();
+        let statuses = dashboard["result"]["statuses"].as_object().unwrap();
+        assert_eq!((clients.len(), statuses.len()), (2, 2));
+        assert_eq!(clients[&first]["gpu_name"], "test GPU");
+        assert_eq!(clients[&first]["probes"], json!([]));
+        assert_eq!(statuses[&first]["gpu"], 20.0);
+        let array = json!(clients.values().collect::<Vec<_>>());
+        for (method, all) in [
+            ("common:getNodes", json!(clients)),
+            ("common:getNodesLatestStatus", json!(statuses)),
+            ("public:getNodesInformation", array.clone()),
+        ] {
+            let object = if method == "common:getNodesLatestStatus" {
+                statuses
+            } else {
+                clients
+            };
+            assert_eq!(node_rpc(&state, method, json!({})).await["result"], all);
+            assert_eq!(
+                node_rpc(&state, method, json!({"uuid":second})).await["result"],
+                object[&second]
+            );
+            for id in [&hidden, &revoked, &Uuid::new_v4().to_string()] {
+                assert_eq!(
+                    node_rpc(&state, method, json!({"uuid":id})).await["result"],
+                    Value::Null
+                );
+            }
+            let selected = node_rpc(
+                &state,
+                method,
+                json!({"uuids":[hidden,second,revoked,second]}),
+            )
+            .await;
+            let expected = if method == "public:getNodesInformation" {
+                json!([object[&second]])
+            } else {
+                json!({(second.as_str()): object[&second]})
+            };
+            assert_eq!(selected["result"], expected);
+        }
+        let komari = komari::nodes(State(state.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            komari.0,
+            json!({"status":"success","message":"","data":array})
+        );
+        let (total, all) = state.storage.native_nodes(0, 10, 90).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all[0]["client"]["id"], first);
+        assert_eq!(all[1]["status"]["node_id"], second);
+        assert_eq!(
+            state.storage.native_nodes(1, 1, 90).unwrap(),
+            (2, vec![all[1].clone()])
+        );
+        assert_eq!(state.storage.native_nodes(2, 1, 90).unwrap(), (2, vec![]));
+    }
+
+    #[tokio::test]
+    async fn status_reads_skip_client_tables_and_respect_a_lowered_node_cap() {
+        let (_directory, mut state) = test_state();
+        let now = unix_time_ms().unwrap();
+        let first = enroll_dashboard_node(&state.storage, now);
+        let second = enroll_dashboard_node(&state.storage, now + 1);
+        state.max_nodes = 1;
+        // A client read would need the task definitions and peer directory.
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TABLE probe_tasks; DROP TABLE peer_cache.peer_latencies")
+            .unwrap();
+        let method = "common:getNodesLatestStatus";
+        assert_eq!(
+            node_rpc(&state, method, json!({"uuid":first})).await["result"]["client"],
+            first
+        );
+        let absent = node_rpc(&state, method, json!({"uuid":second})).await;
+        assert_eq!(absent.get("result"), Some(&Value::Null));
+        assert_eq!(
+            node_rpc(&state, method, json!({"uuids":[]})).await["result"],
+            json!({})
+        );
     }
 
     #[test]
@@ -1820,17 +1990,16 @@ mod tests {
             .storage
             .save_node_options(&enrolled.node_id, &mut options)
             .unwrap();
-        let mut private = json!({"uuid":enrolled.node_id});
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(header::COOKIE, cookie.parse().unwrap());
-        ip_info::enrich_nodes(&state, &headers, &mut private)
+        let private = ip_info::projected_client(&state, &headers, &enrolled.node_id)
             .await
             .unwrap();
         assert_eq!(private["ipv4"], "1.1.1.1");
-        let mut public = json!({"uuid":enrolled.node_id});
-        ip_info::enrich_nodes(&state, &axum::http::HeaderMap::new(), &mut public)
-            .await
-            .unwrap();
+        let public =
+            ip_info::projected_client(&state, &axum::http::HeaderMap::new(), &enrolled.node_id)
+                .await
+                .unwrap();
         assert!(public.get("ipv4").is_none());
         options.ipv4 = "127.0.0.1".into();
         assert!(

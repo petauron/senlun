@@ -196,6 +196,22 @@ fn configured_target(
 }
 
 impl PeerNode {
+    pub(crate) fn from_options(
+        id: &str,
+        name: String,
+        online: bool,
+        options: Option<&crate::control::NodeOptions>,
+    ) -> Self {
+        let target = options.and_then(|o| {
+            configured_target(id, o.peer_probe.unwrap_or_default(), &o.ipv4, &o.ipv6)
+        });
+        Self {
+            name,
+            online,
+            target,
+        }
+    }
+
     fn accepts_address(&self, address: IpAddr) -> bool {
         self.target.as_ref().is_some_and(|target| {
             target.address == address || target.fallback_address == Some(address)
@@ -209,7 +225,21 @@ pub(crate) fn directory(
     offline: u64,
 ) -> Result<PeerDirectory, StorageError> {
     let offline_ms = effective_offline_ms(db, offline.saturating_mul(1_000))?;
-    let mut stmt = db.prepare_cached(
+    load_directory(db, now, offline_ms, None)
+}
+
+pub(crate) fn load_directory(
+    db: &Connection,
+    now: u64,
+    offline_ms: u64,
+    exclude: Option<&str>,
+) -> Result<PeerDirectory, StorageError> {
+    let filter = if exclude.is_some() {
+        " AND n.id NOT IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare_cached(&format!(
         "SELECT n.id,coalesce(json_extract(o.data,'$.name'),n.name),s.last_seen_at_ms,
             coalesce(json_extract(o.data,'$.ipv4'),''),
             coalesce(json_extract(o.data,'$.ipv6'),''),
@@ -217,9 +247,9 @@ pub(crate) fn directory(
          FROM nodes n
          LEFT JOIN node_options o ON o.node_id=n.id
          LEFT JOIN node_state s ON s.node_id=n.id
-         WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0)=0",
-    )?;
-    let mut rows = stmt.query([])?;
+         WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0)=0{filter}"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(exclude))?;
     let mut peers = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

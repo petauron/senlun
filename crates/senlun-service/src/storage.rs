@@ -587,61 +587,194 @@ impl Storage {
         limit: u32,
         offline_after_seconds: u64,
     ) -> Result<(u32, Vec<Value>), StorageError> {
-        let connection = self.connection()?;
-        let total = connection.query_row("SELECT COUNT(*) FROM nodes WHERE disabled_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM node_options o WHERE o.node_id=nodes.id AND json_extract(o.data,'$.hidden')=1)",[],|row|row.get(0))?;
-        let clients = query_clients(&connection, offset, limit)?;
-        let statuses = query_latest_statuses(&connection, offline_after_seconds)?;
-        let mut nodes = Vec::with_capacity(clients.len());
-        for client in clients {
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let page = query_page(&db, offset, limit, None, PageView::Native, |row| {
+            Ok((client_row(row)?, row.get::<_, u32>(19)?))
+        })?;
+        let Some(((_, total), _)) = page.first() else {
+            let total = db
+                .prepare_cached(
+                    "SELECT count(*) FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
+                 WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0)!=1",
+                )?
+                .query_row([], |r| r.get(0))?;
+            return Ok((total, Vec::new()));
+        };
+        let total = *total;
+        let ids = json!(page.iter().map(|((c, _), _)| &c.id).collect::<Vec<_>>()).to_string();
+        let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        let statuses = query_latest_statuses(&db, &ids, &clock)?;
+        let mut nodes = Vec::with_capacity(page.len());
+        for ((client, _), options) in page {
+            let status = statuses.get(&client.id);
+            let meta = crate::control::NodeMetadata::load(
+                &db,
+                &client.id,
+                options.as_ref(),
+                clock.now,
+                true,
+                status.is_some(),
+            )?;
             let mut metadata = json!(client);
-            crate::control::decorate_client(&connection, &client.id, &mut metadata)?;
-            let mut status = statuses.get(&client.id).map_or(Value::Null, |s| json!(s));
-            if !status.is_null() {
-                crate::control::decorate_status(&connection, &client.id, &mut status)?;
-            }
-            nodes.push(json!({"client":metadata,"status":status}));
+            meta.decorate_client(
+                &db,
+                &client.id,
+                &mut metadata,
+                clock.now,
+                options.as_ref(),
+                status.map(|(_, ext)| ext),
+            )?;
+            let value = status.map_or(Value::Null, |(status, ext)| {
+                let mut value = json!(status);
+                meta.decorate_status(&mut value, ext);
+                value
+            });
+            nodes.push(json!({"client":metadata,"status":value}));
         }
+        db.commit()?;
         Ok((total, nodes))
+    }
+
+    pub(crate) fn emerald_statuses(
+        &self,
+        offline_after_seconds: u64,
+        limit: u32,
+        ids: Option<&[String]>,
+    ) -> Result<serde_json::Map<String, Value>, StorageError> {
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let page = query_page(&db, 0, limit, ids, PageView::Statuses, |r| {
+            r.get::<_, String>(1)
+        })?;
+        if page.is_empty() {
+            return Ok(serde_json::Map::new());
+        }
+        let keys = json!(page.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
+        let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        let statuses = query_latest_statuses(&db, &keys, &clock)?;
+        let mut values = serde_json::Map::new();
+        for (id, options) in page {
+            if let Some((status, ext)) = statuses.get(&id) {
+                let meta = crate::control::NodeMetadata::load(
+                    &db,
+                    &id,
+                    options.as_ref(),
+                    clock.now,
+                    false,
+                    true,
+                )?;
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
+                values.insert(id, value);
+            }
+        }
+        db.commit()?;
+        Ok(values)
     }
 
     pub(crate) fn emerald_dashboard(
         &self,
         offline_after_seconds: u64,
         max_nodes: u32,
-        probe_config: &crate::control::DashboardProbeConfig,
-    ) -> Result<Value, StorageError> {
-        let connection = self.connection()?;
-        let clients = query_clients(&connection, 0, max_nodes)?;
-        let statuses = query_latest_statuses(&connection, offline_after_seconds)?;
-        let probe_tasks = crate::control::dashboard_probe_tasks(&connection)?;
-        let now = unix_time_ms()?;
-        let peers = crate::peer_latency::directory(&connection, now, offline_after_seconds)?;
-        let mut client_values = serde_json::Map::new();
-        let mut status_values = serde_json::Map::new();
-        for client in clients {
-            if let Some(status) = statuses.get(&client.id) {
-                let mut value = status.emerald_value();
-                crate::control::decorate_status(&connection, &client.id, &mut value)?;
-                status_values.insert(client.id.clone(), value);
-            }
-            let mut value = client.emerald_value();
-            crate::control::decorate_client(&connection, &client.id, &mut value)?;
-            value["probes"] = json!(crate::control::dashboard_probes(
-                &connection,
-                &client.id,
-                &probe_tasks,
-                now,
-                probe_config
-            )?);
-            value["peer_latency"] = json!(crate::peer_latency::best(
-                &connection,
-                &peers,
-                &client.id,
-                now
-            )?);
-            client_values.insert(client.id.clone(), value);
+        config: &crate::control::DashboardProbeConfig,
+    ) -> Result<ClientProjection, StorageError> {
+        self.client_projection(offline_after_seconds, max_nodes, config, None, true)
+    }
+
+    pub(crate) fn emerald_clients(
+        &self,
+        offline_after_seconds: u64,
+        limit: u32,
+        config: &crate::control::DashboardProbeConfig,
+        ids: Option<&[String]>,
+    ) -> Result<ClientProjection, StorageError> {
+        self.client_projection(offline_after_seconds, limit, config, ids, false)
+    }
+
+    fn client_projection(
+        &self,
+        offline_after_seconds: u64,
+        limit: u32,
+        config: &crate::control::DashboardProbeConfig,
+        ids: Option<&[String]>,
+        with_status: bool,
+    ) -> Result<ClientProjection, StorageError> {
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let page = query_page(&db, 0, limit, ids, PageView::Clients, client_row)?;
+        let mut projection = ClientProjection::default();
+        if page.is_empty() {
+            return Ok(projection);
         }
-        Ok(json!({ "clients": client_values, "statuses": status_values }))
+        let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        projection.scores_enabled = clock.scores_enabled;
+        let nodes = || page.iter().map(|(client, _)| client.id.as_str());
+        let keys = json!(nodes().collect::<Vec<_>>()).to_string();
+        let statuses = if with_status {
+            query_latest_statuses(&db, &keys, &clock)?
+        } else {
+            HashMap::new()
+        };
+        let tasks = crate::control::dashboard_probe_tasks(&db)?;
+        let mut probes = crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now, config)?;
+        let mut peers =
+            crate::peer_latency::load_directory(&db, clock.now, clock.offline_ms, Some(&keys))?;
+        for (client, options) in &page {
+            let online = client
+                .last_seen_at_ms
+                .is_some_and(|seen| clock.now.saturating_sub(seen) <= clock.offline_ms);
+            let peer = crate::peer_latency::PeerNode::from_options(
+                &client.id,
+                client.peer_name.clone(),
+                online,
+                options.as_ref(),
+            );
+            peers.insert(client.id.clone(), peer);
+        }
+        for (client, options) in &page {
+            let id = &client.id;
+            let status = statuses.get(id);
+            let meta = crate::control::NodeMetadata::load(
+                &db,
+                id,
+                options.as_ref(),
+                clock.now,
+                true,
+                status.is_some(),
+            )?;
+            let mut value = client.emerald_value();
+            let ext = if with_status {
+                None
+            } else {
+                rollups::latest_extensions(&db, id)?
+            };
+            meta.decorate_client(
+                &db,
+                id,
+                &mut value,
+                clock.now,
+                options.as_ref(),
+                status.map(|(_, ext)| ext).or(ext.as_ref()),
+            )?;
+            if let Some((status, ext)) = status {
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
+                projection.statuses.insert(id.clone(), value);
+            }
+            value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
+            value["peer_latency"] = json!(crate::peer_latency::best(&db, &peers, id, clock.now)?);
+            projection.addresses.insert(
+                id.clone(),
+                options
+                    .as_ref()
+                    .map(|o| [o.ipv4.clone(), o.ipv6.clone()])
+                    .unwrap_or_default(),
+            );
+            projection.clients.insert(id.clone(), value);
+        }
+        db.commit()?;
+        Ok(projection)
     }
 
     pub(crate) fn history(
@@ -757,42 +890,138 @@ fn insert_snapshot(
     Ok(())
 }
 
-fn query_clients(
-    connection: &Connection,
+#[derive(Default)]
+pub(crate) struct ClientProjection {
+    pub clients: serde_json::Map<String, Value>,
+    pub statuses: serde_json::Map<String, Value>,
+    pub addresses: HashMap<String, [String; 2]>,
+    pub scores_enabled: bool,
+}
+
+impl ClientProjection {
+    pub(crate) fn dashboard(self) -> Value {
+        Value::Object(serde_json::Map::from_iter([
+            ("clients".into(), Value::Object(self.clients)),
+            ("statuses".into(), Value::Object(self.statuses)),
+        ]))
+    }
+}
+
+struct DashboardClock {
+    scores_enabled: bool,
+    now: u64,
+    offline_ms: u64,
+}
+
+impl DashboardClock {
+    fn read(db: &Connection, offline_seconds: u64) -> Result<Self, StorageError> {
+        let settings = crate::control::read_settings(db)?;
+        Ok(Self {
+            scores_enabled: settings.ip_info_enabled,
+            now: unix_time_ms()?,
+            offline_ms: settings.offline_ms(offline_seconds.saturating_mul(1000)),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PageView {
+    Native,
+    Clients,
+    Statuses,
+}
+
+// Keep the site's configured top-N boundary even when an administrator lowers
+// max_nodes below the existing enrollment count. Apply the requested ID set in
+// SQLite before retrieving client columns or decoding any selected options.
+fn query_page<T>(
+    db: &Connection,
     offset: u32,
     limit: u32,
-) -> Result<Vec<DashboardClient>, StorageError> {
-    let mut statement = connection.prepare(
-        "SELECT id, name, agent_version, operating_system, kernel_version, architecture,
-                cpu_name, cpu_cores, virtualization, region, node_group, memory_total_bytes,
-                swap_total_bytes, disk_total_bytes, created_at_ms, updated_at_ms,
-                (SELECT last_seen_at_ms FROM node_state WHERE node_id=nodes.id)
-         FROM nodes WHERE disabled_at_ms IS NULL
-           AND NOT EXISTS (SELECT 1 FROM node_options o WHERE o.node_id=nodes.id AND json_extract(o.data,'$.hidden')=1)
-         ORDER BY COALESCE((SELECT json_extract(o.data,'$.weight') FROM node_options o WHERE o.node_id=nodes.id),0) DESC, created_at_ms ASC LIMIT ?1 OFFSET ?2",
-    )?;
-    let rows = statement.query_map(params![limit, offset], |row| {
-        Ok(DashboardClient {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            agent_version: row.get(2)?,
-            operating_system: row.get(3)?,
-            kernel_version: row.get(4)?,
-            architecture: row.get(5)?,
-            cpu_name: row.get(6)?,
-            cpu_cores: row.get(7)?,
-            virtualization: row.get(8)?,
-            region: row.get(9)?,
-            group: row.get(10)?,
-            memory_total_bytes: from_i64(row.get(11)?),
-            swap_total_bytes: from_i64(row.get(12)?),
-            disk_total_bytes: from_i64(row.get(13)?),
-            created_at_ms: from_i64(row.get(14)?),
-            updated_at_ms: from_i64(row.get(15)?),
-            last_seen_at_ms: row.get::<_, Option<i64>>(16)?.map(from_i64),
-        })
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    ids: Option<&[String]>,
+    view: PageView,
+    read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<(T, Option<crate::control::NodeOptions>)>, StorageError> {
+    if ids.is_some_and(<[String]>::is_empty) {
+        return Ok(Vec::new());
+    }
+    // Enrollments normally fit the cap. In that case a requested subset can
+    // seek the nodes primary key directly without sorting all visible options.
+    let direct = if ids.is_some() && offset == 0 {
+        !db.prepare_cached("SELECT EXISTS(SELECT 1 FROM nodes LIMIT 1 OFFSET ?1)")?
+            .query_row([limit], |row| row.get::<_, bool>(0))?
+    } else {
+        false
+    };
+    let (scope, filter) = if direct {
+        (" AND n.id IN (SELECT value FROM json_each(?3))", "")
+    } else if ids.is_some() {
+        ("", "WHERE p.id IN (SELECT value FROM json_each(?3))")
+    } else {
+        ("", "")
+    };
+    let (columns, join, count, total) = match view {
+        PageView::Statuses => ("p.id", "", "", ""),
+        PageView::Clients => (CLIENT_COLUMNS, "JOIN nodes n ON n.id=p.id", "", ""),
+        PageView::Native => (
+            CLIENT_COLUMNS,
+            "JOIN nodes n ON n.id=p.id",
+            ",count(*) OVER () AS total",
+            ",p.total",
+        ),
+    };
+    let sql = format!("WITH page AS (
+        SELECT n.id,o.data,n.created_at_ms,coalesce(json_extract(o.data,'$.weight'),0) AS weight{count}
+        FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
+        WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0) != 1{scope}
+        ORDER BY weight DESC,n.created_at_ms ASC LIMIT ?1 OFFSET ?2)
+        SELECT p.data,{columns}{total} FROM page p {join} {filter} ORDER BY p.weight DESC,p.created_at_ms ASC");
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut rows = if let Some(ids) = ids {
+        stmt.query(params![limit, offset, json!(ids).to_string()])?
+    } else {
+        stmt.query(params![limit, offset])?
+    };
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: Option<String> = row.get(0)?;
+        let options = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
+        result.push((read(row)?, options));
+    }
+    Ok(result)
+}
+
+const CLIENT_COLUMNS: &str =
+    "n.id,n.name,n.agent_version,n.operating_system,n.kernel_version,n.architecture,
+    n.cpu_name,n.cpu_cores,n.virtualization,n.region,n.node_group,n.memory_total_bytes,
+    n.swap_total_bytes,n.disk_total_bytes,n.created_at_ms,n.updated_at_ms,
+    (SELECT last_seen_at_ms FROM node_state WHERE node_id=n.id),coalesce(json_extract(p.data,'$.name'),n.name)";
+
+fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
+    Ok(DashboardClient {
+        id: row.get(1)?,
+        name: row.get(2)?,
+        agent_version: row.get(3)?,
+        operating_system: row.get(4)?,
+        kernel_version: row.get(5)?,
+        architecture: row.get(6)?,
+        cpu_name: row.get(7)?,
+        cpu_cores: row.get(8)?,
+        virtualization: row.get(9)?,
+        region: row.get(10)?,
+        group: row.get(11)?,
+        memory_total_bytes: from_i64(row.get(12)?),
+        swap_total_bytes: from_i64(row.get(13)?),
+        disk_total_bytes: from_i64(row.get(14)?),
+        created_at_ms: from_i64(row.get(15)?),
+        updated_at_ms: from_i64(row.get(16)?),
+        last_seen_at_ms: row.get::<_, Option<i64>>(17)?.map(from_i64),
+        peer_name: row.get(18)?,
+    })
 }
 
 const LATEST_STATUSES_SQL: &str =
@@ -802,55 +1031,60 @@ const LATEST_STATUSES_SQL: &str =
                 s.swap_used_bytes, s.disk_total_bytes, s.disk_used_bytes,
                 s.network_receive_bytes_per_second, s.network_transmit_bytes_per_second,
                 s.network_total_received_bytes, s.network_total_transmitted_bytes,
-                s.process_count, s.received_at_ms
+                s.process_count, s.extensions
          FROM nodes n
          JOIN snapshots s ON s.id = (
             SELECT s2.id FROM snapshots s2 WHERE s2.node_id = n.id
             ORDER BY s2.received_at_ms DESC, s2.id DESC LIMIT 1
          )
-         WHERE n.disabled_at_ms IS NULL";
+         WHERE n.id IN (SELECT value FROM json_each(?1))";
 
 fn query_latest_statuses(
     connection: &Connection,
-    offline_after_seconds: u64,
-) -> Result<HashMap<String, DashboardStatus>, StorageError> {
-    let mut statement = connection.prepare(LATEST_STATUSES_SQL)?;
-    let now = unix_time_ms()?;
-    let offline_after_ms = crate::control::effective_offline_ms(
-        connection,
-        offline_after_seconds.saturating_mul(1_000),
-    )?;
-    let rows = statement.query_map([], |row| {
-        let last_seen_at_ms = from_i64(row.get::<_, i64>(19)?);
-        Ok(DashboardStatus {
-            node_id: row.get(0)?,
-            received_at_ms: from_i64(row.get(1)?),
-            collected_at_ms: from_i64(row.get(2)?),
-            uptime_seconds: from_i64(row.get(3)?),
-            cpu_usage_percent: row.get(4)?,
-            load_one: row.get(5)?,
-            load_five: row.get(6)?,
-            load_fifteen: row.get(7)?,
-            memory_total_bytes: from_i64(row.get(8)?),
-            memory_used_bytes: from_i64(row.get(9)?),
-            swap_total_bytes: from_i64(row.get(10)?),
-            swap_used_bytes: from_i64(row.get(11)?),
-            disk_total_bytes: from_i64(row.get(12)?),
-            disk_used_bytes: from_i64(row.get(13)?),
-            network_receive_bytes_per_second: from_i64(row.get(14)?),
-            network_transmit_bytes_per_second: from_i64(row.get(15)?),
-            network_total_received_bytes: from_i64(row.get(16)?),
-            network_total_transmitted_bytes: from_i64(row.get(17)?),
-            process_count: row.get::<_, Option<i64>>(18)?.map(from_i64),
-            online: now.saturating_sub(last_seen_at_ms) <= offline_after_ms,
-        })
+    ids: &str,
+    clock: &DashboardClock,
+) -> Result<HashMap<String, (DashboardStatus, Value)>, StorageError> {
+    let mut statement = connection.prepare_cached(LATEST_STATUSES_SQL)?;
+    let rows = statement.query_map([ids], |row| {
+        let last_seen_at_ms = from_i64(row.get::<_, i64>(1)?);
+        Ok((
+            DashboardStatus {
+                node_id: row.get(0)?,
+                received_at_ms: from_i64(row.get(1)?),
+                collected_at_ms: from_i64(row.get(2)?),
+                uptime_seconds: from_i64(row.get(3)?),
+                cpu_usage_percent: row.get(4)?,
+                load_one: row.get(5)?,
+                load_five: row.get(6)?,
+                load_fifteen: row.get(7)?,
+                memory_total_bytes: from_i64(row.get(8)?),
+                memory_used_bytes: from_i64(row.get(9)?),
+                swap_total_bytes: from_i64(row.get(10)?),
+                swap_used_bytes: from_i64(row.get(11)?),
+                disk_total_bytes: from_i64(row.get(12)?),
+                disk_used_bytes: from_i64(row.get(13)?),
+                network_receive_bytes_per_second: from_i64(row.get(14)?),
+                network_transmit_bytes_per_second: from_i64(row.get(15)?),
+                network_total_received_bytes: from_i64(row.get(16)?),
+                network_total_transmitted_bytes: from_i64(row.get(17)?),
+                process_count: row.get::<_, Option<i64>>(18)?.map(from_i64),
+                online: clock.now.saturating_sub(last_seen_at_ms) <= clock.offline_ms,
+            },
+            row.get::<_, String>(19)?,
+        ))
     })?;
-    let mut statuses = rows.collect::<Result<Vec<_>, _>>()?;
-    for (summary, last_seen) in rollups::latest_minutes(connection)? {
+    let mut statuses = HashMap::new();
+    for row in rows {
+        let (status, raw) = row?;
+        let ext = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid snapshot extensions"))?;
+        statuses.insert(status.node_id.clone(), (status, ext));
+    }
+    for (summary, last_seen) in rollups::latest_minutes(connection, ids)? {
         let value = summary.last;
         let integer = |key: &str| value[key].as_u64().unwrap_or(0);
         let number = |key: &str| value[key].as_f64().unwrap_or(0.0);
-        statuses.push(DashboardStatus {
+        let status = DashboardStatus {
             node_id: value["client"].as_str().unwrap_or_default().to_owned(),
             received_at_ms: summary.last_received,
             collected_at_ms: summary.last_received.saturating_add_signed(
@@ -875,13 +1109,15 @@ fn query_latest_statuses(
             network_total_received_bytes: integer("net_total_down"),
             network_total_transmitted_bytes: integer("net_total_up"),
             process_count: value["process"].as_u64(),
-            online: last_seen.is_some_and(|seen| now.saturating_sub(seen) <= offline_after_ms),
-        });
+            online: last_seen
+                .is_some_and(|seen| clock.now.saturating_sub(seen) <= clock.offline_ms),
+        };
+        statuses.insert(
+            status.node_id.clone(),
+            (status, value["extensions"].clone()),
+        );
     }
-    Ok(statuses
-        .into_iter()
-        .map(|status| (status.node_id.clone(), status))
-        .collect())
+    Ok(statuses)
 }
 
 fn history_row(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -1342,6 +1578,8 @@ pub(crate) struct DashboardClient {
     created_at_ms: u64,
     updated_at_ms: u64,
     last_seen_at_ms: Option<u64>,
+    #[serde(skip)]
+    peer_name: String,
 }
 
 impl DashboardClient {
@@ -1626,7 +1864,8 @@ mod tests {
             assert_eq!(nodes[0]["client"]["region"], region);
             let dashboard = storage
                 .emerald_dashboard(90, 10, &crate::control::DashboardProbeConfig::default())
-                .unwrap();
+                .unwrap()
+                .dashboard();
             assert_eq!(dashboard["clients"][&credentials.node_id]["region"], region);
         }
 
@@ -1717,7 +1956,9 @@ mod tests {
         transaction.commit().unwrap();
         let mut statement = connection.prepare(LATEST_STATUSES_SQL).unwrap();
         let received = statement
-            .query_map([], |row| row.get::<_, i64>(1))
+            .query_map([json!([credentials.node_id]).to_string()], |row| {
+                row.get::<_, i64>(1)
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();

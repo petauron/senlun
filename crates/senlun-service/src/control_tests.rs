@@ -708,7 +708,8 @@ fn hidden_metadata_applies_to_all_public_read_models() {
     assert!(
         storage
             .emerald_dashboard(90, 100, &crate::control::DashboardProbeConfig::default())
-            .unwrap()["clients"]
+            .unwrap()
+            .dashboard()["clients"]
             .as_object()
             .unwrap()
             .is_empty()
@@ -937,8 +938,7 @@ fn dashboard_probe_preview_is_bounded_assigned_and_private() {
         row_count: 3,
         ..Default::default()
     };
-    let preview =
-        crate::control::dashboard_probes(&db, &node.node_id, &tasks, now, &config).unwrap();
+    let preview = single_node_probes(&db, &node.node_id, &tasks, now, &config).unwrap();
     assert_eq!(preview.len(), 3);
     assert_eq!(preview[0]["points"].as_array().unwrap().len(), 10);
     assert_eq!(preview[0]["kind"], "tcp");
@@ -963,7 +963,7 @@ fn dashboard_probe_preview_is_bounded_assigned_and_private() {
     assert!(preview[0].get("node_ids").is_none());
     task.enabled = false;
     assert_eq!(
-        crate::control::dashboard_probes(&db, &node.node_id, &[task.clone()], now, &config)
+        single_node_probes(&db, &node.node_id, &[task.clone()], now, &config)
             .unwrap()
             .len(),
         0
@@ -971,7 +971,7 @@ fn dashboard_probe_preview_is_bounded_assigned_and_private() {
     task.enabled = true;
     task.node_ids = vec!["another-node".into()];
     assert_eq!(
-        crate::control::dashboard_probes(&db, &node.node_id, &[task], now, &config)
+        single_node_probes(&db, &node.node_id, &[task], now, &config)
             .unwrap()
             .len(),
         0
@@ -1007,7 +1007,7 @@ fn dashboard_probe_summary_uses_full_window_not_unweighted_bucket_means() {
          VALUES(?1,?2,'late',?3,?3,200,1)",
         rusqlite::params![node.node_id, task.id, i64::try_from(now - 1000).unwrap()],
     ).unwrap();
-    let preview = crate::control::dashboard_probes(
+    let preview = single_node_probes(
         &db,
         &node.node_id,
         &[task],
@@ -1057,7 +1057,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
 
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
-    let preview = crate::control::dashboard_probes(
+    let preview = single_node_probes(
         &db,
         &node.node_id,
         &tasks,
@@ -1080,7 +1080,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     assert_eq!(public[0]["weight"], -1);
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
-    let preview = crate::control::dashboard_probes(
+    let preview = single_node_probes(
         &db,
         &node.node_id,
         &tasks,
@@ -1125,7 +1125,7 @@ fn dashboard_probe_preview_honors_history_task_selection_and_row_limit() {
             vec![other.id.clone(), task.id.clone()],
         )]),
     };
-    let custom = crate::control::dashboard_probes(
+    let custom = single_node_probes(
         &db,
         &node.node_id,
         &[task.clone(), other.clone()],
@@ -1154,7 +1154,7 @@ fn dashboard_probe_preview_honors_history_task_selection_and_row_limit() {
         ..Default::default()
     };
     assert_eq!(
-        crate::control::dashboard_probes(&db, &node.node_id, &eight_tasks, now, &eight_rows)
+        single_node_probes(&db, &node.node_id, &eight_tasks, now, &eight_rows)
             .unwrap()
             .len(),
         8
@@ -1456,4 +1456,83 @@ fn revoked_node_can_be_manually_removed_from_probe_and_alert_rule() {
     assert_eq!(state["probes"][0]["node_ids"], json!([second.node_id]));
     assert_eq!(state["alert_rules"][0]["node_ids"], json!([]));
     assert_eq!(state["alert_rules"][0]["enabled"], false);
+}
+
+fn single_node_probes(
+    db: &rusqlite::Connection,
+    node: &str,
+    tasks: &[ProbeDefinition],
+    now: u64,
+    config: &crate::control::DashboardProbeConfig,
+) -> Result<Vec<serde_json::Value>, StorageError> {
+    Ok(
+        crate::control::dashboard_probes(db, std::iter::once(node), tasks, now, config)?
+            .remove(node)
+            .unwrap(),
+    )
+}
+
+#[test]
+fn batched_probe_windows_keep_node_task_and_bucket_boundaries_separate() {
+    let (_dir, storage, node) = fixture();
+    let db = storage.connection().unwrap();
+    let start = 3_600_000;
+    let width = 360_000;
+    let now = start + 10 * width;
+    let first = ProbeDefinition {
+        id: "first".into(),
+        name: "First".into(),
+        weight: 0,
+        kind: ProbeKind::Tcp,
+        target: "localhost:80".into(),
+        interval_seconds: 60,
+        timeout_seconds: 1,
+        enabled: true,
+        node_ids: vec![],
+    };
+    let second = ProbeDefinition {
+        id: "second".into(),
+        ..first.clone()
+    };
+    let insert = |id: &str, task: &str, at: u64| {
+        db.execute("INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success)
+            VALUES(?1,?2,?3,?4,?4,10,1)",rusqlite::params![id,task,format!("{task}-{at}"),i64::try_from(at).unwrap()]).unwrap();
+    };
+    for i in 0..10 {
+        insert(&node.node_id, "first", start + i * width + 1);
+        insert(&node.node_id, "first", start + (i + 1) * width);
+    }
+    insert("other", "second", now);
+    let result = crate::control::dashboard_probes(
+        &db,
+        [node.node_id.as_str(), "other"].into_iter(),
+        &[first, second],
+        now,
+        &crate::control::DashboardProbeConfig::default(),
+    )
+    .unwrap();
+    let previews = &result[node.node_id.as_str()];
+    assert_eq!(previews[0]["samples"], 20);
+    for point in previews[0]["points"].as_array().unwrap() {
+        assert_eq!(point["samples"], 2);
+    }
+    assert_eq!(previews[1]["samples"], 0);
+    assert_eq!(result["other"][0]["samples"], 0);
+    assert_eq!(result["other"][1]["samples"], 1);
+    assert!(result["other"][1]["hour_loss_percent"].is_null());
+}
+
+#[test]
+fn empty_dashboard_probe_selection_needs_no_probe_tables() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let result = crate::control::dashboard_probes(
+        &db,
+        ["a", "b"].into_iter(),
+        &[],
+        123,
+        &crate::control::DashboardProbeConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(result["a"], [] as [serde_json::Value; 0]);
+    assert_eq!(result["b"], [] as [serde_json::Value; 0]);
 }
