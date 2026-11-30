@@ -1,4 +1,6 @@
+import type { RouteLocationNormalizedLoaded } from 'vue-router'
 import type { KomariRpc } from '@/utils/rpc'
+import { watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
@@ -13,29 +15,36 @@ class InitManager {
   private isPolling = false
   private isInitialized = false
   private isDestroyed = false
-  private refreshWhenVisible = false
+  private fullRefreshPending = false
+  private refreshAfterPoll = false
+  private lastFullDashboardAt = 0
+  private lastDashboardStatusKeys = new Set<string>()
+  private authEpoch = 0
+  private readonly stopAuthWatch: () => void
 
   private readonly onVisibilityChange = (): void => {
-    if (this.isDestroyed)
-      return
-    this.stopPolling()
-    if (document.visibilityState !== 'visible') {
-      this.refreshWhenVisible = false
-      return
-    }
-    if (this.isPolling) {
-      this.refreshWhenVisible = true
-    }
-    else {
-      this.refreshWhenVisible = false
-      void this.poll()
-    }
+    if (document.visibilityState === 'visible')
+      this.requestFullRefresh()
+    else
+      this.stopPolling()
   }
 
   constructor() {
     this.rpc = getSharedRpc()
     this.appStore = useAppStore()
     this.nodesStore = useNodesStore()
+    const auth = useAuthStore()
+    this.stopAuthWatch = watch([() => auth.loggedIn, () => auth.epoch], () => {
+      const epoch = ++this.authEpoch
+      this.nodesStore.clearNodes()
+      this.lastDashboardStatusKeys.clear()
+      // Login and logout update several reactive fields in one synchronous action.
+      // Invalidate immediately, then request once the session transition completes.
+      queueMicrotask(() => {
+        if (epoch === this.authEpoch)
+          this.requestFullRefresh()
+      })
+    }, { flush: 'sync' })
     document.addEventListener('visibilitychange', this.onVisibilityChange)
   }
 
@@ -52,10 +61,26 @@ class InitManager {
     await this.poll()
   }
 
+  requestFullRefresh(): void {
+    if (this.isDestroyed)
+      return
+    this.fullRefreshPending = true
+    this.stopPolling()
+    if (this.isPolling)
+      this.refreshAfterPoll = true
+    else
+      void this.poll()
+  }
+
   private async poll(): Promise<void> {
     if (this.isPolling || this.isDestroyed || document.visibilityState !== 'visible')
       return
     this.isPolling = true
+    const epoch = this.authEpoch
+    const full = !this.isInitialized || this.fullRefreshPending
+      || Date.now() - this.lastFullDashboardAt >= Math.max(30_000, this.getPollInterval())
+    this.fullRefreshPending = false
+    this.refreshAfterPoll = false
     try {
       if (!this.isInitialized) {
         const api = getSharedApi()
@@ -65,7 +90,7 @@ class InitManager {
           api.getPublicSettings(),
           this.rpc.getDashboard(),
         ])
-        if (this.isDestroyed)
+        if (this.isDestroyed || epoch !== this.authEpoch)
           return
         if (publicSettings.status === 'rejected')
           throw publicSettings.reason
@@ -75,17 +100,28 @@ class InitManager {
         this.applyDashboard(dashboard.value)
         this.isInitialized = true
       }
-      else {
+      else if (full) {
         const dashboard = await this.rpc.getDashboard()
-        if (this.isDestroyed)
+        if (this.isDestroyed || epoch !== this.authEpoch)
           return
         this.applyDashboard(dashboard)
+      }
+      else {
+        const statuses = await this.rpc.getNodesLatestStatus()
+        if (this.isDestroyed || epoch !== this.authEpoch)
+          return
+        this.nodesStore.updateNodeStatuses(statuses)
+        const keys = Object.keys(statuses)
+        if (keys.length !== this.lastDashboardStatusKeys.size || keys.some(key => !this.lastDashboardStatusKeys.has(key)))
+          this.requestFullRefresh()
       }
       this.appStore.connectionError = false
     }
     catch (error) {
-      if (this.isDestroyed)
+      if (this.isDestroyed || epoch !== this.authEpoch)
         return
+      if (full)
+        this.fullRefreshPending = true
       if ((error instanceof RpcError && error.code === 401) || (error instanceof ApiError && error.statusCode === 401)) {
         this.destroy()
         this.appStore.loading = false
@@ -103,8 +139,7 @@ class InitManager {
         this.appStore.loading = false
         this.stopPolling()
         if (document.visibilityState === 'visible') {
-          if (this.refreshWhenVisible) {
-            this.refreshWhenVisible = false
+          if (this.refreshAfterPoll) {
             void this.poll()
           }
           else {
@@ -121,6 +156,8 @@ class InitManager {
       ? dashboard.clients
       : Object.fromEntries(Object.entries(dashboard.clients).filter(([, client]) => !client.hidden))
     this.nodesStore.initNodes(clients, dashboard.statuses)
+    this.lastFullDashboardAt = Date.now()
+    this.lastDashboardStatusKeys = new Set(Object.keys(dashboard.statuses))
   }
 
   stopPolling(): void {
@@ -132,6 +169,7 @@ class InitManager {
 
   destroy(): void {
     this.isDestroyed = true
+    this.stopAuthWatch()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     this.stopPolling()
     this.rpc.close()
@@ -154,4 +192,19 @@ export function getInitManager(): InitManager | null {
 export function destroyInitManager(): void {
   initManager?.destroy()
   initManager = null
+}
+
+export async function syncDashboardRoute(
+  name: RouteLocationNormalizedLoaded['name'],
+  previous?: RouteLocationNormalizedLoaded['name'],
+): Promise<void> {
+  if (name === 'login') {
+    destroyInitManager()
+    useAppStore().loading = false
+    return
+  }
+  if (initManager && previous === 'admin' && (name === 'home' || name === 'instance-detail'))
+    initManager.requestFullRefresh()
+  else
+    await initApp()
 }

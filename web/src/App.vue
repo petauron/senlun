@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Toaster } from '@/components/ui/sonner'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-import { destroyInitManager, initApp } from '@/utils/init'
+import { destroyInitManager, syncDashboardRoute } from '@/utils/init'
 import { AUTH_REQUIRED_EVENT } from '@/utils/session'
 import Background from './components/Background.vue'
 import Footer from './components/Footer.vue'
@@ -16,15 +16,6 @@ const appStore = useAppStore()
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
-
-async function syncDashboard(): Promise<void> {
-  if (route.name === 'login') {
-    destroyInitManager()
-    appStore.loading = false
-    return
-  }
-  await initApp()
-}
 
 function onAuthRequired(): void {
   destroyInitManager()
@@ -41,9 +32,9 @@ function onAuthRequired(): void {
 onMounted(async () => {
   window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
   await router.isReady()
-  await syncDashboard()
+  await syncDashboardRoute(route.name)
 })
-watch(() => route.name, () => void syncDashboard())
+watch(() => route.name, (name, previous) => void syncDashboardRoute(name, previous))
 
 onUnmounted(() => {
   window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
