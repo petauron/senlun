@@ -1,11 +1,13 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
-import type { KomariRpc } from '@/utils/rpc'
+import type { DashboardResponse, KomariRpc } from '@/utils/rpc'
 import { watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { getSharedRpc, RpcError } from '@/utils/rpc'
+
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 class InitManager {
   private readonly rpc: KomariRpc
@@ -17,7 +19,8 @@ class InitManager {
   private isDestroyed = false
   private fullRefreshPending = false
   private refreshAfterPoll = false
-  private lastFullDashboardAt = 0
+  private targetUuid: string | null = null
+  private lastSnapshotAt = 0
   private lastDashboardStatusKeys = new Set<string>()
   private authEpoch = 0
   private readonly stopAuthWatch: () => void
@@ -66,7 +69,16 @@ class InitManager {
     await this.poll()
   }
 
-  requestFullRefresh(): void {
+  async syncTarget(uuid: string | null, force: boolean): Promise<void> {
+    if (this.targetUuid === uuid && !force) {
+      await this.init()
+      return
+    }
+    this.targetUuid = uuid
+    await this.requestFullRefresh()
+  }
+
+  async requestFullRefresh(): Promise<void> {
     if (this.isDestroyed)
       return
     this.fullRefreshPending = true
@@ -74,7 +86,7 @@ class InitManager {
     if (this.isPolling)
       this.refreshAfterPoll = true
     else
-      void this.poll()
+      await this.poll()
   }
 
   private async poll(): Promise<void> {
@@ -82,38 +94,54 @@ class InitManager {
       return
     this.isPolling = true
     const epoch = this.authEpoch
+    const uuid = this.targetUuid
+    const stale = () => this.isDestroyed || epoch !== this.authEpoch || uuid !== this.targetUuid
     const full = !this.isInitialized || this.fullRefreshPending
-      || Date.now() - this.lastFullDashboardAt >= Math.max(30_000, this.getPollInterval())
+      || Date.now() - this.lastSnapshotAt >= Math.max(30_000, this.getPollInterval())
     this.fullRefreshPending = false
     this.refreshAfterPoll = false
     try {
-      if (!this.isInitialized) {
-        const api = getSharedApi()
-        // Wait for every bounded request before retrying, even when one fails
-        // immediately, so repeated failures cannot accumulate pending requests.
-        const [publicSettings, dashboard] = await Promise.allSettled([
-          api.getPublicSettings(),
-          this.rpc.getDashboard(),
+      if (full) {
+        // Join even failed requests before retrying so pending reads stay bounded.
+        const [settings, snapshot] = await Promise.allSettled([
+          this.isInitialized
+            ? undefined
+            : getSharedApi().getPublicSettings(),
+          uuid
+            ? this.readNode(uuid)
+            : this.rpc.getDashboard(),
         ])
-        if (this.isDestroyed || epoch !== this.authEpoch)
+        if (stale())
           return
-        if (publicSettings.status === 'rejected')
-          throw publicSettings.reason
-        if (dashboard.status === 'rejected')
-          throw dashboard.reason
-        this.appStore.publicSettings = publicSettings.value
-        this.applyDashboard(dashboard.value)
+        if (settings.status === 'rejected')
+          throw settings.reason
+        if (snapshot.status === 'rejected')
+          throw snapshot.reason
+        if (settings.value)
+          this.appStore.publicSettings = settings.value
+        if ('client' in snapshot.value) {
+          const { client, status } = snapshot.value
+          const visibleClient = client?.hidden && !useAuthStore().loggedIn
+            ? null
+            : client
+          this.nodesStore.upsertNode(snapshot.value.uuid, visibleClient, status)
+        }
+        else {
+          this.applyDashboard(snapshot.value)
+        }
+        this.lastSnapshotAt = Date.now()
         this.isInitialized = true
       }
-      else if (full) {
-        const dashboard = await this.rpc.getDashboard()
-        if (this.isDestroyed || epoch !== this.authEpoch)
+      else if (uuid) {
+        const status = await this.rpc.getNodesLatestStatus({ uuid })
+        if (stale())
           return
-        this.applyDashboard(dashboard)
+        if (status)
+          this.nodesStore.updateNodeStatuses({ [uuid]: status })
       }
       else {
         const statuses = await this.rpc.getNodesLatestStatus()
-        if (this.isDestroyed || epoch !== this.authEpoch)
+        if (stale())
           return
         this.nodesStore.updateNodeStatuses(statuses)
         const keys = Object.keys(statuses)
@@ -123,7 +151,7 @@ class InitManager {
       this.appStore.connectionError = false
     }
     catch (error) {
-      if (this.isDestroyed || epoch !== this.authEpoch)
+      if (stale())
         return
       if (full)
         this.fullRefreshPending = true
@@ -159,13 +187,24 @@ class InitManager {
     }
   }
 
-  private applyDashboard(dashboard: Awaited<ReturnType<KomariRpc['getDashboard']>>): void {
+  private async readNode(uuid: string) {
+    const [client, status] = await Promise.allSettled([
+      this.rpc.getNodes({ uuid }),
+      this.rpc.getNodesLatestStatus({ uuid }),
+    ])
+    if (client.status === 'rejected')
+      throw client.reason
+    if (status.status === 'rejected')
+      throw status.reason
+    return { uuid, client: client.value, status: status.value }
+  }
+
+  private applyDashboard(dashboard: DashboardResponse): void {
     // The Service enforces visibility; also discard hidden data from guest UI state.
     const clients = useAuthStore().loggedIn
       ? dashboard.clients
       : Object.fromEntries(Object.entries(dashboard.clients).filter(([, client]) => !client.hidden))
     this.nodesStore.initNodes(clients, dashboard.statuses)
-    this.lastFullDashboardAt = Date.now()
     this.lastDashboardStatusKeys = new Set(Object.keys(dashboard.statuses))
   }
 
@@ -210,14 +249,16 @@ export function destroyInitManager(): void {
 export async function syncDashboardRoute(
   name: RouteLocationNormalizedLoaded['name'],
   previous?: RouteLocationNormalizedLoaded['name'],
+  id?: string | string[],
 ): Promise<void> {
   if (name === 'login') {
     destroyInitManager()
     useAppStore().loading = false
     return
   }
-  if (initManager && previous === 'admin' && (name === 'home' || name === 'instance-detail'))
-    initManager.requestFullRefresh()
-  else
-    await initApp()
+  const uuid = name === 'instance-detail' && typeof id === 'string' && UUID_PATTERN.test(id)
+    ? id
+    : null
+  initManager ??= new InitManager()
+  await initManager.syncTarget(uuid, previous === 'admin' && (name === 'home' || name === 'instance-detail'))
 }

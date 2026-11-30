@@ -1,7 +1,9 @@
 import type { Locator } from '@playwright/test'
+import type { UnlockServiceStatus } from '../src/utils/rpc'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
 import { login } from './auth'
+import { createSyntheticNodeRpc } from './synthetic-node-rpc'
 
 const MISSING_V6_NODE_ID = '00000000-0000-4000-8000-000000000334'
 const CHANGED_V6_NODE_ID = '00000000-0000-4000-8000-000000000335'
@@ -16,7 +18,7 @@ async function activateControl(locator: Locator, hasTouch: boolean) {
     await locator.click()
 }
 
-function makeUnlockServices(region: string) {
+function makeUnlockServices(region: string): UnlockServiceStatus[] {
   return [
     { id: 'youtube', status: 'unlocked', region },
     { id: 'netflix', status: 'unlocked', region },
@@ -55,6 +57,47 @@ function makeStatusRecord(uuid: string, timestampMs: number, cpu: number) {
 
 test('instance detail keeps unlock card stable for missing IPv6 and address_changed while hiding invalid Google badge', async ({ page }) => {
   const checkedAt = Date.UTC(2026, 4, 10, 11, 30, 0)
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: MISSING_V6_NODE_ID,
+      name: 'unlock-missing-v6',
+      region: 'JP',
+      ipv4: '198.51.100.10',
+      ipv6: '2001:db8::10',
+      ip_unlocks: [
+        {
+          family: 4,
+          checked_at_unix_ms: checkedAt,
+          address_changed: false,
+          google: { status: 'normal', region: 'JP' },
+          services: makeUnlockServices('JP'),
+        },
+      ],
+    },
+    {
+      uuid: CHANGED_V6_NODE_ID,
+      name: 'unlock-changed-v6',
+      region: 'US',
+      ipv4: '198.51.100.20',
+      ipv6: '2001:db8::20',
+      ip_unlocks: [
+        {
+          family: 4,
+          checked_at_unix_ms: checkedAt,
+          address_changed: false,
+          google: { status: 'normal', region: 'US' },
+          services: makeUnlockServices('US'),
+        },
+        {
+          family: 6,
+          checked_at_unix_ms: checkedAt,
+          address_changed: true,
+          google: { status: 'normal', region: 'US' },
+          services: makeUnlockServices('US').slice(0, 5),
+        },
+      ],
+    },
+  ])
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
       id?: number
@@ -88,79 +131,7 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
       })
       return
     }
-    const response = await route.fetch()
-    if (body?.method !== 'common:getDashboard') {
-      await route.fulfill({ response })
-      return
-    }
-    const payload = await response.json() as {
-      result?: {
-        clients?: Record<string, Record<string, unknown>>
-        statuses?: Record<string, Record<string, unknown>>
-      }
-    }
-    const clients = payload.result?.clients ?? {}
-    const statuses = payload.result?.statuses ?? {}
-    const templateEntry = Object.entries(clients)[0]
-    if (templateEntry) {
-      const [templateId, templateClient] = templateEntry
-      const templateStatus = statuses[templateId]
-
-      clients[MISSING_V6_NODE_ID] = {
-        ...templateClient,
-        uuid: MISSING_V6_NODE_ID,
-        name: 'unlock-missing-v6',
-        region: 'JP',
-        ipv4: '198.51.100.10',
-        ipv6: '2001:db8::10',
-        ip_unlocks: [
-          {
-            family: 4,
-            checked_at_unix_ms: checkedAt,
-            address_changed: false,
-            google: { status: 'normal', region: 'JP' },
-            services: makeUnlockServices('JP'),
-          },
-        ],
-      }
-
-      clients[CHANGED_V6_NODE_ID] = {
-        ...templateClient,
-        uuid: CHANGED_V6_NODE_ID,
-        name: 'unlock-changed-v6',
-        region: 'US',
-        ipv4: '198.51.100.20',
-        ipv6: '2001:db8::20',
-        ip_unlocks: [
-          {
-            family: 4,
-            checked_at_unix_ms: checkedAt,
-            address_changed: false,
-            google: { status: 'normal', region: 'US' },
-            services: makeUnlockServices('US'),
-          },
-          {
-            family: 6,
-            checked_at_unix_ms: checkedAt,
-            address_changed: true,
-            google: { status: 'normal', region: 'US' },
-            services: makeUnlockServices('US').slice(0, 5),
-          },
-        ],
-      }
-
-      if (templateStatus) {
-        statuses[MISSING_V6_NODE_ID] = {
-          ...templateStatus,
-          client: MISSING_V6_NODE_ID,
-        }
-        statuses[CHANGED_V6_NODE_ID] = {
-          ...templateStatus,
-          client: CHANGED_V6_NODE_ID,
-        }
-      }
-    }
-    await route.fulfill({ response, json: payload })
+    await serveNodes(route, body)
   })
 
   await login(page)
@@ -401,6 +372,63 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
     await route.fulfill({ response, json: payload })
   })
 
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: TOUCH_SCOPE_NODE_ID,
+      name: 'touch-scope-node',
+      region: 'SG',
+      ipv4: '198.51.100.30',
+      ipv6: '2001:db8::30',
+      return_route_capability: 'ready',
+      ip_scores: [
+        {
+          family: 4,
+          score: 92,
+          provider: 'Net.Coffee',
+          updated_at_unix_ms: checkedAt,
+        },
+      ],
+      ip_unlocks: [
+        {
+          family: 4,
+          checked_at_unix_ms: checkedAt,
+          address_changed: false,
+          google: { status: 'normal', region: 'SG' },
+          services: makeUnlockServices('SG'),
+        },
+      ],
+      return_routes: [
+        {
+          family: 4,
+          region: '上海',
+          protocol: 'TCP',
+          source: 'agent',
+          checked_at_unix_ms: checkedAt,
+          address_changed: false,
+          carriers: [
+            {
+              carrier: 'telecom',
+              target: '198.51.100.1',
+              status: 'ok',
+              label: 'CN2 GIA',
+            },
+            {
+              carrier: 'unicom',
+              target: '198.51.100.2',
+              status: 'ok',
+              label: '9929',
+            },
+            {
+              carrier: 'mobile',
+              target: '198.51.100.3',
+              status: 'ok',
+              label: 'CMIN2',
+            },
+          ],
+        },
+      ],
+    },
+  ])
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
       id?: number
@@ -434,89 +462,7 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
       })
       return
     }
-    const response = await route.fetch()
-    if (body?.method !== 'common:getDashboard') {
-      await route.fulfill({ response })
-      return
-    }
-    const payload = await response.json() as {
-      result?: {
-        clients?: Record<string, Record<string, unknown>>
-        statuses?: Record<string, Record<string, unknown>>
-      }
-    }
-    const clients = payload.result?.clients ?? {}
-    const statuses = payload.result?.statuses ?? {}
-    const templateEntry = Object.entries(clients)[0]
-    if (templateEntry) {
-      const [templateId, templateClient] = templateEntry
-      const templateStatus = statuses[templateId]
-
-      clients[TOUCH_SCOPE_NODE_ID] = {
-        ...templateClient,
-        uuid: TOUCH_SCOPE_NODE_ID,
-        name: 'touch-scope-node',
-        region: 'SG',
-        ipv4: '198.51.100.30',
-        ipv6: '2001:db8::30',
-        return_route_capability: 'ready',
-        ip_scores: [
-          {
-            family: 4,
-            score: 92,
-            provider: 'Net.Coffee',
-            updated_at_unix_ms: checkedAt,
-          },
-        ],
-        ip_unlocks: [
-          {
-            family: 4,
-            checked_at_unix_ms: checkedAt,
-            address_changed: false,
-            google: { status: 'normal', region: 'SG' },
-            services: makeUnlockServices('SG'),
-          },
-        ],
-        return_routes: [
-          {
-            family: 4,
-            region: '上海',
-            protocol: 'TCP',
-            source: 'agent',
-            checked_at_unix_ms: checkedAt,
-            address_changed: false,
-            carriers: [
-              {
-                carrier: 'telecom',
-                target: '198.51.100.1',
-                status: 'ok',
-                label: 'CN2 GIA',
-              },
-              {
-                carrier: 'unicom',
-                target: '198.51.100.2',
-                status: 'ok',
-                label: '9929',
-              },
-              {
-                carrier: 'mobile',
-                target: '198.51.100.3',
-                status: 'ok',
-                label: 'CMIN2',
-              },
-            ],
-          },
-        ],
-      }
-
-      if (templateStatus) {
-        statuses[TOUCH_SCOPE_NODE_ID] = {
-          ...templateStatus,
-          client: TOUCH_SCOPE_NODE_ID,
-        }
-      }
-    }
-    await route.fulfill({ response, json: payload })
+    await serveNodes(route, body)
   })
 
   await login(page)
@@ -674,6 +620,25 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
     await route.fulfill({ response, json: payload })
   })
 
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: SWITCH_AUDIT_NODE_ID,
+      name: 'switch-audit-node',
+      region: 'JP',
+      ipv4: '198.51.100.40',
+      ipv6: '2001:db8::40',
+      return_route_capability: 'ready',
+      ip_unlocks: [
+        {
+          family: 4,
+          checked_at_unix_ms: checkedAt,
+          address_changed: false,
+          google: { status: 'normal', region: 'JP' },
+          services: makeUnlockServices('JP'),
+        },
+      ],
+    },
+  ])
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
       id?: number
@@ -707,51 +672,7 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
       })
       return
     }
-    const response = await route.fetch()
-    if (body?.method !== 'common:getDashboard') {
-      await route.fulfill({ response })
-      return
-    }
-    const payload = await response.json() as {
-      result?: {
-        clients?: Record<string, Record<string, unknown>>
-        statuses?: Record<string, Record<string, unknown>>
-      }
-    }
-    const clients = payload.result?.clients ?? {}
-    const statuses = payload.result?.statuses ?? {}
-    const templateEntry = Object.entries(clients)[0]
-    if (templateEntry) {
-      const [templateId, templateClient] = templateEntry
-      const templateStatus = statuses[templateId]
-
-      clients[SWITCH_AUDIT_NODE_ID] = {
-        ...templateClient,
-        uuid: SWITCH_AUDIT_NODE_ID,
-        name: 'switch-audit-node',
-        region: 'JP',
-        ipv4: '198.51.100.40',
-        ipv6: '2001:db8::40',
-        return_route_capability: 'ready',
-        ip_unlocks: [
-          {
-            family: 4,
-            checked_at_unix_ms: checkedAt,
-            address_changed: false,
-            google: { status: 'normal', region: 'JP' },
-            services: makeUnlockServices('JP'),
-          },
-        ],
-      }
-
-      if (templateStatus) {
-        statuses[SWITCH_AUDIT_NODE_ID] = {
-          ...templateStatus,
-          client: SWITCH_AUDIT_NODE_ID,
-        }
-      }
-    }
-    await route.fulfill({ response, json: payload })
+    await serveNodes(route, body)
   })
 
   await page.route('**/api/v1/nodes/*/probes?*', async (route) => {
@@ -982,6 +903,14 @@ test('instance detail realtime load poll does not cancel slow in-flight request 
   let historyRequests = 0
   const releaseRealtime: Array<() => void> = []
 
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: SLOW_POLL_NODE_ID,
+      name: 'slow-poll-node',
+      region: 'JP',
+      ipv4: '198.51.100.39',
+    },
+  ])
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
       id?: number
@@ -1062,38 +991,7 @@ test('instance detail realtime load poll does not cancel slow in-flight request 
       })
       return
     }
-    const response = await route.fetch()
-    if (body?.method !== 'common:getDashboard') {
-      await route.fulfill({ response })
-      return
-    }
-    const payload = await response.json() as {
-      result?: {
-        clients?: Record<string, Record<string, unknown>>
-        statuses?: Record<string, Record<string, unknown>>
-      }
-    }
-    const clients = payload.result?.clients ?? {}
-    const statuses = payload.result?.statuses ?? {}
-    const templateEntry = Object.entries(clients)[0]
-    if (templateEntry) {
-      const [templateId, templateClient] = templateEntry
-      const templateStatus = statuses[templateId]
-      clients[SLOW_POLL_NODE_ID] = {
-        ...templateClient,
-        uuid: SLOW_POLL_NODE_ID,
-        name: 'slow-poll-node',
-        region: 'JP',
-        ipv4: '198.51.100.39',
-      }
-      if (templateStatus) {
-        statuses[SLOW_POLL_NODE_ID] = {
-          ...templateStatus,
-          client: SLOW_POLL_NODE_ID,
-        }
-      }
-    }
-    await route.fulfill({ response, json: payload })
+    await serveNodes(route, body)
   })
 
   try {

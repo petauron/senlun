@@ -3,9 +3,9 @@ import type { EChartsType } from 'echarts'
 import type { RecordFormat } from '@/utils/recordHelper'
 import type { HistoryCoverage, StatusRecord } from '@/utils/rpc'
 import { Icon } from '@iconify/vue'
-import { useIntervalFn } from '@vueuse/core'
+import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import dayjs from 'dayjs'
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import VChart from 'vue-echarts'
 import { CardX } from '@/components/ui/card-x'
 import { Empty } from '@/components/ui/empty'
@@ -225,6 +225,8 @@ function statusToRecordFormat(records: StatusRecord[]): RecordFormat[] {
 }
 
 async function fetchData(polling = false) {
+  if (document.hidden)
+    return
   const uuid = props.uuid
   if (!uuid) {
     activeRequest?.abort()
@@ -952,43 +954,39 @@ const { pause: pauseRealtimeUpdate, resume: resumeRealtimeUpdate } = useInterval
   { immediate: false },
 )
 
-// 根据是否为实时模式控制定时器
-watch(isRealtime, (realtime) => {
-  if (realtime) {
+const visibility = useDocumentVisibility()
+watch([
+  selectedView,
+  () => props.uuid,
+  visibility,
+], ([view, uuid, state], [previousView, previousUuid]) => {
+  if (uuid !== previousUuid || view !== previousView) {
+    clearChartTooltips()
+    remoteData.value = []
+    coverage.value = null
+    loadedScopeKey.value = null
+    error.value = null
+    isInitialLoad.value = true
+  }
+
+  if (state === 'visible' && isRealtime.value)
     resumeRealtimeUpdate()
+  else
+    pauseRealtimeUpdate()
+
+  if (state === 'visible') {
+    void fetchData()
   }
   else {
-    pauseRealtimeUpdate()
+    activeRequest?.abort()
+    requestGeneration++
+    activeRequest = null
+    activeScopeKey = null
   }
 }, { immediate: true })
 
-// 生命周期 ====================
-
-watch(selectedView, () => {
-  clearChartTooltips()
-  remoteData.value = []
-  coverage.value = null
-  loadedScopeKey.value = null
-  error.value = null
-  isInitialLoad.value = true // 切换视图时重置首次加载状态
-  fetchData()
-})
-
-watch(() => props.uuid, () => {
-  clearChartTooltips()
-  remoteData.value = []
-  coverage.value = null
-  loadedScopeKey.value = null
-  error.value = null
-  isInitialLoad.value = true // 切换节点时重置首次加载状态
-  fetchData()
-})
-
-onMounted(() => {
-  fetchData()
-})
-
 onBeforeUnmount(() => {
+  pauseRealtimeUpdate()
   requestGeneration++
   activeRequest?.abort()
   activeRequest = null

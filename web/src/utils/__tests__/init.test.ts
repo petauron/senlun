@@ -7,6 +7,7 @@ import { RpcError } from '../rpc'
 
 const mocks = vi.hoisted(() => ({
   getDashboard: vi.fn(),
+  getNodes: vi.fn(),
   getNodesLatestStatus: vi.fn(),
   getPublicSettings: vi.fn(),
   close: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('@/utils/rpc', () => ({
   },
   getSharedRpc: () => ({
     getDashboard: mocks.getDashboard,
+    getNodes: mocks.getNodes,
     getNodesLatestStatus: mocks.getNodesLatestStatus,
     close: mocks.close,
   }),
@@ -63,6 +65,7 @@ beforeEach(() => {
   page = new FakeDocument()
   vi.stubGlobal('document', page)
   mocks.getDashboard.mockReset().mockResolvedValue({ clients: {}, statuses: {} })
+  mocks.getNodes.mockReset().mockResolvedValue(null)
   mocks.getNodesLatestStatus.mockReset().mockResolvedValue({})
   mocks.getPublicSettings.mockReset().mockResolvedValue({ theme_settings: {} })
   mocks.close.mockReset()
@@ -198,6 +201,105 @@ describe('dashboard polling', () => {
     await vi.advanceTimersByTimeAsync(3000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+  })
+
+  const firstId = '00000001-0000-0000-0000-000000000000'
+  const secondId = '00000002-0000-0000-0000-000000000000'
+
+  it('polls detail status and metadata on separate intervals and preserves other nodes', async () => {
+    const store = useNodesStore()
+    mocks.getDashboard.mockResolvedValue({
+      clients: {
+        [secondId]: { uuid: secondId, name: 'other' },
+      },
+      statuses: {},
+    })
+    await syncDashboardRoute('home')
+    const other = store.nodesByUuid.get(secondId)
+    mocks.getNodes.mockResolvedValue({ uuid: firstId, name: 'first' })
+    mocks.getNodesLatestStatus.mockResolvedValue({ online: true, cpu: 1 })
+    await syncDashboardRoute('instance-detail', 'home', firstId)
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'first', cpu: 1 })
+    mocks.getNodesLatestStatus.mockResolvedValue({ online: false, cpu: 0 })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getNodes).toHaveBeenCalledTimes(1)
+    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: firstId })
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'first', online: false })
+    mocks.getNodes.mockResolvedValue({ uuid: firstId, name: 'updated', probes: [] })
+    await vi.advanceTimersByTimeAsync(27_000)
+    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
+    expect(mocks.getNodes).toHaveBeenLastCalledWith({ uuid: firstId })
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'updated', probes: [], cpu: 0 })
+    expect(store.nodesByUuid.get(secondId)).toBe(other)
+  })
+
+  it('removes a missing detail node and reconciles the full list on return home', async () => {
+    const store = useNodesStore()
+    mocks.getDashboard.mockResolvedValueOnce({
+      clients: {
+        [firstId]: { uuid: firstId },
+        [secondId]: { uuid: secondId },
+      },
+      statuses: {},
+    })
+    await syncDashboardRoute('home')
+    await syncDashboardRoute('instance-detail', 'home', firstId)
+    expect(store.nodesByUuid.has(firstId)).toBe(false)
+    expect(store.earthNodes.map(node => node.uuid)).toEqual([secondId])
+    await syncDashboardRoute('home', 'instance-detail')
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(store.nodes).toHaveLength(0)
+  })
+
+  it('starts on one node and resets the slow interval on a detail parameter change', async () => {
+    mocks.getNodes.mockImplementation(({ uuid }) => Promise.resolve({ uuid }))
+    await syncDashboardRoute('instance-detail', undefined, firstId)
+    await vi.advanceTimersByTimeAsync(27_000)
+    await syncDashboardRoute('instance-detail', 'instance-detail', secondId)
+    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
+    expect(mocks.getNodes).toHaveBeenLastCalledWith({ uuid: secondId })
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: secondId })
+    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.getNodes).toHaveBeenCalledTimes(3)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
+    expect(mocks.getDashboard).not.toHaveBeenCalled()
+    await syncDashboardRoute('home', 'instance-detail')
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards an old detail response after the target changes', async () => {
+    const pending = deferred<object>()
+    mocks.getNodes.mockReturnValueOnce(pending.promise)
+    mocks.getNodes.mockResolvedValue({ uuid: secondId })
+    const first = syncDashboardRoute('instance-detail', undefined, firstId)
+    await syncDashboardRoute('instance-detail', 'instance-detail', secondId)
+    pending.resolve({ uuid: firstId })
+    await first
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useNodesStore().nodes.map(node => node.uuid)).toEqual([secondId])
+  })
+
+  it('clears detail state synchronously and cancels both scoped reads on logout', async () => {
+    const store = useNodesStore()
+    mocks.getNodes.mockResolvedValue({ uuid: firstId })
+    await syncDashboardRoute('instance-detail', undefined, firstId)
+    expect(store.nodesByUuid.has(firstId)).toBe(true)
+    const pending = deferred<object>()
+    mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
+    await vi.advanceTimersByTimeAsync(3000)
+    auth.loggedIn = false
+    auth.epoch += 1
+    expect(store.nodes).toHaveLength(0)
+    pending.resolve({ online: true })
+    await Promise.resolve()
+    destroyInitManager()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.getNodes).toHaveBeenCalledTimes(1)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getDashboard).not.toHaveBeenCalled()
   })
 
   it.each(['home', 'instance-detail'])('coalesces admin return to %s with other refreshes behind the active request', async (name) => {
