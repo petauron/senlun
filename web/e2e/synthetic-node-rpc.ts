@@ -45,7 +45,10 @@ export function createSyntheticNodeRpc(
         prepareTemplate?.(template)
         const templateStatus = statuses[template.uuid]
         for (const override of overrides) {
-          const client = { ...template, ...override }
+          const client = {
+            ...template,
+            ...override,
+          }
           const status = templateStatus
             ? { ...templateStatus, client: client.uuid }
             : null
