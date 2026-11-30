@@ -392,7 +392,9 @@ fn load_nodes(
     }
     let mut batch = TrafficBatch::load(
         db,
-        targets.iter().map(|(id, o)| (id.as_str(), o.as_ref(), false)),
+        targets
+            .iter()
+            .map(|(id, o)| (id.as_str(), o.as_ref(), false)),
         false,
     )?;
     for (id, options) in targets {

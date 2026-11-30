@@ -1597,7 +1597,7 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
         let cycle = crate::control::period_start(now, options.traffic_reset_day);
         db.execute(
             "INSERT INTO metrics.traffic_periods VALUES(?1,?2,100,100,30,20)",
-            rusqlite::params![node.node_id, cycle],
+            rusqlite::params![node.node_id, crate::control::integer(cycle)],
         )
         .unwrap();
     }
@@ -1673,7 +1673,7 @@ fn batched_local_traffic_uses_each_nodes_schedule_at_rollover() {
         let cycle = crate::control::period_start(now - 1, crate::control::reset_day(opts));
         db.execute(
             "INSERT INTO metrics.traffic_periods VALUES(?1,?2,60,30,60,30)",
-            rusqlite::params![node, cycle],
+            rusqlite::params![node, crate::control::integer(cycle)],
         )
         .unwrap();
     }
