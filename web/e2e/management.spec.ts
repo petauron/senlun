@@ -148,8 +148,9 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
     await expect(preview).toContainText('ms')
     await expect(preview).toContainText('失败')
     const latencyPanel = page.getByRole('button', { name: `e2e-node ${name} 延迟` })
+    const lossPanel = page.getByRole('button', { name: `e2e-node ${name} 失败率` })
     await expect(latencyPanel).toHaveAttribute('title', new RegExp(`${name} · 最近 1 小时平均延迟 \\d+ ms`))
-    await expect(page.getByRole('button', { name: `e2e-node ${name} 失败率` })).toHaveAttribute('title', new RegExp(`${name} · 最近 1 小时平均失败率 [\\d.]+%`))
+    await expect(lossPanel).toHaveAttribute('title', new RegExp(`${name} · 最近 1 小时平均失败率 [\\d.]+%`))
     const latencySample = latencyPanel.locator('[data-slot="data-tooltip"]').last()
     await latencySample.scrollIntoViewIfNeeded()
     if (await page.evaluate(() => innerWidth > 640))
@@ -161,19 +162,22 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
     const latencyTooltip = page.locator(`[id="${tooltipId}"]`)
     await expect(latencyTooltip).toHaveAttribute('role', 'tooltip')
     await expect(latencyTooltip).toBeVisible()
-    await expect(latencyTooltip).toContainText(new RegExp(`${name}\\s+\\d{2}:\\d{2}:\\d{2}\\s+\\d+ ms`))
-    await expect(latencyTooltip).not.toContainText('次成功探测')
+    await expect(latencyTooltip).toHaveCSS('pointer-events', 'none')
+    await expect(latencyTooltip).toHaveCSS('white-space', 'pre-wrap')
+    expect((await latencyTooltip.textContent())?.trim()).toMatch(/^\d{2}:\d{2}:\d{2}\n\d+ ms$/)
 
     const handoff = await latencyPanel.evaluate(async (panel) => {
       const samples = panel.querySelectorAll('[data-slot="data-tooltip"]')
       const previous = samples.item(samples.length - 1)
       const next = samples.item(samples.length - 2)
       previous.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }))
+      // Check dismissal before another bar can close the previous tooltip through the group.
+      await Promise.resolve()
+      const previousId = previous.getAttribute('aria-describedby')
       next.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }))
-      // Snapshot after Vue's DOM update, before the hover-close delay can elapse.
       await Promise.resolve()
       return {
-        previousId: previous.getAttribute('aria-describedby'),
+        previousId,
         nextId: next.getAttribute('aria-describedby'),
       }
     })
@@ -184,11 +188,21 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
     await expect(nextTooltip).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(nextTooltip).toBeHidden()
+
+    const lossSample = lossPanel.locator('[data-slot="data-tooltip"]').last()
+    await lossSample.dispatchEvent('pointerenter', { pointerType: 'mouse' })
+    const lossTooltip = await getAssociatedTooltip(lossSample, page)
+    await expect(lossTooltip).toBeVisible()
+    await expect(lossTooltip).toHaveCSS('white-space', 'pre-wrap')
+    expect((await lossTooltip.textContent())?.trim()).toMatch(/^\d{2}:\d{2}:\d{2}\n\d+\.\d%$/)
+    await page.keyboard.press('Escape')
+    await expect(lossTooltip).toBeHidden()
+
     await latencyPanel.focus()
     await latencyPanel.press('Enter')
     await expect(page.getByRole('dialog', { name: 'e2e-node 延迟 / 失败率' })).toBeVisible()
     await page.keyboard.press('Escape')
-    await page.getByRole('button', { name: `e2e-node ${name} 失败率` }).click()
+    await lossPanel.click()
     await expect(page.getByRole('dialog', { name: 'e2e-node 延迟 / 失败率' })).toBeVisible()
     await page.keyboard.press('Escape')
     await page.getByRole('button', { name: '列表视图' }).click()
@@ -199,6 +213,18 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
       for (const carrier of await carriers.all())
         await expect(carrier.locator(':scope > *')).toHaveCount(10)
     }
+    const listSample = listProbe.locator('[data-probe-metric="latency"] [data-slot="data-tooltip"]').last()
+    await listSample.scrollIntoViewIfNeeded()
+    await listSample.dispatchEvent('pointerenter', { pointerType: 'mouse' })
+    const listTooltip = await getAssociatedTooltip(listSample, page)
+    await expect(listTooltip).toBeVisible()
+    await expect(listTooltip).toHaveCSS('pointer-events', 'none')
+    const listDescriptionAfterLeave = await listSample.evaluate(async (sample) => {
+      sample.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }))
+      await Promise.resolve()
+      return sample.getAttribute('aria-describedby')
+    })
+    expect(listDescriptionAfterLeave).toBeNull()
     await listProbe.click()
     await expect(page.getByRole('dialog', { name: 'e2e-node 延迟 / 失败率' })).toBeVisible()
     await page.keyboard.press('Escape')
