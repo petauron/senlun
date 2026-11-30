@@ -421,7 +421,7 @@ mod tests {
             "7e4c52f10df63b7a455c3099f411ff3991dbeb90174eb292917fb18a71426d4d"
         );
         assert_eq!(digest, profile.clone().hash());
-        let changes: [fn(&mut HostProfile); 10] = [
+        let mutations: [fn(&mut HostProfile); 10] = [
             |p: &mut HostProfile| p.host_name.push('x'),
             |p| p.agent_version.push('x'),
             |p| p.operating_system.push('x'),
@@ -433,18 +433,18 @@ mod tests {
             |p| p.region.push('x'),
             |p| p.group.push('x'),
         ];
-        for modify in changes {
-            let mut changed = profile.clone();
-            modify(&mut changed);
-            assert_ne!(digest, changed.hash());
+        for modify in mutations {
+            let mut variant = profile.clone();
+            modify(&mut variant);
+            assert_ne!(digest, variant.hash());
         }
-        let mut changed = profile;
-        changed.region = "ab".into();
-        changed.group = "c".into();
-        let digest = changed.hash();
-        changed.region = "a".into();
-        changed.group = "bc".into();
-        assert_ne!(digest, changed.hash());
+        let mut variant = profile;
+        variant.region = "ab".into();
+        variant.group = "c".into();
+        let digest = variant.hash();
+        variant.region = "a".into();
+        variant.group = "bc".into();
+        assert_ne!(digest, variant.hash());
     }
 
     #[test]
