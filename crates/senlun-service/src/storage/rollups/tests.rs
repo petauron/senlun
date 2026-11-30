@@ -374,12 +374,13 @@ fn mixed_probe_history_and_overview_preserve_full_records() {
     let cold = start + 3000;
     let hot = start + MINUTE;
     let insert = |at: u64, latency: Option<f64>| {
+        let ts = to_i64(at).unwrap();
         for task in &tasks {
             let p = probe(&task.id, at, latency);
             db.execute(
                 "INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,
                  received_at_ms,latency_ms,success,error) VALUES(?1,?2,?3,?4,?4,?5,?6,?7)",
-                params![node, task.id, p.sample_id, at, latency, p.success, p.error],
+                params![node, task.id, p.sample_id, ts, latency, p.success, p.error],
             )
             .unwrap();
         }
