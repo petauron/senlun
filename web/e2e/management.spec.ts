@@ -163,8 +163,27 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
     await expect(latencyTooltip).toBeVisible()
     await expect(latencyTooltip).toContainText(new RegExp(`${name}\\s+\\d{2}:\\d{2}:\\d{2}\\s+\\d+ ms`))
     await expect(latencyTooltip).not.toContainText('次成功探测')
-    await page.keyboard.press('Escape')
+
+    const handoff = await latencyPanel.evaluate(async (panel) => {
+      const samples = panel.querySelectorAll('[data-slot="data-tooltip"]')
+      const previous = samples.item(samples.length - 1)
+      const next = samples.item(samples.length - 2)
+      previous.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }))
+      next.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }))
+      // Snapshot after Vue's DOM update, before the hover-close delay can elapse.
+      await Promise.resolve()
+      return {
+        previousId: previous.getAttribute('aria-describedby'),
+        nextId: next.getAttribute('aria-describedby'),
+      }
+    })
+    expect(handoff.previousId).toBeNull()
+    expect(handoff.nextId).toBeTruthy()
+    const nextTooltip = page.locator(`[id="${handoff.nextId}"]`)
     await expect(latencyTooltip).toBeHidden()
+    await expect(nextTooltip).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(nextTooltip).toBeHidden()
     await latencyPanel.focus()
     await latencyPanel.press('Enter')
     await expect(page.getByRole('dialog', { name: 'e2e-node 延迟 / 失败率' })).toBeVisible()
