@@ -100,6 +100,7 @@ impl From<rusqlite::Error> for StorageError {
 
 pub(crate) struct Storage {
     connection: Mutex<Connection>,
+    pub(crate) peer_directory: Mutex<Option<crate::peer_latency::CachedDirectory>>,
     path: PathBuf,
 }
 
@@ -228,6 +229,7 @@ impl Storage {
         crate::peer_latency::initialize(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            peer_directory: Mutex::default(),
             path: path.to_path_buf(),
         })
     }
@@ -542,23 +544,13 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn ingest_snapshot_tx(
-        transaction: &Connection,
-        token_hash: &str,
-        snapshot: &SystemSnapshot,
-        received_at_ms: u64,
-    ) -> Result<(), StorageError> {
-        Self::ingest_snapshot_with_options(transaction, token_hash, snapshot, received_at_ms, None)
-    }
-
     pub(crate) fn ingest_snapshot_with_options(
         transaction: &Connection,
-        token_hash: &str,
+        node_id: String,
         snapshot: &SystemSnapshot,
         received_at_ms: u64,
         options: Option<&mut HashMap<String, Option<crate::control::NodeOptions>>>,
     ) -> Result<(), StorageError> {
-        let node_id = crate::control::authenticated_node_hash(transaction, token_hash)?;
         validate_snapshot_integers(snapshot)?;
 
         let received_at = to_i64(received_at_ms)?;

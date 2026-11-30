@@ -2,8 +2,8 @@
 //! cancelled callers do not discard queued samples or bypass deduplication.
 use crate::storage::{Storage, StorageError};
 use crate::{ApiError, HANDLER_TIMEOUT, map_storage_error, session_gate};
-use rusqlite::TransactionBehavior;
-use senlun_protocol::{ProbeBatch, SystemSnapshot};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use senlun_protocol::{CompactSystemSnapshot, HostProfile, ProbeBatch, SystemSnapshot};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -21,6 +21,11 @@ pub(crate) enum Input {
         snapshot: Box<SystemSnapshot>,
         received_at: u64,
     },
+    Compact {
+        token_hash: String,
+        snapshot: Box<CompactSystemSnapshot>,
+        received_at: u64,
+    },
     Probes {
         token: String,
         batch: ProbeBatch,
@@ -30,7 +35,9 @@ pub(crate) enum Input {
 impl Input {
     fn received_at(&self) -> u64 {
         match self {
-            Self::Snapshot { received_at, .. } | Self::Probes { received_at, .. } => *received_at,
+            Self::Snapshot { received_at, .. }
+            | Self::Compact { received_at, .. }
+            | Self::Probes { received_at, .. } => *received_at,
         }
     }
 }
@@ -133,24 +140,22 @@ impl Storage {
         let mut tasks = None;
         for input in inputs {
             tx.execute_batch("SAVEPOINT ingest_item")?;
+            let cache = (inputs.len() > 1).then_some(&mut options);
             let result = match input {
                 Input::Snapshot {
                     token_hash,
                     snapshot,
                     received_at,
-                } => {
-                    if inputs.len() == 1 {
-                        Self::ingest_snapshot_tx(&tx, token_hash, snapshot, *received_at)
-                    } else {
-                        Self::ingest_snapshot_with_options(
-                            &tx,
-                            token_hash,
-                            snapshot,
-                            *received_at,
-                            Some(&mut options),
-                        )
-                    }
-                }
+                } => crate::control::authenticated_node_hash(&tx, token_hash).and_then(|node| {
+                    Self::ingest_snapshot_with_options(&tx, node, snapshot, *received_at, cache)
+                }),
+                Input::Compact {
+                    token_hash,
+                    snapshot,
+                    received_at,
+                } => expand_snapshot(&tx, token_hash, snapshot).and_then(|(node, full)| {
+                    Self::ingest_snapshot_with_options(&tx, node, &full, *received_at, cache)
+                }),
                 Input::Probes {
                     token,
                     batch,
@@ -210,4 +215,42 @@ impl Storage {
         }])?
         .remove(0)
     }
+}
+
+fn expand_snapshot(
+    db: &Connection,
+    token_hash: &str,
+    snapshot: &CompactSystemSnapshot,
+) -> Result<(String, SystemSnapshot), StorageError> {
+    let (node, profile) = db
+        .prepare_cached(
+            "SELECT id,name,agent_version,operating_system,kernel_version,architecture,
+                    cpu_name,cpu_cores,virtualization,region,node_group
+             FROM nodes WHERE token_hash=?1 AND disabled_at_ms IS NULL",
+        )?
+        .query_row([token_hash], |row| {
+            Ok((
+                row.get(0)?,
+                HostProfile {
+                    host_name: row.get(1)?,
+                    agent_version: row.get(2)?,
+                    operating_system: row.get(3)?,
+                    kernel_version: row.get(4)?,
+                    architecture: row.get(5)?,
+                    cpu_name: row.get(6)?,
+                    cpu_cores: row.get(7)?,
+                    virtualization: row.get(8)?,
+                    region: row.get(9)?,
+                    group: row.get(10)?,
+                },
+            ))
+        })
+        .optional()?
+        .ok_or(StorageError::Unauthorized)?;
+    if profile.operating_system.is_empty() || profile.hash() != snapshot.host_profile_hash {
+        return Err(StorageError::Conflict("host profile mismatch"));
+    }
+    let full = snapshot.clone().into_full(profile);
+    crate::validate_snapshot(&full).map_err(|_| StorageError::InvalidInput("invalid snapshot"))?;
+    Ok((node, full))
 }

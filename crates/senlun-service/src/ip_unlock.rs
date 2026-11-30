@@ -399,21 +399,37 @@ impl Storage {
         self.unlock_status(node, now)
     }
 
-    fn claim_unlock_check(
-        &self,
-        token: &str,
-        input: &IpUnlockClaim,
-        now: u64,
-    ) -> Result<Option<IpUnlockTask>, StorageError> {
+    pub(crate) fn validate_unlock_claim(input: &IpUnlockClaim) -> Result<(), StorageError> {
         if input.schema_version != IP_UNLOCK_SCHEMA_VERSION
             || input.agent_version.is_empty()
             || input.agent_version.len() > 64
         {
             return Err(StorageError::InvalidInput("invalid unlock collector"));
         }
+        Ok(())
+    }
+
+    fn claim_unlock_check(
+        &self,
+        token: &str,
+        input: &IpUnlockClaim,
+        now: u64,
+    ) -> Result<Option<IpUnlockTask>, StorageError> {
+        Self::validate_unlock_claim(input)?;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let node = crate::control::authenticated_node(&tx, token)?;
+        let task = Self::claim_unlock_tx(&tx, &node, input, now)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub(crate) fn claim_unlock_tx(
+        tx: &Connection,
+        node: &str,
+        input: &IpUnlockClaim,
+        now: u64,
+    ) -> Result<Option<IpUnlockTask>, StorageError> {
         tx.execute(
             "INSERT INTO ip_unlock_collectors(node_id,agent_version,available) VALUES(?1,?2,?3) \
              ON CONFLICT(node_id) DO UPDATE SET \
@@ -452,7 +468,6 @@ impl Storage {
                 params![task.id, integer(now), integer(task.expires_at_unix_ms)],
             )?;
         }
-        tx.commit()?;
         Ok(task)
     }
 

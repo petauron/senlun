@@ -435,6 +435,11 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health_response))
         .route("/api/v1/agents/enroll", post(enroll_agent))
         .route("/api/v1/agents/snapshots", post(ingest_snapshot))
+        .route(
+            "/api/v1/agents/snapshots/compact",
+            post(ingest_compact_snapshot),
+        )
+        .route("/api/v1/agents/tasks/claim", post(claim_tasks))
         .route("/api/v1/agents/config", get(management::agent_config))
         .route("/api/v1/agents/probes", post(management::agent_probes))
         .route("/api/v1/nodes", get(native_nodes))
@@ -632,6 +637,45 @@ async fn enroll_agent(
     Ok(response)
 }
 
+async fn claim_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<senlun_protocol::AgentTaskClaim>,
+) -> Result<Json<senlun_protocol::AgentTaskBatch>, ApiError> {
+    let token = bearer_token(&headers)?.to_owned();
+    if input.return_routes.is_none() && input.ip_unlock.is_none() {
+        return Err(ApiError::bad_request("no collectors requested"));
+    }
+    if let Some(claim) = &input.return_routes {
+        Storage::validate_route_claim(claim).map_err(map_storage_error)?;
+    }
+    if let Some(claim) = &input.ip_unlock {
+        Storage::validate_unlock_claim(claim).map_err(map_storage_error)?;
+    }
+    let now = current_time()?;
+    state
+        .database(move |storage| {
+            let mut db = storage.connection()?;
+            let tx = db.transaction()?;
+            let node = control::authenticated_node(&tx, &token)?;
+            let return_route = match input.return_routes {
+                Some(claim) => Storage::claim_route_tx(&tx, &node, &claim, now)?,
+                None => None,
+            };
+            let ip_unlock = match input.ip_unlock {
+                Some(claim) => Storage::claim_unlock_tx(&tx, &node, &claim, now)?,
+                None => None,
+            };
+            tx.commit()?;
+            Ok(senlun_protocol::AgentTaskBatch {
+                return_route,
+                ip_unlock,
+            })
+        })
+        .await
+        .map(Json)
+}
+
 async fn ingest_snapshot(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -639,6 +683,7 @@ async fn ingest_snapshot(
 ) -> Result<Json<SnapshotResponse>, ApiError> {
     ensure_protocol(snapshot.protocol_version)?;
     validate_snapshot(&snapshot)?;
+    let host_profile_hash = snapshot.host_profile().map(|profile| profile.hash());
     let token_hash = hash_token(bearer_token(&headers)?);
     let received_at = current_time()?;
     let clock_skew_ms = signed_difference(received_at, snapshot.collected_at_unix_ms);
@@ -653,6 +698,32 @@ async fn ingest_snapshot(
         accepted: true,
         server_time_unix_ms: received_at,
         clock_skew_ms,
+        host_profile_hash,
+    }))
+}
+
+async fn ingest_compact_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(snapshot): Json<senlun_protocol::CompactSystemSnapshot>,
+) -> Result<Json<SnapshotResponse>, ApiError> {
+    ensure_protocol(snapshot.protocol_version)?;
+    let host_profile_hash = Some(snapshot.host_profile_hash.clone());
+    let token_hash = hash_token(bearer_token(&headers)?);
+    let received_at = current_time()?;
+    let clock_skew_ms = signed_difference(received_at, snapshot.collected_at_unix_ms);
+    state
+        .submit_ingest(ingest::Input::Compact {
+            token_hash,
+            snapshot: Box::new(snapshot),
+            received_at,
+        })
+        .await?;
+    Ok(Json(SnapshotResponse {
+        accepted: true,
+        server_time_unix_ms: received_at,
+        clock_skew_ms,
+        host_profile_hash,
     }))
 }
 
@@ -1897,6 +1968,153 @@ mod tests {
             .unwrap();
         let evidence: Value = serde_json::from_str(&event.subject).unwrap();
         assert_eq!(evidence["actor"], "admin");
+    }
+
+    async fn agent_post(state: &AppState, path: &str, token: &str, body: &Value) -> Response {
+        router(state.clone())
+            .oneshot(json_request(path, body, Some(token)))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn compact_upload_checks_persisted_profile_before_deduplication() {
+        let (_directory, state) = test_state();
+        let node = control_tests::enroll_node(&state.storage);
+        let token = &node.agent_token;
+        let full_path = "/api/v1/agents/snapshots";
+        let compact_path = "/api/v1/agents/snapshots/compact";
+        let mut full = snapshot();
+        let hash = full.host_profile().unwrap().hash();
+        let accepted = agent_post(&state, full_path, token, &json!(full)).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(response_json(accepted).await["host_profile_hash"], hash);
+
+        full.sample_id = Uuid::new_v4().to_string();
+        full.network_total_transmitted_bytes += 42;
+        let compact = full.clone().into_compact(hash.clone());
+        for _ in 0..2 {
+            let accepted = agent_post(&state, compact_path, token, &json!(compact)).await;
+            assert_eq!(accepted.status(), StatusCode::OK);
+            assert_eq!(response_json(accepted).await["host_profile_hash"], hash);
+        }
+        full.region = "HK".into();
+        full.sample_id = Uuid::new_v4().to_string();
+        let updated = agent_post(&state, full_path, token, &json!(full)).await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(updated).await["host_profile_hash"],
+            full.host_profile().unwrap().hash()
+        );
+        let rejected = agent_post(&state, compact_path, token, &json!(compact)).await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let db = state.storage.connection().unwrap();
+        let latest: String = db
+            .query_row("SELECT last_sample_id FROM node_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(latest, full.sample_id);
+        drop(db);
+        let admin = state.storage.admin_state().unwrap();
+        assert_eq!(admin["nodes"][0]["traffic_used_up"], 42);
+        state
+            .storage
+            .flush_monitoring(unix_time_ms().unwrap(), true)
+            .unwrap();
+        let db = state.storage.connection().unwrap();
+        let sql = "SELECT sum(samples) FROM snapshot_minutes";
+        let points: i64 = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(points, 3);
+    }
+
+    fn queue_check(storage: &Storage, node: &str, table: &str, id: &str, running: bool) {
+        let sql = format!(
+            "INSERT INTO {table}(node_id,family,id,address,state,created_at_ms,expires_at_ms)
+             VALUES(?1,4,?2,'1.1.1.1',?3,1,?4)"
+        );
+        let state = if running { "running" } else { "pending" };
+        storage
+            .connection()
+            .unwrap()
+            .execute(&sql, rusqlite::params![node, id, state, i64::MAX])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn combined_claim_is_atomic_and_preserves_independent_leases() {
+        let (_directory, state) = test_state();
+        let node = control_tests::enroll_node(&state.storage);
+        for table in ["return_route_checks", "ip_unlock_checks"] {
+            queue_check(&state.storage, &node.node_id, table, table, false);
+        }
+        let claim = json!({"schema_version":1,"agent_version":"test","available":true});
+        let path = "/api/v1/agents/tasks/claim";
+        let token = &node.agent_token;
+        let invalid = json!({"schema_version":0,"agent_version":"test","available":true});
+        let invalid_request = json!({"return_routes":claim,"ip_unlock":invalid});
+        for bad in [json!({}), invalid_request] {
+            let response = agent_post(&state, path, token, &bad).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let request = json!({"return_routes":claim,"ip_unlock":claim});
+        let response = agent_post(&state, path, token, &request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let batch: senlun_protocol::AgentTaskBatch =
+            serde_json::from_value(response_json(response).await).unwrap();
+        let route = batch.return_route.unwrap();
+        let unlock = batch.ip_unlock.unwrap();
+        assert_eq!(route.id, "return_route_checks");
+        assert_eq!(unlock.id, "ip_unlock_checks");
+        assert_eq!(
+            route.expires_at_unix_ms - senlun_protocol::RETURN_ROUTE_LEASE_MS,
+            unlock.expires_at_unix_ms - senlun_protocol::IP_UNLOCK_LEASE_MS
+        );
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "UPDATE return_route_checks SET state='pending';
+                 UPDATE ip_unlock_checks SET state='pending';",
+            )
+            .unwrap();
+        let response = agent_post(&state, path, token, &json!({"ip_unlock":claim})).await;
+        let only_unlock = response_json(response).await;
+        assert!(only_unlock.get("return_route").is_none());
+        assert_eq!(only_unlock["ip_unlock"]["id"], "ip_unlock_checks");
+        let legacy = agent_post(&state, "/api/v1/agents/return-routes/claim", token, &claim).await;
+        assert_eq!(response_json(legacy).await["id"], "return_route_checks");
+    }
+
+    #[tokio::test]
+    async fn combined_claim_observes_separate_running_limits() {
+        let (_directory, state) = test_state();
+        let node = control_tests::enroll_node(&state.storage);
+        for table in ["return_route_checks", "ip_unlock_checks"] {
+            queue_check(&state.storage, &node.node_id, table, table, false);
+        }
+        for _ in 0..4 {
+            let busy = control_tests::enroll_node(&state.storage).node_id;
+            queue_check(&state.storage, &busy, "ip_unlock_checks", &busy, true);
+        }
+        let claim = json!({"schema_version":1,"agent_version":"test","available":true});
+        let request = json!({"return_routes":claim,"ip_unlock":claim});
+        let path = "/api/v1/agents/tasks/claim";
+        let response = agent_post(&state, path, &node.agent_token, &request).await;
+        let batch = response_json(response).await;
+        assert_eq!(batch["return_route"]["id"], "return_route_checks");
+        assert!(batch.get("ip_unlock").is_none());
+        let busy = control_tests::enroll_node(&state.storage).node_id;
+        queue_check(&state.storage, &busy, "return_route_checks", &busy, true);
+        let waiting = control_tests::enroll_node(&state.storage);
+        queue_check(
+            &state.storage,
+            &waiting.node_id,
+            "return_route_checks",
+            "waiting",
+            false,
+        );
+        let response = agent_post(&state, path, &waiting.agent_token, &request).await;
+        assert_eq!(response_json(response).await, json!({}));
     }
 
     #[tokio::test]
