@@ -1252,7 +1252,10 @@ pub(crate) async fn dashboard_probe_config(
         return Ok(control::DashboardProbeConfig::default());
     }
     let settings = state.themes.settings_for_async(&theme).await?;
-    Ok(control::DashboardProbeConfig::from_theme(&settings, state.retention_days))
+    Ok(control::DashboardProbeConfig::from_theme(
+        &settings,
+        state.retention_days,
+    ))
 }
 
 fn current_time() -> Result<u64, ApiError> {
