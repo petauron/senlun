@@ -11,7 +11,7 @@ pub(crate) async fn nodes(
 ) -> Result<Json<Value>, ApiError> {
     let offline_after = state.offline_after_seconds;
     let max_nodes = state.max_nodes;
-    let probe_config = dashboard_probe_config(&state);
+    let probe_config = dashboard_probe_config(&state).await?;
     let mut projection = state
         .database(move |storage| {
             storage.emerald_clients(offline_after, max_nodes, &probe_config, None)
