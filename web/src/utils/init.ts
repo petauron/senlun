@@ -38,15 +38,17 @@ class InitManager {
       () => auth.loggedIn,
       () => auth.epoch,
     ], () => {
-      const epoch = ++this.authEpoch
+      if (this.isDestroyed)
+        return
+      this.authEpoch += 1
       this.nodesStore.clearNodes()
       this.lastDashboardStatusKeys.clear()
-      // Login and logout update several reactive fields in one synchronous action.
-      // Invalidate immediately, then request once the session transition completes.
-      queueMicrotask(() => {
-        if (epoch === this.authEpoch)
-          this.requestFullRefresh()
-      })
+      this.fullRefreshPending = true
+      this.stopPolling()
+      if (this.isPolling)
+        this.refreshAfterPoll = true
+      else if (document.visibilityState === 'visible')
+        this.schedulePoll(0)
     }, { flush: 'sync' })
     document.addEventListener('visibilitychange', this.onVisibilityChange)
   }
@@ -142,11 +144,15 @@ class InitManager {
         this.appStore.loading = false
         this.stopPolling()
         if (document.visibilityState === 'visible') {
-          if (this.refreshAfterPoll) {
+          if (epoch !== this.authEpoch) {
+            // Logout teardown can still be queued behind this response's microtask.
+            this.schedulePoll(0)
+          }
+          else if (this.refreshAfterPoll) {
             void this.poll()
           }
           else {
-            this.pollTimer = setTimeout(() => void this.poll(), this.getPollInterval())
+            this.schedulePoll(this.getPollInterval())
           }
         }
       }
@@ -161,6 +167,10 @@ class InitManager {
     this.nodesStore.initNodes(clients, dashboard.statuses)
     this.lastFullDashboardAt = Date.now()
     this.lastDashboardStatusKeys = new Set(Object.keys(dashboard.statuses))
+  }
+
+  private schedulePoll(delay: number): void {
+    this.pollTimer = setTimeout(() => void this.poll(), delay)
   }
 
   stopPolling(): void {

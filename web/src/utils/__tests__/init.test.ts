@@ -268,6 +268,38 @@ describe('dashboard polling', () => {
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['idle', 'polling'])('cancels the post-auth refresh when logout tears down the manager while %s', async (phase) => {
+    await initApp()
+    const pending = deferred<object>()
+    if (phase === 'polling') {
+      mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    }
+    mocks.getDashboard.mockClear()
+    mocks.getNodesLatestStatus.mockClear()
+    auth.loggedIn = false
+    auth.epoch += 1
+    pending.resolve({})
+    // AdminView resumes after awaiting auth.logout() and destroys the manager.
+    await Promise.resolve()
+    destroyInitManager()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.getDashboard).not.toHaveBeenCalled()
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+  })
+
+  it('refreshes once on the next timer when the new session keeps the dashboard', async () => {
+    await initApp()
+    auth.loggedIn = false
+    auth.epoch += 1
+    await Promise.resolve()
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+  })
+
   it.each(['initial', 'full', 'status'])('discards an old administrator %s response before refreshing as guest', async (kind) => {
     const store = useNodesStore()
     const initNodes = vi.spyOn(store, 'initNodes')
