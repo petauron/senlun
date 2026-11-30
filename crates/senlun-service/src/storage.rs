@@ -21,6 +21,18 @@ mod metrics;
 pub(crate) use metrics::tests::version_six_store;
 pub(crate) mod rollups;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryView {
+    Full,
+    Chart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DashboardView {
+    Full,
+    Emerald,
+}
+
 pub(crate) const SCHEMA_VERSION: i64 = 11;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
 const SNAPSHOT_DUPLICATE_SQL: &str =
@@ -646,12 +658,17 @@ impl Storage {
             let status = statuses.get(&client.id);
             let meta = traffic.take(&client.id, options.as_ref(), clock.now);
             let mut metadata = json!(client);
-            meta.decorate_client(&mut metadata, options.as_ref(), status.map(|(_, ext)| ext));
+            meta.decorate_client(
+                &mut metadata,
+                options.as_ref(),
+                status.map(|(_, ext)| ext),
+                true,
+            );
             routes.decorate(&client.id, &mut metadata);
             unlocks.decorate(&client.id, &mut metadata);
             let value = status.map_or(Value::Null, |(status, ext)| {
                 let mut value = json!(status);
-                meta.decorate_status(&mut value, ext);
+                meta.decorate_status(&mut value, ext, DashboardView::Full);
                 value
             });
             nodes.push(json!({"client":metadata,"status":value}));
@@ -665,6 +682,7 @@ impl Storage {
         offline_after_seconds: u64,
         limit: u32,
         ids: Option<&[String]>,
+        view: DashboardView,
     ) -> Result<serde_json::Map<String, Value>, StorageError> {
         let mut connection = self.connection()?;
         let db = connection.transaction()?;
@@ -688,8 +706,8 @@ impl Storage {
         for (id, options) in page {
             if let Some((status, ext)) = statuses.get(&id) {
                 let meta = traffic.take(&id, options.as_ref(), clock.now);
-                let mut value = status.emerald_value();
-                meta.decorate_status(&mut value, ext);
+                let mut value = status.emerald_value(view);
+                meta.decorate_status(&mut value, ext, view);
                 values.insert(id, value);
             }
         }
@@ -702,8 +720,9 @@ impl Storage {
         offline_after_seconds: u64,
         max_nodes: u32,
         config: &crate::control::DashboardProbeConfig,
+        view: DashboardView,
     ) -> Result<ClientProjection, StorageError> {
-        self.client_projection(offline_after_seconds, max_nodes, config, None, true)
+        self.client_projection(offline_after_seconds, max_nodes, config, None, Some(view))
     }
 
     pub(crate) fn emerald_clients(
@@ -713,7 +732,7 @@ impl Storage {
         config: &crate::control::DashboardProbeConfig,
         ids: Option<&[String]>,
     ) -> Result<ClientProjection, StorageError> {
-        self.client_projection(offline_after_seconds, limit, config, ids, false)
+        self.client_projection(offline_after_seconds, limit, config, ids, None)
     }
 
     fn client_projection(
@@ -722,26 +741,34 @@ impl Storage {
         limit: u32,
         config: &crate::control::DashboardProbeConfig,
         ids: Option<&[String]>,
-        with_status: bool,
+        status_view: Option<DashboardView>,
     ) -> Result<ClientProjection, StorageError> {
         let mut connection = self.connection()?;
         let db = connection.transaction()?;
         let page = query_page(&db, 0, limit, ids, PageView::Clients, client_row)?;
+        let view = status_view.unwrap_or(DashboardView::Full);
         let mut projection = ClientProjection::default();
-        if page.is_empty() {
+        if page.is_empty() && view == DashboardView::Full {
             return Ok(projection);
         }
         let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        if view == DashboardView::Emerald {
+            projection.probe_window = Some(config.window(clock.now));
+        }
+        if page.is_empty() {
+            return Ok(projection);
+        }
         projection.scores_enabled = clock.scores_enabled;
         let nodes = || page.iter().map(|(client, _)| client.id.as_str());
         let keys = json!(nodes().collect::<Vec<_>>()).to_string();
-        let statuses = if with_status {
+        let statuses = if status_view.is_some() {
             query_latest_statuses(&db, &keys, &clock)?
         } else {
             HashMap::new()
         };
         let tasks = crate::control::dashboard_probe_tasks(&db)?;
-        let mut probes = crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now, config)?;
+        let mut probes =
+            crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now, config, view)?;
         let mut peers =
             crate::peer_latency::load_directory(&db, clock.now, clock.offline_ms, Some(&keys))?;
         for (client, options) in &page {
@@ -780,7 +807,7 @@ impl Storage {
             let status = statuses.get(id);
             let meta = traffic.take(id, options.as_ref(), clock.now);
             let mut value = client.emerald_value();
-            let ext = if with_status {
+            let ext = if status_view.is_some() {
                 None
             } else {
                 rollups::latest_extensions(&db, id)?
@@ -789,12 +816,13 @@ impl Storage {
                 &mut value,
                 options.as_ref(),
                 status.map(|(_, ext)| ext).or(ext.as_ref()),
+                view == DashboardView::Full || status.is_none(),
             );
             routes.decorate(id, &mut value);
             unlocks.decorate(id, &mut value);
             if let Some((status, ext)) = status {
-                let mut value = status.emerald_value();
-                meta.decorate_status(&mut value, ext);
+                let mut value = status.emerald_value(view);
+                meta.decorate_status(&mut value, ext, view);
                 projection.statuses.insert(id.clone(), value);
             }
             value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
@@ -818,6 +846,7 @@ impl Storage {
         hours: u32,
         limit: u32,
         now_ms: u64,
+        view: HistoryView,
     ) -> Result<HistorySeries, StorageError> {
         let requested_start = now_ms.saturating_sub(u64::from(hours) * 60 * 60 * 1_000);
         let requested_end = now_ms;
@@ -825,7 +854,14 @@ impl Storage {
         if !crate::control::visible(&connection, node_id)? {
             return Err(StorageError::NotFound);
         }
-        rollups::history(&connection, node_id, requested_start, requested_end, limit)
+        rollups::history(
+            &connection,
+            node_id,
+            requested_start,
+            requested_end,
+            limit,
+            view,
+        )
     }
 }
 
@@ -927,6 +963,7 @@ fn insert_snapshot(
 
 #[derive(Default)]
 pub(crate) struct ClientProjection {
+    probe_window: Option<(u64, u64)>,
     pub clients: serde_json::Map<String, Value>,
     pub statuses: serde_json::Map<String, Value>,
     pub addresses: HashMap<String, [String; 2]>,
@@ -935,10 +972,17 @@ pub(crate) struct ClientProjection {
 
 impl ClientProjection {
     pub(crate) fn dashboard(self) -> Value {
-        Value::Object(serde_json::Map::from_iter([
+        let mut result = serde_json::Map::from_iter([
             ("clients".into(), Value::Object(self.clients)),
             ("statuses".into(), Value::Object(self.statuses)),
-        ]))
+        ]);
+        if let Some((start, width)) = self.probe_window {
+            result.insert(
+                "probe_window".into(),
+                json!({ "start": start, "width": width }),
+            );
+        }
+        Value::Object(result)
     }
 }
 
@@ -1156,13 +1200,11 @@ fn query_latest_statuses(
 }
 
 fn history_row(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let received_at = from_i64(row.get(1)?);
-    let collected_at = from_i64(row.get(2)?);
+    history_row_for_view(row, HistoryView::Full)
+}
+
+fn history_row_for_view(row: &Row<'_>, view: HistoryView) -> rusqlite::Result<Value> {
     let mut value = json!({
-        "client": row.get::<_, String>(0)?,
-        "time": format_timestamp(received_at),
-        "collected_time": format_timestamp(collected_at),
-        "clock_skew_ms": signed_difference(received_at, collected_at),
         "cpu": row.get::<_, f64>(3)?,
         "gpu": Value::Null,
         "ram": from_i64(row.get(4)?),
@@ -1170,8 +1212,6 @@ fn history_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "swap": from_i64(row.get(6)?),
         "swap_total": from_i64(row.get(7)?),
         "load": row.get::<_, f64>(8)?,
-        "load5": row.get::<_, f64>(9)?,
-        "load15": row.get::<_, f64>(10)?,
         "temp": Value::Null,
         "disk": from_i64(row.get(11)?),
         "disk_total": from_i64(row.get(12)?),
@@ -1187,9 +1227,20 @@ fn history_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     let data: Value = serde_json::from_str(&raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    crate::control::apply_extensions(&data, &mut value);
-    value["extensions"] = data;
-    value["uptime"] = json!(from_i64(row.get(19)?));
+    let full = view == HistoryView::Full;
+    crate::control::apply_extensions(&data, &mut value, full);
+    if full {
+        let received_at = from_i64(row.get(1)?);
+        value["time"] = json!(format_timestamp(received_at));
+        let collected_at = from_i64(row.get(2)?);
+        value["client"] = json!(row.get::<_, String>(0)?);
+        value["collected_time"] = json!(format_timestamp(collected_at));
+        value["clock_skew_ms"] = json!(signed_difference(received_at, collected_at));
+        value["load5"] = json!(row.get::<_, f64>(9)?);
+        value["load15"] = json!(row.get::<_, f64>(10)?);
+        value["extensions"] = data;
+        value["uptime"] = json!(from_i64(row.get(19)?));
+    }
     Ok(value)
 }
 
@@ -1677,24 +1728,18 @@ pub(crate) struct DashboardStatus {
 }
 
 impl DashboardStatus {
-    fn emerald_value(&self) -> Value {
-        json!({
-            "client": self.node_id,
+    fn emerald_value(&self, view: DashboardView) -> Value {
+        let mut value = json!({
             "time": format_timestamp(self.received_at_ms),
-            "collected_time": format_timestamp(self.collected_at_ms),
-            "clock_skew_ms": signed_difference(self.received_at_ms, self.collected_at_ms),
             "cpu": self.cpu_usage_percent,
             "gpu": Value::Null,
             "ram": self.memory_used_bytes,
-            "ram_total": self.memory_total_bytes,
             "swap": self.swap_used_bytes,
-            "swap_total": self.swap_total_bytes,
             "load": self.load_one,
             "load5": self.load_five,
             "load15": self.load_fifteen,
             "temp": Value::Null,
             "disk": self.disk_used_bytes,
-            "disk_total": self.disk_total_bytes,
             "net_in": self.network_receive_bytes_per_second,
             "net_out": self.network_transmit_bytes_per_second,
             "net_total_up": self.network_total_transmitted_bytes,
@@ -1704,7 +1749,17 @@ impl DashboardStatus {
             "connections_udp": Value::Null,
             "online": self.online,
             "uptime": self.uptime_seconds
-        })
+        });
+        if view == DashboardView::Full {
+            value["client"] = json!(self.node_id);
+            value["collected_time"] = json!(format_timestamp(self.collected_at_ms));
+            let skew = signed_difference(self.received_at_ms, self.collected_at_ms);
+            value["clock_skew_ms"] = json!(skew);
+            value["ram_total"] = json!(self.memory_total_bytes);
+            value["swap_total"] = json!(self.swap_total_bytes);
+            value["disk_total"] = json!(self.disk_total_bytes);
+        }
+        value
     }
 }
 
@@ -1898,7 +1953,12 @@ mod tests {
             assert_eq!(nodes[0]["client"]["id"], credentials.node_id);
             assert_eq!(nodes[0]["client"]["region"], region);
             let dashboard = storage
-                .emerald_dashboard(90, 10, &crate::control::DashboardProbeConfig::default())
+                .emerald_dashboard(
+                    90,
+                    10,
+                    &crate::control::DashboardProbeConfig::default(),
+                    DashboardView::Full,
+                )
                 .unwrap()
                 .dashboard();
             assert_eq!(dashboard["clients"][&credentials.node_id]["region"], region);
@@ -2070,7 +2130,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             storage
-                .history(&original.node_id, 1, 10, 72_000)
+                .history(&original.node_id, 1, 10, 72_000, HistoryView::Full)
                 .unwrap()
                 .records
                 .len(),
@@ -2155,7 +2215,7 @@ mod tests {
             .unwrap();
 
         let series = storage
-            .history(&credentials.node_id, 1, 10, 30_000)
+            .history(&credentials.node_id, 1, 10, 30_000, HistoryView::Full)
             .unwrap();
         assert_eq!(series.records.len(), 2);
         assert_eq!(series.records[0]["time"], json!(format_timestamp(20_000)));
@@ -2292,7 +2352,7 @@ mod tests {
                 .unwrap();
         }
         let series = storage
-            .history(&credentials.node_id, 1, 5, 200_000)
+            .history(&credentials.node_id, 1, 5, 200_000, HistoryView::Full)
             .unwrap();
         assert!(series.coverage.downsampled);
         assert_eq!(series.coverage.source_points, 20);

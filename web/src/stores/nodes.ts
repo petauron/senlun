@@ -226,7 +226,7 @@ const useNodesStore = defineStore('nodes', () => {
       disk: status.disk,
       net_in: status.net_in,
       net_out: status.net_out,
-      selected_traffic: status.selected_traffic,
+      selected_traffic: status.selected_traffic ?? node.selected_traffic,
       net_total_up: status.net_total_up,
       net_total_down: status.net_total_down,
       process: status.process,

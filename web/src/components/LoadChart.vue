@@ -200,7 +200,7 @@ function clearChartTooltips() {
 
 function statusToRecordFormat(records: StatusRecord[]): RecordFormat[] {
   return records.map(r => ({
-    client: r.client,
+    client: r.client ?? props.uuid,
     time: r.time,
     cpu: r.cpu ?? null,
     gpu: r.gpu ?? null,
