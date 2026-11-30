@@ -142,8 +142,11 @@ pub(crate) fn history(
     snapshots(db, hot_args, cold_args, |summary| {
         let first = summary.first_received;
         let last = summary.last_received;
-        coverage.actual_start_unix_ms =
-            Some(coverage.actual_start_unix_ms.map_or(first, |v| v.min(first)));
+        coverage.actual_start_unix_ms = Some(
+            coverage
+                .actual_start_unix_ms
+                .map_or(first, |v| v.min(first)),
+        );
         coverage.actual_end_unix_ms =
             Some(coverage.actual_end_unix_ms.map_or(last, |v| v.max(last)));
         let key = if limit == 1 {
