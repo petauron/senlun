@@ -133,6 +133,32 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
 }
 
 #[test]
+fn mixed_snapshot_bucket_matches_write_summary_in_both_time_orders() {
+    for hot_offset in [1000, 5000] {
+        let (_dir, storage, node) = fixture();
+        let db = storage.connection().unwrap();
+        let start = minute();
+        let node = node.node_id.as_str();
+        let cold = add_snapshot(&db, node, start + 3000, 81);
+        flush(&db, start + 4000, true).unwrap();
+        db.execute("DELETE FROM hot.snapshots", []).unwrap();
+        let ids = db
+            .query_row(
+                "SELECT json_array_length(data,'$.recent_ids') FROM metrics.snapshot_minutes",
+                [],
+                |r| read_u64(r, 0),
+            )
+            .unwrap();
+        assert_eq!(ids, 1);
+        let mut expected = add_snapshot(&db, node, start + hot_offset, 22);
+        expected.merge(&cold);
+        let end = start + 6000;
+        let series = history(&db, node, start, end, 1).unwrap();
+        assert_snapshot_series(&series, start, end, MINUTE, &[(&expected, MINUTE)]);
+    }
+}
+
+#[test]
 fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows() {
     let (_dir, storage, node) = fixture();
     let start = minute();
@@ -322,6 +348,95 @@ fn probe(task: &str, now: u64, latency: Option<f64>) -> ProbeResult {
         success: latency.is_some(),
         error: latency.is_none().then(|| "timeout".into()),
     }
+}
+
+#[test]
+fn empty_probe_history_needs_no_tables() {
+    let db = Connection::open_in_memory().unwrap();
+    let query = |chart| probe_history(&db, "unused", &[], 1, 1000, chart).unwrap();
+    assert_eq!(query(false), json!({"records":[], "summary":[]}));
+    assert_eq!(
+        query(true),
+        json!({"tasks":[], "records":[], "summary":[], "chart":[],
+            "chart_source_points":0, "chart_bucket_ms":2, "history_resolution_ms":0,
+            "range_start_unix_ms":1, "range_end_unix_ms":1000})
+    );
+}
+
+#[test]
+fn mixed_probe_history_and_overview_preserve_full_records() {
+    let (_dir, storage, node) = fixture();
+    let node = node.node_id.as_str();
+    let mut tasks = [task(&storage, node), task(&storage, node)];
+    tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    let db = storage.connection().unwrap();
+    let start = minute();
+    let cold = start + 3000;
+    let hot = start + MINUTE;
+    let insert = |at: u64, latency: Option<f64>| {
+        for task in &tasks {
+            let p = probe(&task.id, at, latency);
+            db.execute(
+                "INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,
+                 received_at_ms,latency_ms,success,error) VALUES(?1,?2,?3,?4,?4,?5,?6,?7)",
+                params![node, task.id, p.sample_id, at, latency, p.success, p.error],
+            )
+            .unwrap();
+        }
+    };
+    insert(start, Some(10.0));
+    insert(cold, None);
+    flush(&db, cold, true).unwrap();
+    db.execute("DELETE FROM hot.probe_results", []).unwrap();
+    insert(hot, Some(110.0));
+    for selected in [&tasks[..1], &tasks[..]] {
+        let mut definitions = Vec::new();
+        let mut summaries = Vec::new();
+        let mut chart = Vec::new();
+        let mut records = Vec::new();
+        for task in selected {
+            let id = &task.id;
+            definitions.push(json!({"id":id,"name":task.name,"kind":task.kind,
+                "interval_seconds":task.interval_seconds}));
+            summaries.push(json!({"task_id":id,"samples":3,"loss_percent":100.0/3.0,
+                "avg_latency_ms":60.0,"min_latency_ms":10.0,"max_latency_ms":110.0,
+                "latest_latency_ms":110.0,"p50_latency_ms":60.0,"p95_latency_ms":105.0,
+                "p99_latency_ms":109.0,"p99_p50_ratio":0.98}));
+            for (at, latency, samples, failed) in [(cold, 10.0, 2, 1), (hot, 110.0, 1, 0)] {
+                chart.push(json!({"task_id":id,"received_at_unix_ms":at,"latency_ms":latency,
+                    "samples":samples,"failed_samples":failed}));
+            }
+        }
+        for (at, latency, success, error, samples, failed, resolution) in [
+            (hot, 110.0, true, None, 1, 0, 0),
+            (cold, 10.0, false, Some("timeout"), 2, 1, MINUTE),
+        ] {
+            for task in selected.iter().rev() {
+                records.push(json!({"task_id":task.id,"collected_at_unix_ms":at,
+                    "received_at_unix_ms":at,"latency_ms":latency,"success":success,"error":error,
+                    "samples":samples,"failed_samples":failed,"resolution_ms":resolution,
+                    "aggregated":resolution > 0}));
+            }
+        }
+        let query = |chart| probe_history(&db, node, selected, start, hot, chart).unwrap();
+        assert_eq!(query(false), json!({"records":records,"summary":summaries}));
+        assert_eq!(
+            query(true),
+            json!({"tasks":definitions,"records":records,"summary":summaries,"chart":chart,
+                "chart_source_points":3 * selected.len(),"chart_bucket_ms":MINUTE,
+                "history_resolution_ms":MINUTE,"range_start_unix_ms":start,"range_end_unix_ms":hot})
+        );
+    }
+    let id = &tasks[0].id;
+    assert_eq!(
+        probe_overview(&db, Some(id), start, hot).unwrap(),
+        [
+            json!({"node_id":node,"task_id":id,"received_at_unix_ms":hot,"latency_ms":110.0,
+                "success":true,"samples":1,"failed_samples":0,"resolution_ms":0}),
+            json!({"node_id":node,"task_id":id,"received_at_unix_ms":cold,"latency_ms":10.0,
+                "success":false,"samples":2,"failed_samples":1,"resolution_ms":MINUTE}),
+        ]
+    );
 }
 
 #[test]

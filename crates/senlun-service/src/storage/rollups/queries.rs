@@ -1,12 +1,15 @@
 //! Merge exact hot rows with persisted minutes without counting both copies.
-use super::{MINUTE, ProbeMinute, SNAPSHOT_COLUMNS, SnapshotMinute, decode, read_u64};
+use super::{
+    MINUTE, ReadProbeMinute, ReadSnapshotMinute, SNAPSHOT_COLUMNS, SnapshotMinute, decode, read_u64,
+};
 use crate::{
     control::{ProbeDefinition, visible},
     storage::{HistoryCoverage, HistorySeries, StorageError, history_row, to_i64},
 };
 use rusqlite::{Connection, params};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 // A persisted minute is replaced by exact hot rows only while ALL its
 // persisted samples remain in memory. After eviction or restart, use its
@@ -64,22 +67,30 @@ pub(super) fn snapshot_sql() -> (String, String) {
     (hot, cold)
 }
 
+fn decode_minute<T: DeserializeOwned>(row: &rusqlite::Row<'_>) -> Result<T, StorageError> {
+    let data = row
+        .get_ref(0)?
+        .as_str()
+        .map_err(|_| StorageError::InvalidInput("invalid persisted minute text"))?;
+    decode(data)
+}
+
 fn snapshots(
     db: &Connection,
     hot_args: &[&dyn rusqlite::ToSql],
     cold_args: &[&dyn rusqlite::ToSql],
-    mut visit: impl FnMut(SnapshotMinute),
+    mut visit: impl FnMut(ReadSnapshotMinute),
 ) -> Result<(), StorageError> {
     let (hot, cold) = snapshot_sql();
-    let mut statement = db.prepare(&hot)?;
+    let mut statement = db.prepare_cached(&hot)?;
     let mut rows = statement.query(hot_args)?;
     while let Some(row) = rows.next()? {
-        visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?));
+        visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?).into());
     }
-    let mut statement = db.prepare(&cold)?;
+    let mut statement = db.prepare_cached(&cold)?;
     let mut rows = statement.query(cold_args)?;
     while let Some(row) = rows.next()? {
-        visit(decode(&row.get::<_, String>(0)?)?);
+        visit(decode_minute(row)?);
     }
     Ok(())
 }
@@ -104,8 +115,10 @@ pub(crate) fn history(
         min_hot_bucket
     ];
     let (hot, cold) = snapshot_count_sql();
-    let hot_count = db.query_row(&hot, hot_args, |r| read_u64(r, 0))?;
-    let (cold_samples, cold_rows) = db.query_row(&cold, cold_args, |r| {
+    let hot_count = db
+        .prepare_cached(&hot)?
+        .query_row(hot_args, |r| read_u64(r, 0))?;
+    let (cold_samples, cold_rows) = db.prepare_cached(&cold)?.query_row(cold_args, |r| {
         let samples = read_u64(r, 0)?;
         Ok((samples, read_u64(r, 1)?))
     })?;
@@ -138,7 +151,7 @@ pub(crate) fn history(
     } else {
         1
     };
-    let mut groups = BTreeMap::<u64, SnapshotMinute>::new();
+    let mut groups = BTreeMap::<u64, ReadSnapshotMinute>::new();
     snapshots(db, hot_args, cold_args, |summary| {
         let first = summary.first_received;
         let last = summary.last_received;
@@ -154,19 +167,35 @@ pub(crate) fn history(
         } else {
             summary.last_received / width * width
         };
-        groups
-            .entry(key)
-            .and_modify(|v| v.merge(&summary))
-            .or_insert(summary);
+        match groups.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(summary);
+            }
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().merge_owned(summary);
+            }
+        }
     })?;
+    Ok(history_series(groups, coverage, resolution, width))
+}
+
+fn history_series(
+    groups: BTreeMap<u64, ReadSnapshotMinute>,
+    mut coverage: HistoryCoverage,
+    resolution: u64,
+    width: u64,
+) -> HistorySeries {
     let records: Vec<_> = groups
         .into_values()
-        .map(|v| v.record(resolution.max(if v.samples > 1 { width } else { 0 })))
+        .map(|minute| {
+            let resolution = resolution.max(if minute.samples > 1 { width } else { 0 });
+            minute.into_record(resolution)
+        })
         .collect();
     coverage.returned_points = records.len();
-    coverage.downsampled = resolution > 0 || source > records.len() as u64;
+    coverage.downsampled = resolution > 0 || coverage.source_points > records.len() as u64;
     coverage.bucket_ms = if coverage.downsampled { width } else { 0 };
-    Ok(HistorySeries { records, coverage })
+    HistorySeries { records, coverage }
 }
 
 pub(super) fn probe_summary_sql(by_node: bool, by_task: bool) -> (String, String) {
@@ -201,15 +230,15 @@ fn probe_summaries<F>(
     mut visit: F,
 ) -> Result<(), StorageError>
 where
-    F: FnMut(ProbeMinute, u64) -> Result<(), StorageError>,
+    F: FnMut(ReadProbeMinute, u64) -> Result<(), StorageError>,
 {
     let (hot, cold) = probe_summary_sql(node.is_some(), task.is_some());
-    let mut statement = db.prepare(&hot)?;
+    let mut statement = db.prepare_cached(&hot)?;
     let mut rows = statement.query(params![node, task, to_i64(start)?, to_i64(end)?])?;
     while let Some(row) = rows.next()? {
-        visit(ProbeMinute::from_row(row)?, 0)?;
+        visit(ReadProbeMinute::from_row(row)?, 0)?;
     }
-    let mut statement = db.prepare(&cold)?;
+    let mut statement = db.prepare_cached(&cold)?;
     let mut rows = statement.query(params![
         node,
         task,
@@ -218,7 +247,7 @@ where
         min_hot_bucket
     ])?;
     while let Some(row) = rows.next()? {
-        visit(decode(&row.get::<_, String>(0)?)?, MINUTE)?;
+        visit(decode_minute(row)?, MINUTE)?;
     }
     Ok(())
 }
@@ -322,7 +351,7 @@ impl ProbeTotals {
         self.last = self.last.max(other.last);
     }
 
-    pub(crate) fn add(&mut self, p: &ProbeMinute) {
+    fn add(&mut self, p: &ReadProbeMinute) {
         self.samples += p.samples;
         self.successful += p.successful;
         self.sum += p.latency_sum;
@@ -350,7 +379,7 @@ struct RecentRecord {
 }
 
 impl RecentRecord {
-    fn from_minute(p: ProbeMinute, resolution: u64) -> Self {
+    fn from_minute(p: ReadProbeMinute, resolution: u64) -> Self {
         let (latency, success) = if resolution > 0 {
             (p.average(), p.samples == p.successful)
         } else {
@@ -382,7 +411,7 @@ struct ProbeStatistics {
     latest_success: Option<(u64, f64)>,
 }
 impl ProbeStatistics {
-    fn add(&mut self, p: &ProbeMinute) {
+    fn add(&mut self, p: &ReadProbeMinute) {
         self.total.add(p);
         if p.last_success
             .is_some_and(|(at, _)| self.latest_success.is_none_or(|(old, _)| at >= old))
@@ -425,7 +454,7 @@ pub(super) fn quantiles(
     if total == 0 {
         return Ok([None; 5]);
     }
-    let mut statement = db.prepare(&quantiles_sql())?;
+    let mut statement = db.prepare_cached(&quantiles_sql())?;
     let mut rows = statement.query(params![
         node,
         task,
@@ -485,9 +514,7 @@ fn chart_resolution(
     end: u64,
     min_bucket: Option<i64>,
 ) -> Result<(u64, bool), StorageError> {
-    let points_per_task = 1000_usize.min(12000 / ids.len().max(1));
-    let persisted: bool = db.query_row(
-        &persisted_probe_sql(),
+    let persisted: bool = db.prepare_cached(&persisted_probe_sql())?.query_row(
         params![
             node,
             to_i64(start / MINUTE * MINUTE)?,
@@ -497,17 +524,21 @@ fn chart_resolution(
         ],
         |r| r.get(0),
     )?;
+    Ok((chart_bucket_ms(ids.len(), start, end, persisted), persisted))
+}
+
+fn chart_bucket_ms(tasks: usize, start: u64, end: u64, persisted: bool) -> u64 {
+    let points_per_task = 1000_usize.min(12000 / tasks.max(1));
     let width = end
         .saturating_sub(start)
         .saturating_add(1)
         .div_ceil(points_per_task.saturating_sub(1).max(1) as u64)
         .max(1);
-    let width = if persisted {
+    if persisted {
         width.div_ceil(MINUTE) * MINUTE
     } else {
         width
-    };
-    Ok((width, persisted))
+    }
 }
 
 pub(crate) fn probe_history(
@@ -518,6 +549,15 @@ pub(crate) fn probe_history(
     end: u64,
     include_chart: bool,
 ) -> Result<Value, StorageError> {
+    if tasks.is_empty() {
+        return Ok(if include_chart {
+            json!({"tasks":[], "records":[], "chart":[], "summary":[], "chart_source_points":0,
+                "chart_bucket_ms":chart_bucket_ms(0, start, end, false), "history_resolution_ms":0,
+                "range_start_unix_ms":start, "range_end_unix_ms":end})
+        } else {
+            json!({"records":[], "summary":[]})
+        });
+    }
     let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
     let min_bucket = probe_hot_bucket(db)?;
     let resolution_for_chart = if include_chart {
@@ -609,7 +649,7 @@ pub(crate) fn probe_overview(
     let mut records = BTreeMap::new();
     let mut visibility = BTreeMap::new();
     let mut ordinal = 0_u64;
-    let visit = |p: ProbeMinute, resolution: u64| {
+    let visit = |p: ReadProbeMinute, resolution: u64| {
         let allowed = if let Some(v) = visibility.get(&p.node) {
             *v
         } else {
