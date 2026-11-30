@@ -4,6 +4,21 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.8.2](https://github.com/petauron/senlun/compare/v0.8.1...v0.8.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **web:** restore Emerald probe tooltip behavior ([#384](https://github.com/petauron/senlun/issues/384)) ([5fccac7](https://github.com/petauron/senlun/commit/5fccac7e54ac6f73e24d9f9016d0abc70b8eaa85)), closes [#373](https://github.com/petauron/senlun/issues/373)
+
+
+### Performance Improvements
+
+* **service:** fix hot-table index selection and short-circuit cold history coverage ([#387](https://github.com/petauron/senlun/issues/387)) ([5145a1b](https://github.com/petauron/senlun/commit/5145a1b294a91b843fdd997c7a4bee0e2eb9acda)), closes [#386](https://github.com/petauron/senlun/issues/386)
+* **service:** skip unused chart and eager record JSON in compatible ping history ([#389](https://github.com/petauron/senlun/issues/389)) ([9235fe6](https://github.com/petauron/senlun/commit/9235fe6c53e4cb0433b065797b8a4509fa5688ca)), closes [#386](https://github.com/petauron/senlun/issues/386)
+* **service:** use scalar first pass in snapshot history queries ([#390](https://github.com/petauron/senlun/issues/390)) ([597e8a1](https://github.com/petauron/senlun/commit/597e8a153c988f374c0b3226cfa4c2e1fb3612fb)), closes [#386](https://github.com/petauron/senlun/issues/386)
+* **web:** split Emerald dashboard polling into fast status and slow full refreshes ([#388](https://github.com/petauron/senlun/issues/388)) ([9f31a71](https://github.com/petauron/senlun/commit/9f31a71c35601cbd0f663750a5282b01dd1e6495)), closes [#386](https://github.com/petauron/senlun/issues/386)
+
 ## [0.8.1](https://github.com/petauron/senlun/compare/v0.8.0...v0.8.1) (2026-11-30)
 
 
