@@ -14,18 +14,13 @@ use reqwest::{
     tls,
 };
 use senlun_protocol::{
-    GoogleUnlockStatus, IP_UNLOCK_LEASE_MS, IP_UNLOCK_SCHEMA_VERSION, IpUnlockClaim,
-    IpUnlockOutcome, IpUnlockReport, IpUnlockTask, UnlockServiceStatus,
+    GoogleUnlockStatus, IP_UNLOCK_LEASE_MS, IpUnlockOutcome, IpUnlockReport, IpUnlockTask,
+    UnlockServiceStatus,
 };
 use serde_json::Value;
-use tokio::task::JoinHandle;
 
-use crate::task_lease::{
-    ClaimValidation, ResultDelivery, TaskLease, post_result, validate_claimed_task,
-};
+use crate::task_lease::{ClaimValidation, TaskLease, validate_claimed_task};
 
-const POLL: Duration = Duration::from_secs(15);
-const MAX_CONTROL_RESPONSE: usize = 16 * 1024;
 const MAX_SMALL_BODY: usize = 32 * 1024;
 const MAX_REDDIT_BODY: usize = 512 * 1024;
 const MAX_HTML_BODY: usize = 2 * 1024 * 1024;
@@ -57,106 +52,34 @@ const CHATGPT_UNSUPPORTED_REGIONS: &[&str] = &[
     "AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY", "VE",
 ];
 
-pub struct UnlockRunner(JoinHandle<()>);
-
-impl UnlockRunner {
-    #[must_use]
-    pub fn start(client: Client, url: Url, token: String) -> Self {
-        Self(tokio::spawn(run(client, url, token)))
-    }
-}
-
-impl Drop for UnlockRunner {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-async fn run(client: Client, url: Url, token: String) {
-    let Ok(claim_url) = url.join("api/v1/agents/ip-unlock/claim") else {
-        return;
+pub(crate) async fn execute(
+    task: IpUnlockTask,
+    started: Instant,
+) -> Option<(IpUnlockOutcome, Instant)> {
+    let validation = validate_claimed_task(
+        &task.id,
+        task.expires_at_unix_ms,
+        IP_UNLOCK_LEASE_MS,
+        started,
+        Instant::now(),
+    );
+    let (result, deadline) = match validation {
+        ClaimValidation::Ignore => return None,
+        ClaimValidation::InvalidTask { deadline } => (Err("invalid_task"), deadline),
+        ClaimValidation::Ready(lease) => (collect(&task, lease).await, lease.deadline),
     };
-    let Ok(result_url) = url.join("api/v1/agents/ip-unlock/result") else {
-        return;
+    let (report, error) = match result {
+        Ok(report) => (Some(report), None),
+        Err(error) => (None, Some(error.to_owned())),
     };
-    let mut pending: Option<(IpUnlockOutcome, Instant)> = None;
-    loop {
-        if let Some((outcome, deadline)) = &pending {
-            match post_result(&client, &result_url, &token, outcome, *deadline).await {
-                ResultDelivery::Unauthorized => return,
-                ResultDelivery::Done => pending = None,
-                ResultDelivery::Retry => {}
-            }
-        }
-        if pending.is_none() {
-            let claim = IpUnlockClaim {
-                schema_version: IP_UNLOCK_SCHEMA_VERSION,
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                available: true,
-            };
-            let claim_started = Instant::now();
-            if let Ok(mut response) = client
-                .post(claim_url.clone())
-                .bearer_auth(&token)
-                .json(&claim)
-                .send()
-                .await
-            {
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    return;
-                }
-                if response.status().is_success() {
-                    let mut bytes = Vec::new();
-                    while let Ok(Some(chunk)) = response.chunk().await {
-                        if bytes.len().saturating_add(chunk.len()) > MAX_CONTROL_RESPONSE {
-                            bytes.clear();
-                            break;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    let task: Option<IpUnlockTask> = serde_json::from_slice(&bytes).ok().flatten();
-                    if let Some(task) = task {
-                        let claim_received = Instant::now();
-                        match validate_claimed_task(
-                            &task.id,
-                            task.expires_at_unix_ms,
-                            IP_UNLOCK_LEASE_MS,
-                            claim_started,
-                            claim_received,
-                        ) {
-                            ClaimValidation::Ignore => {}
-                            ClaimValidation::InvalidTask { deadline } => {
-                                pending = Some((
-                                    IpUnlockOutcome {
-                                        id: task.id,
-                                        report: None,
-                                        error: Some("invalid_task".to_owned()),
-                                    },
-                                    deadline,
-                                ));
-                                continue;
-                            }
-                            ClaimValidation::Ready(lease) => {
-                                let result = collect(&task, lease).await;
-                                if Instant::now() < lease.deadline {
-                                    pending = Some((
-                                        IpUnlockOutcome {
-                                            id: task.id,
-                                            report: result.as_ref().ok().cloned(),
-                                            error: result.err().map(str::to_owned),
-                                        },
-                                        lease.deadline,
-                                    ));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        tokio::time::sleep(POLL).await;
-    }
+    Some((
+        IpUnlockOutcome {
+            id: task.id,
+            report,
+            error,
+        },
+        deadline,
+    ))
 }
 
 fn target_client_builder(family: u8) -> Result<reqwest::ClientBuilder, &'static str> {

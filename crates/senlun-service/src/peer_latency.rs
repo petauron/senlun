@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     ops::Bound::{Excluded, Unbounded},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -126,6 +127,20 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), StorageError> {
          CREATE INDEX peer_cache.peer_latencies_ready ON peer_latencies(source_id,issued_at_ms)
              WHERE status='ready';",
     )?;
+    // TEMP triggers see every write through this Storage connection (including
+    // raw SQL), and their generation update rolls back with the caller.
+    db.execute_batch(
+        "CREATE TEMP TABLE peer_generation(value INTEGER NOT NULL);
+         INSERT INTO peer_generation VALUES(0);",
+    )?;
+    for table in ["nodes", "node_options"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER peer_{table}_{event} AFTER {event} ON main.{table}
+                 BEGIN UPDATE peer_generation SET value=value+1; END;"
+            ))?;
+        }
+    }
     Ok(())
 }
 
@@ -219,7 +234,8 @@ impl PeerNode {
     }
 }
 
-pub(crate) fn directory(
+#[cfg(test)]
+fn directory(
     db: &Connection,
     now: u64,
     offline: u64,
@@ -277,7 +293,84 @@ pub(crate) fn load_directory(
     Ok(peers)
 }
 
+struct StaticPeerNode {
+    name: String,
+    target: Option<PeerProbeTarget>,
+}
+
+pub(crate) struct CachedDirectory {
+    stamp: (i64, i64),
+    loaded: Instant,
+    nodes: BTreeMap<String, StaticPeerNode>,
+}
+
 impl Storage {
+    // Call inside the reader's transaction so authentication, the generation,
+    // directory and heartbeat rows all describe the same database snapshot.
+    fn current_peers(
+        &self,
+        db: &Connection,
+        now: u64,
+        offline: u64,
+    ) -> Result<PeerDirectory, StorageError> {
+        let offline_ms = effective_offline_ms(db, offline.saturating_mul(1_000))?;
+        let generation = db.query_row("SELECT value FROM temp.peer_generation", [], |r| r.get(0))?;
+        let external = db.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+        let stamp = (generation, external);
+        let mut cache = self
+            .peer_directory
+            .lock()
+            .map_err(|_| StorageError::Database(rusqlite::Error::InvalidQuery))?;
+        if let Some(entry) = cache.as_ref()
+            && entry.stamp == stamp
+            && entry.loaded.elapsed() < Duration::from_secs(15)
+        {
+            let mut peers: PeerDirectory = entry
+                .nodes
+                .iter()
+                .map(|(id, node)| {
+                    (
+                        id.clone(),
+                        PeerNode {
+                            name: node.name.clone(),
+                            online: false,
+                            target: node.target.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let mut query = db.prepare_cached("SELECT node_id,last_seen_at_ms FROM node_state")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                if let Some(peer) = peers.get_mut(&id) {
+                    peer.online = now.saturating_sub(unsigned(row.get(1)?)) <= offline_ms;
+                }
+            }
+            return Ok(peers);
+        }
+        let peers = load_directory(db, now, offline_ms, None)?;
+        // Enrollment enforces max_nodes. Also cap retained entries for databases
+        // populated outside the Service, without truncating their live directory.
+        *cache = (peers.len() <= 1_000).then(|| CachedDirectory {
+            stamp,
+            loaded: Instant::now(),
+            nodes: peers
+                .iter()
+                .map(|(id, peer)| {
+                    (
+                        id.clone(),
+                        StaticPeerNode {
+                            name: peer.name.clone(),
+                            target: peer.target.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        });
+        Ok(peers)
+    }
+
     fn peer_probe_plan(
         &self,
         token: &str,
@@ -288,10 +381,11 @@ impl Storage {
         if !after.is_empty() && Uuid::parse_str(after).is_err() {
             return Err(StorageError::InvalidInput("invalid peer cursor"));
         }
-        let db = self.connection()?;
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
         let source = authenticated_node(&db, token)?;
         let interval_seconds = read_settings(&db)?.peer_probe_interval();
-        let peers = directory(&db, now, offline)?;
+        let peers = self.current_peers(&db, now, offline)?;
         let mut targets = Vec::new();
         let mut next_after = None;
         if peers.get(&source).is_some_and(|node| node.online) {
@@ -333,7 +427,7 @@ impl Storage {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let source = authenticated_node(&tx, token)?;
-        let peers = directory(&tx, now, offline)?;
+        let peers = self.current_peers(&tx, now, offline)?;
         if !peers.get(&source).is_some_and(|node| node.online) {
             return Ok(());
         }
@@ -395,8 +489,9 @@ impl Storage {
         now: u64,
         offline: u64,
     ) -> Result<Vec<PeerLatency>, StorageError> {
-        let db = self.connection()?;
-        let peers = directory(&db, now, offline)?;
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let peers = self.current_peers(&db, now, offline)?;
         let source = peers.get(id).ok_or(StorageError::NotFound)?;
         let assigned = assigned_targets(&peers, id);
         let samples = samples(&db, id)?;
@@ -639,6 +734,66 @@ mod tests {
         storage
             .ingest(&hash_token(&node.agent_token), &sample(now, 0, 0), now)
             .unwrap();
+    }
+
+    #[test]
+    fn cached_directory_tracks_raw_configuration_writes_and_live_heartbeats() {
+        let (dir, storage, source) = fixture();
+        let now = unix_time_ms().unwrap();
+        let target = enroll(&storage, now);
+        heartbeat(&storage, &source, now);
+        configure(
+            &storage,
+            &target,
+            PeerProbeKind::Tcp,
+            PeerAddressFamily::Ipv4,
+            now,
+        );
+        let plan = || {
+            storage
+                .peer_probe_plan(&source.agent_token, "", now, 60)
+                .unwrap()
+        };
+        let loaded = || {
+            let cache = storage.peer_directory.lock().unwrap();
+            cache.as_ref().unwrap().loaded
+        };
+        let original = plan().targets.pop().unwrap();
+        let first = loaded();
+        report_sample(&storage, &source, original.clone(), now, now, Some(1.0));
+        assert_eq!(loaded(), first);
+
+        let update = "UPDATE node_options SET data=json_set(data,'$.ipv4','8.8.8.8')
+                      WHERE node_id=?1";
+        let other = Connection::open(dir.path().join("senlun.db")).unwrap();
+        other.execute(update, [&target.node_id]).unwrap();
+        assert_eq!(plan().targets[0].address.to_string(), "8.8.8.8");
+        report_sample(&storage, &source, original, now + 1, now + 1, Some(5.0));
+        let rows = storage.peer_latencies(&source.node_id, now + 1, 60).unwrap();
+        assert!(rows[0].latency_ms.is_none());
+
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE node_state SET last_seen_at_ms=0 WHERE node_id=?1",
+                [&target.node_id],
+            )
+            .unwrap();
+        let before = loaded();
+        assert!(plan().targets.is_empty());
+        assert_eq!(loaded(), before);
+        heartbeat(&storage, &target, now + 3000);
+        assert_eq!(plan().targets.len(), 1);
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE node_options SET data=json_set(data,'$.hidden',1) WHERE node_id=?1",
+                [&target.node_id],
+            )
+            .unwrap();
+        assert!(plan().targets.is_empty());
     }
 
     #[test]

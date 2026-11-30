@@ -295,21 +295,37 @@ impl Storage {
         self.route_status(node, now)
     }
 
-    fn claim_route_check(
-        &self,
-        token: &str,
-        input: &ReturnRouteClaim,
-        now: u64,
-    ) -> Result<Option<ReturnRouteTask>, StorageError> {
+    pub(crate) fn validate_route_claim(input: &ReturnRouteClaim) -> Result<(), StorageError> {
         if input.schema_version != RETURN_ROUTE_SCHEMA_VERSION
             || input.agent_version.is_empty()
             || input.agent_version.len() > 64
         {
             return Err(StorageError::InvalidInput("invalid route collector"));
         }
+        Ok(())
+    }
+
+    fn claim_route_check(
+        &self,
+        token: &str,
+        input: &ReturnRouteClaim,
+        now: u64,
+    ) -> Result<Option<ReturnRouteTask>, StorageError> {
+        Self::validate_route_claim(input)?;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let node = crate::control::authenticated_node(&tx, token)?;
+        let task = Self::claim_route_tx(&tx, &node, input, now)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub(crate) fn claim_route_tx(
+        tx: &Connection,
+        node: &str,
+        input: &ReturnRouteClaim,
+        now: u64,
+    ) -> Result<Option<ReturnRouteTask>, StorageError> {
         tx.execute("INSERT INTO return_route_collectors(node_id,agent_version,available) VALUES(?1,?2,?3) ON CONFLICT(node_id) DO UPDATE SET agent_version=excluded.agent_version,available=excluded.available WHERE agent_version<>excluded.agent_version OR available<>excluded.available",params![node,input.agent_version,input.available])?;
         let active: u32 = tx.query_row(
             "SELECT count(*) FROM return_route_checks WHERE state='running' AND expires_at_ms>?1",
@@ -338,7 +354,6 @@ impl Storage {
         if let Some(task) = &task {
             tx.execute("UPDATE return_route_checks SET state='running',started_at_ms=?2,expires_at_ms=?3 WHERE id=?1",params![task.id,integer(now),integer(task.expires_at_unix_ms)])?;
         }
-        tx.commit()?;
         Ok(task)
     }
 

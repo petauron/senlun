@@ -8,6 +8,7 @@ mod region;
 mod return_routes;
 mod system_command;
 mod task_lease;
+mod tasks;
 
 use std::{
     collections::HashSet,
@@ -426,12 +427,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         credentials.agent_token.clone(),
         config.interval,
     )?;
-    let _routes = return_routes::RouteRunner::start(
-        client.clone(),
-        config.service_url.clone(),
-        credentials.agent_token.clone(),
-    );
-    let _unlocks = ip_unlock::UnlockRunner::start(
+    let _tasks = tasks::TaskRunner::start(
         client.clone(),
         config.service_url.clone(),
         credentials.agent_token.clone(),
@@ -503,6 +499,7 @@ async fn send_snapshots(
     mut snapshots: watch::Receiver<Option<(u64, SystemSnapshot)>>,
 ) -> Result<(), SnapshotSendError> {
     let mut previous = 0_u64;
+    let mut upload = SnapshotUpload::default();
     while snapshots.changed().await.is_ok() {
         let snapshot = snapshots.borrow_and_update().clone();
         let Some((sequence, snapshot)) = snapshot else {
@@ -516,7 +513,10 @@ async fn send_snapshots(
             );
         }
         previous = sequence;
-        match send_snapshot(&client, &service_url, &agent_token, &snapshot).await {
+        match upload
+            .send(&client, &service_url, &agent_token, &snapshot)
+            .await
+        {
             Ok(()) => tracing::debug!("snapshot accepted"),
             Err(SnapshotSendError::Unauthorized) => return Err(SnapshotSendError::Unauthorized),
             Err(SnapshotSendError::Transient(error)) => {
@@ -625,37 +625,82 @@ fn ensure_credentials_are_private(_path: &Path) -> Result<(), Box<dyn Error + Se
     Err("Senlun Agent credential storage is supported only on Unix platforms".into())
 }
 
+#[derive(Debug)]
 enum SnapshotSendError {
     Unauthorized,
     Transient(Box<dyn Error + Send + Sync>),
 }
 
-async fn send_snapshot(
+#[derive(Default)]
+struct SnapshotUpload {
+    confirmed_host_profile_hash: Option<String>,
+    compact_unavailable: bool,
+}
+
+impl SnapshotUpload {
+    async fn send(
+        &mut self,
+        client: &Client,
+        service_url: &Url,
+        token: &str,
+        snapshot: &SystemSnapshot,
+    ) -> Result<(), SnapshotSendError> {
+        let hash = snapshot.host_profile().map(|profile| profile.hash());
+        if !self.compact_unavailable
+            && let Some(confirmed) = &self.confirmed_host_profile_hash
+            && Some(confirmed) == hash.as_ref()
+        {
+            let compact = snapshot.clone().into_compact(confirmed.clone());
+            let response = post_snapshot(client, service_url, token, "snapshots/compact", &compact)
+                .await?;
+            match response.status() {
+                StatusCode::NOT_FOUND => self.compact_unavailable = true,
+                StatusCode::CONFLICT => {}
+                _ => return self.confirm(response, hash).await,
+            }
+        }
+        self.confirmed_host_profile_hash = None;
+        let response = post_snapshot(client, service_url, token, "snapshots", snapshot).await?;
+        self.confirm(response, hash).await
+    }
+
+    async fn confirm(
+        &mut self,
+        response: reqwest::Response,
+        hash: Option<String>,
+    ) -> Result<(), SnapshotSendError> {
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(SnapshotSendError::Unauthorized);
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|error| SnapshotSendError::Transient(Box::new(error)))?;
+        let ack = read_json_limited::<SnapshotResponse>(response)
+            .await
+            .map_err(SnapshotSendError::Transient)?;
+        self.confirmed_host_profile_hash =
+            hash.filter(|value| ack.accepted && ack.host_profile_hash.as_ref() == Some(value));
+        Ok(())
+    }
+}
+
+async fn post_snapshot(
     client: &Client,
     service_url: &Url,
-    agent_token: &str,
-    snapshot: &SystemSnapshot,
-) -> Result<(), SnapshotSendError> {
+    token: &str,
+    path: &str,
+    payload: &impl Serialize,
+) -> Result<reqwest::Response, SnapshotSendError> {
     let endpoint = service_url
-        .join("api/v1/agents/snapshots")
+        .join(&format!("api/v1/agents/{path}"))
         .map_err(|error| SnapshotSendError::Transient(Box::new(error)))?;
-    let response = client
+    client
         .post(endpoint)
-        .bearer_auth(agent_token)
-        .json(snapshot)
+        .bearer_auth(token)
+        .json(payload)
         .send()
         .await
-        .map_err(|error| SnapshotSendError::Transient(Box::new(error)))?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        return Err(SnapshotSendError::Unauthorized);
-    }
-    let response = response
-        .error_for_status()
-        .map_err(|error| SnapshotSendError::Transient(Box::new(error)))?;
-    read_json_limited::<SnapshotResponse>(response)
-        .await
-        .map_err(SnapshotSendError::Transient)?;
-    Ok(())
+        .map_err(|error| SnapshotSendError::Transient(Box::new(error)))
 }
 
 async fn read_json_limited<T>(
@@ -1005,59 +1050,119 @@ mod tests {
         );
     }
 
+    pub(super) async fn request(stream: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            raw.push(byte[0]);
+            assert!(raw.len() < 16 * 1024);
+        }
+        let headers = String::from_utf8(raw).unwrap();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap();
+        let mut body = vec![0_u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let path = headers.split_ascii_whitespace().nth(1).unwrap().to_owned();
+        (path, serde_json::from_slice(&body).unwrap())
+    }
+
+    pub(super) async fn reply(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        let headers = format!(
+            "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    }
+
+    fn sample(at: u64) -> SystemSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "protocol_version": 2, "sample_id": format!("sample-{at}"), "collected_at_unix_ms": at,
+            "host_name": "test", "agent_version": "test", "operating_system": "Linux",
+            "kernel_version": "test", "architecture": "x86_64", "cpu_name": "test", "cpu_cores": 1,
+            "virtualization": "", "region": "", "group": "", "uptime_seconds": 1,
+            "cpu_usage_percent": 1, "load_one": 0, "load_five": 0, "load_fifteen": 0,
+            "memory_total_bytes": 1, "memory_used_bytes": 1, "swap_total_bytes": 0,
+            "swap_used_bytes": 0,
+            "disk_total_bytes": 1, "disk_used_bytes": 1, "network_receive_bytes_per_second": 0,
+            "network_transmit_bytes_per_second": 0, "network_total_received_bytes": at,
+            "network_total_transmitted_bytes": at
+        })).unwrap()
+    }
+
+    const OLD_ACK: &str = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;
+
+    #[tokio::test]
+    async fn snapshot_negotiation_replays_the_same_sample_and_remembers_404() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let worker = tokio::spawn(async move {
+            let client = Client::new();
+            let mut upload = SnapshotUpload::default();
+            for at in 1..=7 {
+                let mut snapshot = sample(at);
+                if at >= 4 {
+                    snapshot.region = "HK".into();
+                }
+                upload
+                    .send(&client, &url, "token", &snapshot)
+                    .await
+                    .unwrap();
+            }
+        });
+        let full = "/api/v1/agents/snapshots";
+        let compact = "/api/v1/agents/snapshots/compact";
+        for (at, path, status) in [
+            (1, full, 200),
+            (2, full, 200),
+            (3, compact, 409),
+            (3, full, 200),
+            (4, full, 200),
+            (5, compact, 200),
+            (6, compact, 404),
+            (6, full, 200),
+            (7, full, 200),
+        ] {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (actual, body) = request(&mut stream).await;
+            assert_eq!(actual, path);
+            assert_eq!(body["sample_id"], format!("sample-{at}"));
+            assert_eq!(body.get("host_name").is_some(), path == full);
+            let mut ack: serde_json::Value = serde_json::from_str(OLD_ACK).unwrap();
+            if at > 1 && status == 200 {
+                let hash = if path == full {
+                    serde_json::from_value::<SystemSnapshot>(body)
+                        .unwrap()
+                        .host_profile()
+                        .unwrap()
+                        .hash()
+                } else {
+                    body["host_profile_hash"].as_str().unwrap().to_owned()
+                };
+                ack["host_profile_hash"] = hash.into();
+            }
+            reply(&mut stream, status, &ack.to_string()).await;
+        }
+        worker.await.unwrap();
+    }
+
     #[tokio::test]
     async fn slow_snapshot_delivery_keeps_only_the_latest_pending_sample() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_body(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
-            let mut request = Vec::new();
-            let mut byte = [0_u8; 1];
-            while !request.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).await.unwrap();
-                request.push(byte[0]);
-                assert!(request.len() < 16 * 1024);
-            }
-            let headers = String::from_utf8(request).unwrap();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().ok())
-                        .flatten()
-                })
-                .unwrap();
-            let mut body = vec![0_u8; length];
-            stream.read_exact(&mut body).await.unwrap();
-            serde_json::from_slice(&body).unwrap()
-        }
-        async fn reply(stream: &mut tokio::net::TcpStream) {
-            let body = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        }
-        fn sample(at: u64) -> SystemSnapshot {
-            serde_json::from_value(serde_json::json!({
-                "protocol_version": 2, "sample_id": format!("sample-{at}"), "collected_at_unix_ms": at,
-                "host_name": "test", "agent_version": "test", "operating_system": "Linux",
-                "kernel_version": "test", "architecture": "x86_64", "cpu_name": "test", "cpu_cores": 1,
-                "virtualization": "", "region": "", "group": "", "uptime_seconds": 1,
-                "cpu_usage_percent": 1, "load_one": 0, "load_five": 0, "load_fifteen": 0,
-                "memory_total_bytes": 1, "memory_used_bytes": 1, "swap_total_bytes": 0, "swap_used_bytes": 0,
-                "disk_total_bytes": 1, "disk_used_bytes": 1, "network_receive_bytes_per_second": 0,
-                "network_transmit_bytes_per_second": 0, "network_total_received_bytes": at,
-                "network_total_transmitted_bytes": at
-            })).unwrap()
-        }
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let service_url =
             Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -1070,17 +1175,17 @@ mod tests {
         ));
         tx.send_replace(Some((1, sample(1))));
         let (mut first, _) = listener.accept().await.unwrap();
-        assert_eq!(read_body(&mut first).await["collected_at_unix_ms"], 1);
+        assert_eq!(request(&mut first).await.1["collected_at_unix_ms"], 1);
         // While the first response is held back, collection can publish twice.
         tx.send_replace(Some((2, sample(2))));
         tx.send_replace(Some((3, sample(3))));
-        reply(&mut first).await;
+        reply(&mut first, 200, OLD_ACK).await;
         let (mut second, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(read_body(&mut second).await["collected_at_unix_ms"], 3);
-        reply(&mut second).await;
+        assert_eq!(request(&mut second).await.1["collected_at_unix_ms"], 3);
+        reply(&mut second, 200, OLD_ACK).await;
         drop(tx);
         assert!(worker.await.unwrap().is_ok());
     }

@@ -8,20 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, StatusCode, Url};
+use reqwest::Client;
 use senlun_protocol::{
-    CarrierRoute, RETURN_ROUTE_LEASE_MS, RETURN_ROUTE_SCHEMA_VERSION, ReturnRouteClaim,
-    ReturnRouteOutcome, ReturnRouteReport, ReturnRouteTask,
+    CarrierRoute, RETURN_ROUTE_LEASE_MS, ReturnRouteOutcome, ReturnRouteReport, ReturnRouteTask,
 };
-use tokio::{io::AsyncReadExt, process::Command, task::JoinHandle};
+use tokio::{io::AsyncReadExt, process::Command};
 
-use crate::task_lease::{
-    ClaimValidation, ResultDelivery, TaskLease, post_result, validate_claimed_task,
-};
+use crate::task_lease::{ClaimValidation, TaskLease, validate_claimed_task};
 
 const COLLECTOR: &str = include_str!("shanghai-routes.sh");
 const REVISION: &str = "db52fc60523320fc4a34b5c369f28be38df21d13";
-const POLL: Duration = Duration::from_secs(15);
 const AVAILABILITY_REFRESH: Duration = Duration::from_mins(1);
 const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const EGRESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,33 +28,20 @@ const MAX_SCRIPT_TIMEOUT_SECONDS: u64 = 390;
 // Reserve GNU `timeout -k 5s` kill grace plus 1s scheduling margin before outer deadline.
 const SCRIPT_KILL_MARGIN_SECONDS: u64 = 6;
 
-pub struct RouteRunner(JoinHandle<()>);
-impl RouteRunner {
-    #[must_use]
-    pub fn start(client: Client, url: Url, token: String) -> Self {
-        Self(tokio::spawn(run(client, url, token)))
-    }
-}
-impl Drop for RouteRunner {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct AvailabilityCache {
+pub(crate) struct AvailabilityCache {
     checked_at: Option<Instant>,
     available: bool,
 }
 
 impl AvailabilityCache {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             checked_at: None,
             available: false,
         }
     }
 
-    async fn get(&mut self) -> bool {
+    pub(crate) async fn get(&mut self) -> bool {
         if self
             .checked_at
             .is_some_and(|checked_at| checked_at.elapsed() < AVAILABILITY_REFRESH)
@@ -109,93 +92,34 @@ fn available() -> bool {
         })
 }
 
-async fn run(client: Client, url: Url, token: String) {
-    let Ok(claim_url) = url.join("api/v1/agents/return-routes/claim") else {
-        return;
+pub(crate) async fn execute(
+    task: ReturnRouteTask,
+    started: Instant,
+) -> Option<(ReturnRouteOutcome, Instant)> {
+    let validation = validate_claimed_task(
+        &task.id,
+        task.expires_at_unix_ms,
+        RETURN_ROUTE_LEASE_MS,
+        started,
+        Instant::now(),
+    );
+    let (result, deadline) = match validation {
+        ClaimValidation::Ignore => return None,
+        ClaimValidation::InvalidTask { deadline } => (Err("invalid_task"), deadline),
+        ClaimValidation::Ready(lease) => (collect(&task, lease).await, lease.deadline),
     };
-    let Ok(result_url) = url.join("api/v1/agents/return-routes/result") else {
-        return;
+    let (report, error) = match result {
+        Ok(report) => (Some(report), None),
+        Err(error) => (None, Some(error.to_owned())),
     };
-    let mut pending: Option<(ReturnRouteOutcome, Instant)> = None;
-    let mut availability = AvailabilityCache::new();
-    loop {
-        if let Some((outcome, deadline)) = &pending {
-            match post_result(&client, &result_url, &token, outcome, *deadline).await {
-                ResultDelivery::Unauthorized => return,
-                ResultDelivery::Done => pending = None,
-                ResultDelivery::Retry => {}
-            }
-        }
-        if pending.is_none() {
-            let claim = ReturnRouteClaim {
-                schema_version: RETURN_ROUTE_SCHEMA_VERSION,
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                available: availability.get().await,
-            };
-            let claim_started = Instant::now();
-            if let Ok(mut response) = client
-                .post(claim_url.clone())
-                .bearer_auth(&token)
-                .json(&claim)
-                .send()
-                .await
-            {
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    return;
-                }
-                if response.status().is_success() {
-                    let mut bytes = Vec::new();
-                    while let Ok(Some(chunk)) = response.chunk().await {
-                        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
-                            bytes.clear();
-                            break;
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    if let Ok(Some(task)) =
-                        serde_json::from_slice::<Option<ReturnRouteTask>>(&bytes)
-                    {
-                        let claim_received = Instant::now();
-                        match validate_claimed_task(
-                            &task.id,
-                            task.expires_at_unix_ms,
-                            RETURN_ROUTE_LEASE_MS,
-                            claim_started,
-                            claim_received,
-                        ) {
-                            ClaimValidation::Ignore => {}
-                            ClaimValidation::InvalidTask { deadline } => {
-                                pending = Some((
-                                    ReturnRouteOutcome {
-                                        id: task.id,
-                                        report: None,
-                                        error: Some("invalid_task".to_owned()),
-                                    },
-                                    deadline,
-                                ));
-                                continue;
-                            }
-                            ClaimValidation::Ready(lease) => {
-                                let result = collect(&task, lease).await;
-                                if Instant::now() < lease.deadline {
-                                    pending = Some((
-                                        ReturnRouteOutcome {
-                                            id: task.id,
-                                            report: result.as_ref().ok().cloned(),
-                                            error: result.err().map(str::to_owned),
-                                        },
-                                        lease.deadline,
-                                    ));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        tokio::time::sleep(POLL).await;
-    }
+    Some((
+        ReturnRouteOutcome {
+            id: task.id,
+            report,
+            error,
+        },
+        deadline,
+    ))
 }
 
 fn parse_egress_ip(body: &[u8], expected: IpAddr) -> Result<(), &'static str> {

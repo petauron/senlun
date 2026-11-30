@@ -1,5 +1,9 @@
 //! Versioned wire types shared by Senlun Service and Senlun Agent.
 
+mod host_profile;
+mod sha256;
+
+pub use host_profile::{CompactSystemSnapshot, HostProfile};
 use serde::{Deserialize, Serialize};
 
 /// Released enrollment/credentials/snapshot protocol. Optional snapshot metrics
@@ -256,6 +260,26 @@ pub struct SnapshotResponse {
     pub server_time_unix_ms: u64,
     /// Server receive time minus Agent collection time.
     pub clock_skew_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_profile_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_routes: Option<ReturnRouteClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_unlock: Option<IpUnlockClaim>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_route: Option<ReturnRouteTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_unlock: Option<IpUnlockTask>,
 }
 
 pub const PEER_PROBE_SCHEMA_VERSION: u16 = 1;
@@ -326,9 +350,8 @@ pub struct PeerProbeBatch {
 mod tests {
     use super::*;
 
-    #[test]
-    fn released_v2_snapshots_decode_without_additive_metrics() {
-        let snapshot: SystemSnapshot = serde_json::from_value(serde_json::json!({
+    fn released_snapshot() -> SystemSnapshot {
+        serde_json::from_value(serde_json::json!({
             "protocol_version": 2,
             "sample_id": "existing-v2-sample",
             "collected_at_unix_ms": 1,
@@ -359,11 +382,96 @@ mod tests {
             "network_total_transmitted_bytes": 0,
             "process_count": null
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn released_v2_snapshots_decode_without_additive_metrics() {
+        let snapshot = released_snapshot();
         assert_eq!(snapshot.protocol_version, PROTOCOL_VERSION);
         assert!(snapshot.tcp_connection_count.is_none());
         assert!(snapshot.udp_connection_count.is_none());
         assert!(snapshot.gpus.is_none());
+    }
+
+    #[test]
+    fn compact_round_trip_preserves_all_metrics_and_rejects_extra_fields() {
+        let snapshot = released_snapshot();
+        let profile = snapshot.host_profile().unwrap();
+        let hash = profile.hash();
+        let compact = snapshot.clone().into_compact(hash.clone());
+        let mut wire = serde_json::to_value(&compact).unwrap();
+        assert_eq!(wire["host_profile_hash"], hash);
+        assert!(wire.get("host_name").is_none());
+        let decoded: CompactSystemSnapshot = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.into_full(profile), snapshot);
+        wire["host_name"] = "unexpected".into();
+        assert!(serde_json::from_value::<CompactSystemSnapshot>(wire).is_err());
+        let mut unnamed = snapshot;
+        unnamed.host_name = None;
+        assert!(unnamed.host_profile().is_none());
+    }
+
+    #[test]
+    fn profile_hash_covers_every_static_field_and_its_boundaries() {
+        let profile = released_snapshot().host_profile().unwrap();
+        let digest = profile.hash();
+        assert_eq!(
+            digest,
+            "7e4c52f10df63b7a455c3099f411ff3991dbeb90174eb292917fb18a71426d4d"
+        );
+        assert_eq!(digest, profile.clone().hash());
+        let changes: [fn(&mut HostProfile); 10] = [
+            |p: &mut HostProfile| p.host_name.push('x'),
+            |p| p.agent_version.push('x'),
+            |p| p.operating_system.push('x'),
+            |p| p.kernel_version.push('x'),
+            |p| p.architecture.push('x'),
+            |p| p.cpu_name.push('x'),
+            |p| p.cpu_cores += 1,
+            |p| p.virtualization.push('x'),
+            |p| p.region.push('x'),
+            |p| p.group.push('x'),
+        ];
+        for modify in changes {
+            let mut changed = profile.clone();
+            modify(&mut changed);
+            assert_ne!(digest, changed.hash());
+        }
+        let mut changed = profile;
+        changed.region = "ab".into();
+        changed.group = "c".into();
+        let digest = changed.hash();
+        changed.region = "a".into();
+        changed.group = "bc".into();
+        assert_ne!(digest, changed.hash());
+    }
+
+    #[test]
+    fn optional_ack_and_closed_task_envelopes() {
+        let ack: SnapshotResponse = serde_json::from_value(serde_json::json!({
+            "accepted": true, "clock_skew_ms": 0, "server_time_unix_ms": 1, "future": 1
+        }))
+        .unwrap();
+        assert!(ack.host_profile_hash.is_none());
+        let wire = serde_json::to_value(ack).unwrap();
+        assert!(wire.get("host_profile_hash").is_none());
+        let claim = AgentTaskClaim {
+            return_routes: None,
+            ip_unlock: Some(IpUnlockClaim {
+                schema_version: IP_UNLOCK_SCHEMA_VERSION,
+                agent_version: "test".into(),
+                available: true,
+            }),
+        };
+        let wire = serde_json::to_value(claim).unwrap();
+        assert!(wire.get("return_routes").is_none());
+        let decoded: AgentTaskClaim = serde_json::from_value(wire).unwrap();
+        assert!(decoded.ip_unlock.is_some());
+        let batch: AgentTaskBatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_string(&batch).unwrap(), "{}");
+        assert!(serde_json::from_str::<AgentTaskClaim>(r#"{"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<AgentTaskBatch>(r#"{"extra":1}"#).is_err());
     }
 
     #[test]
