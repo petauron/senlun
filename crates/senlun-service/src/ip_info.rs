@@ -508,7 +508,7 @@ pub(crate) async fn projected_client(
     id: &str,
 ) -> Result<Value, ApiError> {
     let ids = vec![id.to_owned()];
-    let config = crate::dashboard_probe_config(state);
+    let config = crate::dashboard_probe_config(state).await?;
     let mut projection = state
         .database(move |db| db.emerald_clients(90, 100, &config, Some(&ids)))
         .await?;

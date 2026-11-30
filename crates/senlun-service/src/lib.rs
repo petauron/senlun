@@ -770,7 +770,7 @@ async fn rpc_result(
         "common:getDashboard" => {
             let offline = state.offline_after_seconds;
             let limit = state.max_nodes;
-            let config = dashboard_probe_config(state);
+            let config = dashboard_probe_config(state).await?;
             let mut projection = state
                 .database(move |db| db.emerald_dashboard(offline, limit, &config))
                 .await?;
@@ -822,7 +822,7 @@ async fn rpc_nodes(
             .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref()))
             .await?
     } else {
-        let config = dashboard_probe_config(state);
+        let config = dashboard_probe_config(state).await?;
         let mut projection = state
             .database(move |db| db.emerald_clients(offline, limit, &config, ids.as_deref()))
             .await?;
@@ -921,7 +921,7 @@ async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
             "alertEnabled": false
         })
     } else {
-        state.themes.settings_for(&theme)
+        state.themes.settings_for_async(&theme).await?
     };
     Ok(json!({
         "allow_cors": false,
@@ -1244,8 +1244,15 @@ fn history_hours(requested: Option<u32>, retention_days: u32) -> u32 {
         .clamp(1, retention_days.saturating_mul(24).max(1))
 }
 
-pub(crate) fn dashboard_probe_config(state: &AppState) -> control::DashboardProbeConfig {
-    control::DashboardProbeConfig::from_theme(&state.themes.settings(), state.retention_days)
+pub(crate) async fn dashboard_probe_config(
+    state: &AppState,
+) -> Result<control::DashboardProbeConfig, ApiError> {
+    let theme = state.themes.active();
+    if themes::is_builtin_short(&theme) {
+        return Ok(control::DashboardProbeConfig::default());
+    }
+    let settings = state.themes.settings_for_async(&theme).await?;
+    Ok(control::DashboardProbeConfig::from_theme(&settings, state.retention_days))
 }
 
 fn current_time() -> Result<u64, ApiError> {
@@ -1785,6 +1792,30 @@ mod tests {
             assert_eq!(result["result"]["records"], json!([]));
             assert!(result["result"]["summary"].is_array());
         }
+    }
+
+    #[tokio::test]
+    async fn public_settings_and_dashboard_follow_active_theme() {
+        let (_directory, state) = test_state();
+        let public = public_settings_data(&state).await.unwrap();
+        assert_eq!(public["theme"], "emerald");
+        assert_eq!(public["theme_settings"]["rpcTransportMode"], "http");
+        let config = dashboard_probe_config(&state).await.unwrap();
+        assert_eq!((config.hours, config.row_count), (1, 6));
+
+        state
+            .themes
+            .install(&synthetic_theme_zip("alpha", "Alpha"))
+            .unwrap();
+        let saved = json!({"homePingHistoryHours": 3, "homePingRowCount": 2});
+        state.themes.save_settings("alpha", &saved).unwrap();
+        state.themes.activate("alpha").unwrap();
+        let public = public_settings_data(&state).await.unwrap();
+        assert_eq!(public["theme"], "alpha");
+        assert_eq!(public["theme_settings"]["title"], "Default Alpha");
+        assert_eq!(public["theme_settings"]["homePingRowCount"], 2);
+        let config = dashboard_probe_config(&state).await.unwrap();
+        assert_eq!((config.hours, config.row_count), (3, 2));
     }
 
     #[tokio::test]
