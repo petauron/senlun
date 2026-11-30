@@ -30,6 +30,7 @@ mod auth;
 #[cfg(test)]
 mod brand_migration_tests;
 pub mod brand_storage;
+mod collector_checks;
 mod control;
 #[cfg(test)]
 mod control_tests;

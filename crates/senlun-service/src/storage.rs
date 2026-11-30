@@ -623,26 +623,32 @@ impl Storage {
         let ids = json!(page.iter().map(|((c, _), _)| &c.id).collect::<Vec<_>>()).to_string();
         let clock = DashboardClock::read(&db, offline_after_seconds)?;
         let statuses = query_latest_statuses(&db, &ids, &clock)?;
+        let mut traffic = crate::control::TrafficBatch::load(
+            &db,
+            page.iter().map(|((client, _), options)| {
+                (
+                    client.id.as_str(),
+                    options.as_ref(),
+                    statuses.contains_key(&client.id),
+                )
+            }),
+            true,
+        )?;
+        let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
+            &db,
+            page.iter()
+                .filter(|(_, options)| options.is_some())
+                .map(|((client, _), _)| client.id.as_str()),
+            clock.now,
+        )?;
         let mut nodes = Vec::with_capacity(page.len());
         for ((client, _), options) in page {
             let status = statuses.get(&client.id);
-            let meta = crate::control::NodeMetadata::load(
-                &db,
-                &client.id,
-                options.as_ref(),
-                clock.now,
-                true,
-                status.is_some(),
-            )?;
+            let meta = traffic.take(&client.id, options.as_ref(), clock.now);
             let mut metadata = json!(client);
-            meta.decorate_client(
-                &db,
-                &client.id,
-                &mut metadata,
-                clock.now,
-                options.as_ref(),
-                status.map(|(_, ext)| ext),
-            )?;
+            meta.decorate_client(&mut metadata, options.as_ref(), status.map(|(_, ext)| ext));
+            routes.decorate(&client.id, &mut metadata);
+            unlocks.decorate(&client.id, &mut metadata);
             let value = status.map_or(Value::Null, |(status, ext)| {
                 let mut value = json!(status);
                 meta.decorate_status(&mut value, ext);
@@ -671,17 +677,17 @@ impl Storage {
         let keys = json!(page.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
         let clock = DashboardClock::read(&db, offline_after_seconds)?;
         let statuses = query_latest_statuses(&db, &keys, &clock)?;
+        let mut traffic = crate::control::TrafficBatch::load(
+            &db,
+            page.iter()
+                .filter(|(id, _)| statuses.contains_key(id))
+                .map(|(id, options)| (id.as_str(), options.as_ref(), true)),
+            false,
+        )?;
         let mut values = serde_json::Map::new();
         for (id, options) in page {
             if let Some((status, ext)) = statuses.get(&id) {
-                let meta = crate::control::NodeMetadata::load(
-                    &db,
-                    &id,
-                    options.as_ref(),
-                    clock.now,
-                    false,
-                    true,
-                )?;
+                let meta = traffic.take(&id, options.as_ref(), clock.now);
                 let mut value = status.emerald_value();
                 meta.decorate_status(&mut value, ext);
                 values.insert(id, value);
@@ -750,17 +756,29 @@ impl Storage {
             );
             peers.insert(client.id.clone(), peer);
         }
+        let mut best = crate::peer_latency::best_by_source(&db, &peers, nodes(), clock.now)?;
+        let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
+            &db,
+            page.iter()
+                .filter(|(_, options)| options.is_some())
+                .map(|(client, _)| client.id.as_str()),
+            clock.now,
+        )?;
+        let mut traffic = crate::control::TrafficBatch::load(
+            &db,
+            page.iter().map(|(client, options)| {
+                (
+                    client.id.as_str(),
+                    options.as_ref(),
+                    statuses.contains_key(&client.id),
+                )
+            }),
+            true,
+        )?;
         for (client, options) in &page {
             let id = &client.id;
             let status = statuses.get(id);
-            let meta = crate::control::NodeMetadata::load(
-                &db,
-                id,
-                options.as_ref(),
-                clock.now,
-                true,
-                status.is_some(),
-            )?;
+            let meta = traffic.take(id, options.as_ref(), clock.now);
             let mut value = client.emerald_value();
             let ext = if with_status {
                 None
@@ -768,20 +786,19 @@ impl Storage {
                 rollups::latest_extensions(&db, id)?
             };
             meta.decorate_client(
-                &db,
-                id,
                 &mut value,
-                clock.now,
                 options.as_ref(),
                 status.map(|(_, ext)| ext).or(ext.as_ref()),
-            )?;
+            );
+            routes.decorate(id, &mut value);
+            unlocks.decorate(id, &mut value);
             if let Some((status, ext)) = status {
                 let mut value = status.emerald_value();
                 meta.decorate_status(&mut value, ext);
                 projection.statuses.insert(id.clone(), value);
             }
             value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
-            value["peer_latency"] = json!(crate::peer_latency::best(&db, &peers, id, clock.now)?);
+            value["peer_latency"] = json!(best.remove(id));
             projection.addresses.insert(
                 id.clone(),
                 options

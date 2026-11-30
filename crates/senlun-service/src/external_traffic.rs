@@ -2,6 +2,7 @@
 //! Provider credentials and complete provider responses never leave this module.
 
 use std::{
+    collections::HashMap,
     error::Error,
     fs,
     net::{IpAddr, SocketAddr},
@@ -175,21 +176,38 @@ pub(crate) fn read_node_traffic_summary(
     db: &Connection,
     node_id: &str,
 ) -> Result<Option<StoredTrafficSummary>, StorageError> {
-    let row: Option<(String, Option<String>, String, i64)> = db
-        .prepare_cached(
-            "SELECT config,snapshot,status,last_success_ms
-             FROM external_traffic_sources WHERE node_id=?1",
-        )?
-        .query_row([node_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()?;
-    let Some((raw_config, raw_snapshot, status, last_success_ms)) = row else {
-        return Ok(None);
-    };
+    let mut statement = db.prepare_cached(
+        "SELECT config,snapshot,status,last_success_ms
+         FROM external_traffic_sources WHERE node_id=?1",
+    )?;
+    Ok(statement.query_row([node_id], read_summary).optional()?)
+}
+
+pub(crate) fn traffic_summaries(
+    db: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, StoredTrafficSummary>, StorageError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = db.prepare_cached(
+        "SELECT config,snapshot,status,last_success_ms,node_id FROM external_traffic_sources
+         WHERE node_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map([json!(ids).to_string()], |row| {
+        Ok((row.get(4)?, read_summary(row)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTrafficSummary> {
+    let raw_config: String = row.get(0)?;
+    let raw_snapshot: Option<String> = row.get(1)?;
+    let status = row.get(2)?;
+    let last_success_ms = row.get(3)?;
     let (config, snapshot, status, config_corrupt, snapshot_corrupt) =
         parse_stored_source(&raw_config, raw_snapshot.as_deref(), status);
-    Ok(Some(StoredTrafficSummary {
+    Ok(StoredTrafficSummary {
         name: config.name,
         enabled: config.enabled,
         snapshot,
@@ -197,7 +215,7 @@ pub(crate) fn read_node_traffic_summary(
         last_success_ms,
         config_corrupt,
         snapshot_corrupt,
-    }))
+    })
 }
 
 struct DueSource {
