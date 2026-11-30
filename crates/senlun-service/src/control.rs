@@ -23,10 +23,11 @@ const PROBE_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM probe_results WHERE node_id=?1 AND sample_id=?2)
          OR EXISTS(SELECT 1 FROM probe_minutes m,json_each(m.data,'$.recent_ids') i
              WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)";
-const PROBE_BUCKET_COUNT_SQL: &str = "SELECT
+pub(crate) const PROBE_BUCKET_COUNT_SQL: &str = "SELECT
     coalesce((SELECT sum(samples) FROM (SELECT samples FROM probe_minutes
         WHERE node_id=?1 AND task_id=?2 AND bucket_ms=?3 LIMIT 33)),0) +
-    (SELECT count(*) FROM hot.probe_results WHERE node_id=?1 AND task_id=?2
+    (SELECT count(*) FROM hot.probe_results INDEXED BY probe_node_task_time
+        WHERE node_id=?1 AND task_id=?2
         AND received_at_ms>=?3 AND received_at_ms<?3+60000 AND persisted=0)";
 
 #[derive(Clone)]

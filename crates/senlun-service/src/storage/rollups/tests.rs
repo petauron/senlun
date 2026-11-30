@@ -458,6 +458,13 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
         }
     }
     storage.flush_monitoring(start + 2000, true).unwrap();
+    // All 33 persisted samples still cover both cold slices of the first hot minute.
+    let exact = storage
+        .probe_history(&node.node_id, Some(&task.id), 1, start + 2000)
+        .unwrap();
+    assert_eq!(exact["history_resolution_ms"], 0);
+    assert_eq!(exact["chart_source_points"], 33);
+    assert_eq!(exact["summary"][0]["p50_latency_ms"], 1.25);
     drop(storage);
     let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
     storage
@@ -473,6 +480,7 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
     let history = storage
         .probe_history(&node.node_id, Some(&task.id), 1, start + 4000)
         .unwrap();
+    assert_eq!(history["history_resolution_ms"], MINUTE);
     assert_eq!(history["summary"][0]["samples"], 33);
     assert_eq!(history["chart_source_points"], 33);
     assert_eq!(history["summary"][0]["avg_latency_ms"], 1.25);
@@ -548,7 +556,7 @@ fn legacy_minute_above_runtime_limits_migrates_in_bounded_contributions() {
     assert_eq!(history.coverage.source_points, 8194);
     assert_eq!(history.records.len(), 1);
     assert_eq!(history.records[0]["peaks"]["cpu"], 99.0);
-    let actual = queries::quantiles(&db, "node-a", "task-a", 0, 60000, 8194).unwrap();
+    let actual = queries::quantiles(&db, "node-a", "task-a", 0, 60000, 8194, None).unwrap();
     latencies.sort_by(f64::total_cmp);
     for (actual, p) in actual[2..].iter().zip([50, 95, 99]) {
         assert!(
@@ -583,7 +591,13 @@ fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
             )
             .unwrap();
     };
-    let count = |storage: &Storage, after| {
+    let count = |storage: &Storage, after, samples: u64, resolution: u64| {
+        let detail = storage
+            .probe_history(&node.node_id, Some(&task.id), 1, start + 10_000)
+            .unwrap();
+        assert_eq!(detail["summary"][0]["p95_latency_ms"], 10.0);
+        assert_eq!(detail["chart_source_points"], samples);
+        assert_eq!(detail["history_resolution_ms"], resolution);
         let db = storage.connection().unwrap();
         let pairs = [(node.node_id.as_str(), task.id.as_str())];
         dashboard_probe_windows(&db, &pairs, start + after, start + 10_000, 1000).unwrap()[0]
@@ -594,19 +608,19 @@ fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
     record(&storage, 4000);
     storage.flush_monitoring(start + 5000, true).unwrap();
     // The left boundary excludes the first sample but both persist in hot.
-    assert_eq!(count(&storage, 1000), 1);
+    assert_eq!(count(&storage, 1000, 2, 0), 1);
     storage
         .flush_monitoring(start + HOT_WINDOW + 2000, false)
         .unwrap();
     // Partially evicted minutes contribute the entire cold summary.
-    assert_eq!(count(&storage, 1000), 2);
+    assert_eq!(count(&storage, 1000, 2, MINUTE), 2);
     drop(storage);
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
-    assert_eq!(count(&storage, 0), 2);
+    assert_eq!(count(&storage, 0, 2, MINUTE), 2);
     record(&storage, 7000);
-    assert_eq!(count(&storage, 0), 3);
+    assert_eq!(count(&storage, 0, 3, MINUTE), 3);
     storage.flush_monitoring(start + 8000, true).unwrap();
-    assert_eq!(count(&storage, 0), 3);
+    assert_eq!(count(&storage, 0, 3, MINUTE), 3);
 }
 
 #[test]
@@ -661,4 +675,179 @@ fn dashboard_batch_queries_seek_selected_pairs_with_unrelated_history() {
         drop(rows);
         assert!(stmt.get_status(rusqlite::StatementStatus::FullscanStep) < 10);
     }
+}
+
+fn steps(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql], seek: &str) -> i32 {
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(args, |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(plan.contains(seek), "{plan}");
+    assert!(!plan.contains("_pending"), "{plan}");
+    let mut stmt = db.prepare(sql).unwrap();
+    let mut rows = stmt.query(args).unwrap();
+    while rows.next().unwrap().is_some() {}
+    drop(rows);
+    stmt.get_status(rusqlite::StatementStatus::VmStep)
+}
+
+fn history_and_quota_steps(db: &Connection) -> [i32; 10] {
+    let (snapshot_hot, snapshot_cold) = queries::snapshot_sql();
+    let (dashboard_cold, dashboard_hot) = queries::dashboard_probe_sql();
+    let (summary_hot, summary_cold) = queries::probe_summary_sql(true, true);
+    let snapshot = "SEARCH h USING INDEX snapshots_node_received (node_id=?";
+    let probe = "SEARCH h USING INDEX probe_node_task_time (node_id=? AND task_id=?";
+    let keys = r#"[["target","task"]]"#;
+    [
+        steps(db, &snapshot_hot, params!["target", 0, 2000], snapshot),
+        steps(db, &snapshot_cold, params!["target", 0, 0, 0], snapshot),
+        steps(db, &dashboard_hot, params![keys, 0, 2000], probe),
+        steps(db, &dashboard_cold, params![keys, 0, 0, 0], probe),
+        steps(db, &summary_hot, params!["target", "task", 0, 2000], probe),
+        steps(db, &summary_cold, params!["target", "task", 0, 0, 0], probe),
+        steps(
+            db,
+            &queries::quantiles_sql(),
+            params!["target", "task", 0, 2000, 0, 0, 0],
+            probe,
+        ),
+        steps(
+            db,
+            &queries::persisted_probe_sql(),
+            params!["target", 0, 0, r#"["task"]"#, 0],
+            probe,
+        ),
+        steps(
+            db,
+            crate::storage::SNAPSHOT_BUCKET_COUNT_SQL,
+            params!["target", 0],
+            "USING INDEX snapshots_node_received (node_id=?",
+        ),
+        steps(
+            db,
+            crate::control::PROBE_BUCKET_COUNT_SQL,
+            params!["target", "task", 0],
+            "USING INDEX probe_node_task_time (node_id=? AND task_id=?",
+        ),
+    ]
+}
+
+fn insert_same_minute_rows(db: &Connection, first: i64, last: i64) {
+    // Row zero is the selected pair. Remaining rows share its timestamp and
+    // mix pending/persisted rows, other nodes and other tasks on the same node.
+    let seq = "WITH RECURSIVE seq(i) AS (VALUES(?1) UNION ALL SELECT i+1 FROM seq WHERE i<?2)";
+    db.execute(
+        &format!(
+            "{seq} INSERT INTO hot.snapshots(node_id,sample_id,collected_at_ms,received_at_ms,
+             uptime_seconds,cpu_usage_percent,load_one,load_five,load_fifteen,memory_total_bytes,
+             memory_used_bytes,swap_total_bytes,swap_used_bytes,disk_total_bytes,disk_used_bytes,
+             network_receive_bytes_per_second,network_transmit_bytes_per_second,
+             network_total_received_bytes,network_total_transmitted_bytes,persisted)
+             SELECT CASE WHEN i=0 THEN 'target' ELSE 'node-'||i END,i,1000,1000,
+             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,i%2 FROM seq"
+        ),
+        params![first, last],
+    )
+    .unwrap();
+    db.execute(
+        &format!(
+            "{seq} INSERT INTO hot.probe_results(node_id,task_id,sample_id,collected_at_ms,
+             received_at_ms,latency_ms,success,persisted)
+             SELECT CASE WHEN i%4<2 THEN 'target' ELSE 'node-'||i END,
+             CASE WHEN i=0 OR i%4>=2 THEN 'task' ELSE 'task-'||i END,i,1000,1000,10,1,i%2 FROM seq"
+        ),
+        params![first, last],
+    )
+    .unwrap();
+}
+
+#[test]
+fn history_and_quota_seeks_have_bounded_work_with_unrelated_hot_rows() {
+    let (_dir, storage, _node) = fixture();
+    let db = storage.connection().unwrap();
+    insert_same_minute_rows(&db, 0, 0);
+    flush(&db, 2000, true).unwrap();
+    let baseline = history_and_quota_steps(&db);
+    insert_same_minute_rows(&db, 1, 2048);
+    let loaded = history_and_quota_steps(&db);
+    for (before, after) in baseline.into_iter().zip(loaded) {
+        assert!(after <= before + 32, "VM steps: {before} to {after}");
+    }
+}
+
+#[test]
+fn history_skips_hot_seeks_for_minutes_before_the_lower_bound() {
+    let (_dir, storage, _node) = fixture();
+    let db = storage.connection().unwrap();
+    insert_same_minute_rows(&db, 0, 0);
+    flush(&db, 2000, true).unwrap();
+    // Move the persisted copies into the next minute. The target cold bucket
+    // contributes the same data with or without the conservative shortcut.
+    db.execute_batch(
+        "UPDATE hot.snapshots SET received_at_ms=61000;
+         UPDATE hot.probe_results SET received_at_ms=61000;",
+    )
+    .unwrap();
+    let (_, snapshot) = queries::snapshot_sql();
+    let (_, summary) = queries::probe_summary_sql(true, true);
+    let quantiles = queries::quantiles_sql();
+    let persisted = queries::persisted_probe_sql();
+    let work = |bound: Option<i64>| {
+        [
+            steps(&db, &snapshot, params!["target", 0, 0, bound], "SEARCH h"),
+            steps(
+                &db,
+                &summary,
+                params!["target", "task", 0, 0, bound],
+                "SEARCH h",
+            ),
+            steps(
+                &db,
+                &quantiles,
+                params!["target", "task", 0, 2000, 0, 0, bound],
+                "SEARCH h",
+            ),
+            steps(
+                &db,
+                &persisted,
+                params!["target", 0, 0, r#"["task"]"#, bound],
+                "SEARCH h",
+            ),
+        ]
+    };
+    let full = work(Some(0));
+    for bound in [None, Some(60_000)] {
+        for (short, full) in work(bound).into_iter().zip(full) {
+            assert!(short < full, "VM steps: {short} vs {full}");
+        }
+    }
+}
+
+#[test]
+fn snapshot_quota_counts_persisted_and_pending_samples_at_the_boundary() {
+    let (_dir, storage, node) = fixture();
+    let bucket = minute();
+    let token = hash_token(&node.agent_token);
+    // Model a dense imported minute without triggering the live spacing limit.
+    {
+        let db = storage.connection().unwrap();
+        for offset in 0..63 {
+            let now = bucket + offset;
+            let snapshot = sample(now, 100, 200);
+            crate::storage::insert_snapshot(&db, &node.node_id, &snapshot, to_i64(now).unwrap())
+                .unwrap();
+        }
+        flush(&db, bucket + 100, true).unwrap();
+    }
+    let ingest = |offset| {
+        let now = bucket + offset;
+        storage.ingest(&token, &sample(now, 100, 200), now)
+    };
+    ingest(2000).unwrap();
+    assert!(matches!(ingest(4000), Err(StorageError::RateLimited)));
+    ingest(MINUTE).unwrap();
 }
