@@ -674,6 +674,7 @@ async fn send_results(
     let Ok(endpoint) = service_url.join("api/v1/agents/probes") else {
         return DeliveryOutcome::Uncertain("invalid_service_url");
     };
+    let request_deadline = Instant::now() + crate::REQUEST_TIMEOUT;
     let Ok(response) = client
         .post(endpoint)
         .bearer_auth(token)
@@ -685,8 +686,7 @@ async fn send_results(
     };
     match response.status() {
         status if status.is_success() => {
-            // The acknowledgment has no fields needed by the Agent. Dropping it avoids
-            // ever accumulating or reflecting Service response text.
+            crate::task_lease::drain_small_ack(response, request_deadline).await;
             DeliveryOutcome::Accepted
         }
         StatusCode::UNAUTHORIZED => DeliveryOutcome::Unauthorized,
@@ -1260,6 +1260,157 @@ mod tests {
             assert_eq!(outcome, expected);
             worker.await.unwrap();
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResultEndpoint {
+        Probe,
+        Lease,
+    }
+
+    impl ResultEndpoint {
+        async fn assert_accepted(self, client: &Client, url: &Url, deadline: Instant) {
+            use crate::task_lease::{ResultDelivery, post_result};
+
+            let batch = ProbeBatch {
+                schema_version: PROBE_SCHEMA_VERSION,
+                results: Vec::new(),
+            };
+            match self {
+                Self::Probe => assert_eq!(
+                    send_results(client, url, "token", &batch).await,
+                    DeliveryOutcome::Accepted
+                ),
+                Self::Lease => assert_eq!(
+                    post_result(client, url, "token", &batch, deadline).await,
+                    ResultDelivery::Done
+                ),
+            }
+        }
+    }
+
+    async fn ack_fixture() -> (tokio::net::TcpListener, Url, Client) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/")).unwrap();
+        let client = Client::builder()
+            .http1_only()
+            .no_proxy()
+            .pool_max_idle_per_host(1)
+            .timeout(crate::REQUEST_TIMEOUT)
+            .build()
+            .unwrap();
+        (listener, url, client)
+    }
+
+    #[tokio::test]
+    async fn successive_small_success_acks_reuse_one_connection_for_each_endpoint() {
+        use tokio::io::AsyncWriteExt;
+
+        const BODY: &[u8] = br#"{"accepted":true}"#;
+        for endpoint in [ResultEndpoint::Probe, ResultEndpoint::Lease] {
+            let (listener, url, client) = ack_fixture().await;
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                drop(listener);
+                for _ in 0..2 {
+                    read_http_request(&mut stream).await.unwrap();
+                    let length = BODY.len();
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: keep-alive\r\n\r\n"
+                    );
+                    stream.write_all(headers.as_bytes()).await.unwrap();
+                    // Deliver headers first so dropping the response would discard an unread body.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    stream.write_all(BODY).await.unwrap();
+                }
+            };
+            let send = async {
+                for _ in 0..2 {
+                    endpoint
+                        .assert_accepted(&client, &url, Instant::now() + crate::REQUEST_TIMEOUT)
+                        .await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn assert_incomplete_ack_accepted(
+        endpoint: ResultEndpoint,
+        framing: &str,
+        early_eof: bool,
+        lease: Duration,
+        budget: Duration,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let (listener, url, client) = ack_fixture().await;
+        let deadline = Instant::now() + lease;
+        let result = endpoint.assert_accepted(&client, &url, deadline);
+        tokio::pin!(result);
+        let headers = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            read_http_request(&mut stream).await.unwrap();
+            stream
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\n{framing}\r\nConnection: keep-alive\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream
+        };
+        let stream = tokio::select! {
+            stream = headers => stream,
+            () = &mut result => panic!("delivery finished before response headers"),
+        };
+        // Keep stalled bodies open until the client finishes, except in the EOF case.
+        if early_eof {
+            drop(stream);
+        }
+        let cutoff = (Instant::now() + budget).min(deadline + Duration::from_millis(80));
+        tokio::time::timeout_at(cutoff.into(), result)
+            .await
+            .expect("ACK exceeded budget");
+    }
+
+    #[tokio::test]
+    async fn success_status_survives_empty_oversize_unknown_slow_and_truncated_acks() {
+        let immediate = Duration::from_millis(150);
+        for endpoint in [ResultEndpoint::Probe, ResultEndpoint::Lease] {
+            for (framing, early_eof, budget) in [
+                ("Content-Length: 0", false, immediate),
+                ("Content-Length: 512", false, immediate),
+                ("Transfer-Encoding: chunked", false, immediate),
+                ("Content-Length: 17", false, Duration::from_millis(500)),
+                ("Content-Length: 17", true, immediate),
+            ] {
+                assert_incomplete_ack_accepted(
+                    endpoint,
+                    framing,
+                    early_eof,
+                    crate::REQUEST_TIMEOUT,
+                    budget,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_shortens_the_small_body_drain() {
+        assert_incomplete_ack_accepted(
+            ResultEndpoint::Lease,
+            "Content-Length: 17",
+            false,
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        )
+        .await;
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
