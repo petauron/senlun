@@ -1,7 +1,7 @@
 //! Installed Komari-style theme bundles. Bundles are trusted administrator code.
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Cursor, Read, Write},
+    io::{self, Cursor, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -112,6 +112,7 @@ pub(crate) struct ThemeStore {
     root: PathBuf,
     active: RwLock<String>,
     mutation_lock: Mutex<()>,
+    read_permits: Arc<Semaphore>,
     delete_permits: Arc<Semaphore>,
 }
 
@@ -124,7 +125,7 @@ fn valid_short(short: &str) -> bool {
         && !short.starts_with('.')
 }
 
-fn is_builtin_short(short: &str) -> bool {
+pub(crate) fn is_builtin_short(short: &str) -> bool {
     short.eq_ignore_ascii_case("emerald")
 }
 
@@ -185,6 +186,29 @@ fn atomic_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
     result
 }
 
+fn read_bounded_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if metadata.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let size = usize::try_from(metadata.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;
+    let mut bytes = vec![0; size];
+    let mut reader = file.take(limit.saturating_add(1));
+    reader.read_exact(&mut bytes)?;
+    // Published files are replaced atomically. Reject in-place growth without growing the buffer.
+    if reader.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 fn verified_theme_dir(root: &Path, short: &str) -> Result<(PathBuf, ThemeManifest), ThemeError> {
     let canonical_root = root
         .canonicalize()
@@ -228,33 +252,17 @@ fn verified_theme_dir_with_root(
         return Err(ThemeError::invalid("invalid theme directory"));
     }
     let manifest_path = target.join("komari-theme.json");
-    let manifest_meta = match fs::symlink_metadata(&manifest_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ThemeError::invalid("theme manifest unavailable"));
-        }
-        Err(_) => {
-            return Err(ThemeError::unavailable("cannot inspect theme manifest"));
-        }
-    };
-    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
-        return Err(ThemeError::invalid("invalid theme manifest"));
-    }
-    if manifest_meta.len() > MAX_SETTINGS_BYTES as u64 {
-        return Err(ThemeError::invalid("theme manifest too large"));
-    }
-    let bytes = match fs::read(&manifest_path) {
+    let bytes = match read_bounded_file(&manifest_path, MAX_SETTINGS_BYTES as u64) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ThemeError::invalid("theme manifest unavailable"));
-        }
-        Err(_) => {
-            return Err(ThemeError::unavailable("cannot read theme manifest"));
+        Err(error) => {
+            return Err(match error.kind() {
+                io::ErrorKind::NotFound => ThemeError::invalid("theme manifest unavailable"),
+                io::ErrorKind::InvalidData => ThemeError::invalid("invalid theme manifest"),
+                io::ErrorKind::FileTooLarge => ThemeError::invalid("theme manifest too large"),
+                _ => ThemeError::unavailable("cannot read theme manifest"),
+            });
         }
     };
-    if bytes.len() > MAX_SETTINGS_BYTES {
-        return Err(ThemeError::invalid("theme manifest too large"));
-    }
     let manifest: ThemeManifest = serde_json::from_slice(&bytes)
         .map_err(|_| ThemeError::invalid("invalid theme manifest"))?;
     if manifest.short != short {
@@ -365,6 +373,7 @@ impl ThemeStore {
             root,
             active: RwLock::new(active),
             mutation_lock: Mutex::new(()),
+            read_permits: Arc::new(Semaphore::new(8)),
             delete_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_DELETES)),
         })
     }
@@ -686,6 +695,35 @@ impl ThemeStore {
         self.settings_for(&self.active())
     }
 
+    pub(crate) async fn settings_for_async(
+        self: &Arc<Self>,
+        short: &str,
+    ) -> Result<Value, ApiError> {
+        if is_builtin_short(short) {
+            return Ok(Value::Null);
+        }
+        tokio::time::timeout(crate::HANDLER_TIMEOUT, async {
+            let permit = self
+                .read_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::unavailable("theme reader unavailable"))?;
+            let store = Arc::clone(self);
+            let short = short.to_owned();
+            let session_lease = crate::session_gate::current();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _session_lease = session_lease;
+                store.settings_for(&short)
+            })
+            .await
+            .map_err(|_| ApiError::unavailable("theme reader failed"))
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("theme read timed out"))?
+    }
+
     pub(crate) fn settings_for(&self, short: &str) -> Value {
         if is_builtin_short(short) {
             return Value::Null;
@@ -714,10 +752,7 @@ impl ThemeStore {
             }
         }
         let settings_path = self.root.join(short).join("settings.json");
-        if fs::symlink_metadata(&settings_path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
-            && let Ok(bytes) = fs::read(&settings_path)
-            && bytes.len() <= MAX_SETTINGS_BYTES
+        if let Ok(bytes) = read_bounded_file(&settings_path, MAX_SETTINGS_BYTES as u64)
             && let Ok(Value::Object(saved)) = serde_json::from_slice::<Value>(&bytes)
         {
             settings.extend(saved);
@@ -759,18 +794,12 @@ impl ThemeStore {
         if !safe_file_path(&relative) {
             return None;
         }
-        let root = self.root.join(short).join("dist");
-        let target = root.join(&relative);
-        let canonical_root = root.canonicalize().ok()?;
-        let canonical_target = target.canonicalize().ok()?;
-        if !canonical_target.starts_with(canonical_root) || !canonical_target.is_file() {
+        let root = self.root.canonicalize().ok()?;
+        let target = root.join(short).join("dist").join(&relative);
+        if target.canonicalize().ok()? != target {
             return None;
         }
-        let metadata = canonical_target.metadata().ok()?;
-        if metadata.len() > MAX_FILE_BYTES {
-            return None;
-        }
-        fs::read(canonical_target)
+        read_bounded_file(&target, MAX_FILE_BYTES)
             .ok()
             .map(|bytes| (relative.to_string_lossy().into_owned(), bytes))
     }
@@ -995,6 +1024,67 @@ mod tests {
             ("dist/index.html", html.as_bytes()),
             ("dist/assets/app.js", b"console.log('ok')"),
         ])
+    }
+
+    #[test]
+    fn saved_settings_accept_exact_limit_and_fall_back_above_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ThemeStore::open(&directory.path().join("senlun.db")).unwrap();
+        store
+            .install(&synthetic_theme_archive("alpha", "Alpha"))
+            .unwrap();
+        let path = store.root.join("alpha/settings.json");
+        let mut bytes = br#"{"title":"Saved"}"#.to_vec();
+        bytes.resize(MAX_SETTINGS_BYTES, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(store.settings_for("alpha")["title"], "Saved");
+        bytes.push(b' ');
+        fs::write(path, bytes).unwrap();
+        assert_eq!(store.settings_for("alpha")["title"], "Default Alpha");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_ignore_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ThemeStore::open(&directory.path().join("senlun.db")).unwrap();
+        store
+            .install(&synthetic_theme_archive("alpha", "Alpha"))
+            .unwrap();
+        let outside = directory.path().join("outside.json");
+        fs::write(&outside, br#"{"title":"Outside"}"#).unwrap();
+        std::os::unix::fs::symlink(outside, store.root.join("alpha/settings.json")).unwrap();
+        assert_eq!(store.settings_for("alpha")["title"], "Default Alpha");
+    }
+
+    #[tokio::test]
+    async fn only_custom_settings_wait_for_a_read_permit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(ThemeStore::open(&directory.path().join("senlun.db")).unwrap());
+        store
+            .install(&synthetic_theme_archive("alpha", "Alpha"))
+            .unwrap();
+        let count = u32::try_from(store.read_permits.available_permits()).unwrap();
+        let permits = store.read_permits.try_acquire_many(count).unwrap();
+        tokio::select! {
+            biased;
+            result = store.settings_for_async("emerald") => {
+                assert_eq!(result.unwrap(), Value::Null);
+            },
+            () = std::future::ready(()) => panic!("built-in settings should be ready immediately"),
+        }
+        let custom = store.settings_for_async("alpha");
+        tokio::pin!(custom);
+        tokio::select! {
+            biased;
+            result = &mut custom => panic!("unexpected read with permits exhausted: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(permits);
+        assert_eq!(custom.await.unwrap()["title"], "Default Alpha");
+        store.read_permits.close();
+        let error = store.settings_for_async("alpha").await.unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
