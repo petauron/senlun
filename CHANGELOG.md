@@ -4,6 +4,13 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.7.1](https://github.com/petauron/senlun/compare/v0.7.0...v0.7.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **web:** prevent overlapping probe history tooltips ([#371](https://github.com/petauron/senlun/issues/371)) ([00e78b8](https://github.com/petauron/senlun/commit/00e78b806da0aecbe09f5c9eed08003f3b139567)), closes [#370](https://github.com/petauron/senlun/issues/370)
+
 ## [0.7.0](https://github.com/petauron/senlun/compare/v0.6.0...v0.7.0) (2026-11-29)
 
 
