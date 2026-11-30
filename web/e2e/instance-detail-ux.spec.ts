@@ -974,10 +974,6 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   }
 
   expect(activeProbeRequests).toEqual([])
-
-  // Network quality page keeps default ProbeHistory behavior (no detailInteractions leak).
-  await page.goto('/network-quality')
-  await expect(page.getByTestId('probe-tab-pill')).toHaveCount(0)
 })
 
 test('instance detail realtime load poll does not cancel slow in-flight request across ticks and cancels on range switch', async ({ page, hasTouch }) => {

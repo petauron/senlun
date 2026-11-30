@@ -978,24 +978,6 @@ impl Storage {
             now,
         )
     }
-    pub(crate) fn probe_comparison(
-        &self,
-        task_id: &str,
-        hours: u32,
-        now: u64,
-    ) -> Result<Vec<Value>, StorageError> {
-        let db = self.connection()?;
-        let task = list_probe_tasks(&db)?
-            .into_iter()
-            .find(|t| t.id == task_id && t.enabled)
-            .ok_or(StorageError::NotFound)?;
-        crate::storage::rollups::probe_comparison(
-            &db,
-            &task,
-            now.saturating_sub(u64::from(hours.clamp(1, 8760)) * 3_600_000),
-            now,
-        )
-    }
     pub(crate) fn probe_overview(
         &self,
         hours: u32,

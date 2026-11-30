@@ -396,18 +396,16 @@ test('DataTooltip portals above overflow containers, supports pointer bridge hov
   const cardLink = page.getByRole('link', { name: '查看 e2e-node 节点详情' })
   await expect(cardLink).toBeVisible({ timeout: 20_000 })
 
-  const qualityButton = page.getByRole('banner').getByRole('button', { name: '网络质量', exact: true })
-  const headerTooltipId = await qualityButton.getAttribute('aria-describedby')
-  expect(headerTooltipId).toBeTruthy()
-  const headerTooltip = page.locator(`[id="${headerTooltipId}"]`)
+  const themeButton = page.getByRole('banner').getByRole('button', { name: /^(?:自动|浅色|深色)主题$/ })
+  const headerTooltip = await getAssociatedTooltip(themeButton, page)
   await expect(headerTooltip).toHaveAttribute('role', 'tooltip')
   await expect(headerTooltip).toBeHidden()
-  await qualityButton.focus()
+  await themeButton.focus()
   await expect(headerTooltip).toBeVisible()
-  await expect(headerTooltip).toContainText('网络质量')
+  await expect(headerTooltip).toContainText('主题')
   await page.keyboard.press('Escape')
   await expect(headerTooltip).toBeHidden()
-  await expect(qualityButton).toBeFocused()
+  await expect(themeButton).toBeFocused()
 
   const footerLink = page.getByRole('contentinfo').getByRole('link', { name: 'Senlun', exact: true })
   await expect(footerLink).toHaveAttribute('href', 'https://github.com/petauron/senlun')
@@ -616,43 +614,33 @@ test('header action tooltips open below buttons without intercepting adjacent co
 
   const banner = page.getByRole('banner')
   const homeLink = banner.getByRole('link', { name: /返回 .* 首页/ })
-  const qualityButton = banner.getByRole('button', { name: '网络质量', exact: true })
   const themeButton = banner.getByRole('button', { name: /^(?:自动|浅色|深色)主题$/ })
   const adminButton = banner.getByRole('button', { name: '后台管理', exact: true })
-  const headerButtons = [qualityButton, themeButton, adminButton]
+  const headerButtons = [themeButton, adminButton]
 
-  const qualityTooltip = await getAssociatedTooltip(qualityButton, page)
   const themeTooltip = await getAssociatedTooltip(themeButton, page)
   const adminTooltip = await getAssociatedTooltip(adminButton, page)
 
   await expect(themeButton).toHaveAccessibleName('自动主题')
 
   // Keyboard Tab order, theme text updates, Escape dismissal, and unobstructed neighbors.
-  await qualityButton.focus()
-  await assertTooltipBelowButtons(qualityTooltip, headerButtons, page)
-  await expect(qualityTooltip).toContainText('网络质量')
-  await assertHeaderButtonUnobstructed(themeButton)
-
+  await homeLink.focus()
   await page.keyboard.press('Tab')
   await expect(themeButton).toBeFocused()
-  await expect(qualityTooltip).toBeHidden()
   await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
   await expect(themeTooltip).toContainText('自动主题')
-  await assertHeaderButtonUnobstructed(qualityButton)
   await assertHeaderButtonUnobstructed(adminButton)
 
   await page.keyboard.press('Enter')
   await expect(themeButton).toHaveAccessibleName('浅色主题')
   await expect(themeTooltip).toContainText('浅色主题')
   await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-  await assertHeaderButtonUnobstructed(qualityButton)
   await assertHeaderButtonUnobstructed(adminButton)
 
   await page.keyboard.press('Enter')
   await expect(themeButton).toHaveAccessibleName('深色主题')
   await expect(themeTooltip).toContainText('深色主题')
   await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-  await assertHeaderButtonUnobstructed(qualityButton)
   await assertHeaderButtonUnobstructed(adminButton)
 
   await page.keyboard.press('Escape')
@@ -675,7 +663,6 @@ test('header action tooltips open below buttons without intercepting adjacent co
     await themeButton.hover()
     await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
     await expect(themeTooltip).toContainText('深色主题')
-    await assertHeaderButtonUnobstructed(qualityButton)
     await assertHeaderButtonUnobstructed(adminButton)
 
     const themeBox = await themeButton.boundingBox()
@@ -692,9 +679,8 @@ test('header action tooltips open below buttons without intercepting adjacent co
       await expect(themeTooltip).toBeVisible()
     }
 
-    // Click adjacent Network Quality button near its bottom inner edge while theme tooltip is visible.
-    await clickHeaderButtonBottomEdge(qualityButton, page)
-    await expect(page).toHaveURL('/network-quality')
+    await clickHeaderButtonBottomEdge(adminButton, page)
+    await expect(page).toHaveURL('/admin')
     await homeLink.click()
     await expect(page).toHaveURL('/')
     await expect(cardLink).toBeVisible()
@@ -720,7 +706,6 @@ test('header action tooltips open below buttons without intercepting adjacent co
       await clickHeaderButtonBottomEdge(themeButton, page)
       await expect(themeButton).toHaveAccessibleName('自动主题')
       await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-      await assertHeaderButtonUnobstructed(qualityButton)
       await assertHeaderButtonUnobstructed(adminButton)
 
       await clickHeaderButtonBottomEdge(adminButton, page)
@@ -735,19 +720,6 @@ test('header action tooltips open below buttons without intercepting adjacent co
     // Touch single-tap: toggling theme and navigating to adjacent header actions each succeed on one tap.
     await themeButton.tap()
     await expect(themeButton).toHaveAccessibleName('自动主题')
-    await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-    await assertHeaderButtonUnobstructed(qualityButton)
-    await assertHeaderButtonUnobstructed(adminButton)
-
-    await qualityButton.tap()
-    await expect(page).toHaveURL('/network-quality')
-
-    await homeLink.tap()
-    await expect(page).toHaveURL('/')
-    await expect(cardLink).toBeVisible()
-
-    await themeButton.tap()
-    await expect(themeButton).toHaveAccessibleName('浅色主题')
     await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
     await assertHeaderButtonUnobstructed(adminButton)
 

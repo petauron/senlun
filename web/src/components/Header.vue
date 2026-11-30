@@ -20,11 +20,6 @@ const siteFavicon = '/senlun-avatar.png'
 const actionButtons = computed(() => {
   const buttons = [
     {
-      title: '网络质量',
-      icon: 'tabler:gauge',
-      action: 'networkQuality',
-    },
-    {
       title: appStore.themeMode === 'auto'
         ? '自动主题'
         : appStore.themeMode === 'light'
@@ -51,9 +46,6 @@ const actionButtons = computed(() => {
 
 function handleButtonClick(action: string) {
   switch (action) {
-    case 'networkQuality':
-      void router.push('/network-quality')
-      break
     case 'toggleTheme':
       appStore.updateThemeMode()
       break

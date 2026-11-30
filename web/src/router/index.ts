@@ -7,8 +7,7 @@ const router = createRouter({
   routes: [
     {
       path: '/network-quality',
-      name: 'network-quality',
-      component: () => import('@/views/NetworkQuality.vue'),
+      redirect: { name: 'home' },
     },
     {
       path: '/login',
