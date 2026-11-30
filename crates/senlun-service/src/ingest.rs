@@ -4,7 +4,7 @@ use crate::storage::{Storage, StorageError};
 use crate::{ApiError, HANDLER_TIMEOUT, map_storage_error, session_gate};
 use rusqlite::TransactionBehavior;
 use senlun_protocol::{ProbeBatch, SystemSnapshot};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -127,6 +127,10 @@ impl Storage {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut results = Vec::with_capacity(inputs.len());
+        // Neither configuration table changes in this transaction. The queue worker
+        // limits the options map to at most MAX_BATCH distinct authenticated nodes.
+        let mut options = HashMap::new();
+        let mut tasks = None;
         for input in inputs {
             tx.execute_batch("SAVEPOINT ingest_item")?;
             let result = match input {
@@ -134,12 +138,30 @@ impl Storage {
                     token_hash,
                     snapshot,
                     received_at,
-                } => Self::ingest_snapshot_tx(&tx, token_hash, snapshot, *received_at),
+                } => {
+                    if inputs.len() == 1 {
+                        Self::ingest_snapshot_tx(&tx, token_hash, snapshot, *received_at)
+                    } else {
+                        Self::ingest_snapshot_with_options(
+                            &tx,
+                            token_hash,
+                            snapshot,
+                            *received_at,
+                            Some(&mut options),
+                        )
+                    }
+                }
                 Input::Probes {
                     token,
                     batch,
                     received_at,
-                } => Self::ingest_probes_tx(&tx, token, batch, *received_at),
+                } => {
+                    if inputs.len() == 1 {
+                        Self::ingest_probes_tx(&tx, token, batch, *received_at)
+                    } else {
+                        Self::ingest_probes_with_tasks(&tx, token, batch, *received_at, &mut tasks)
+                    }
+                }
             };
             match result {
                 Ok(()) => {
