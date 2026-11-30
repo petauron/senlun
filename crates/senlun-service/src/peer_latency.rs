@@ -1,7 +1,7 @@
 //! Latest bounded, directional latency for administrator-registered node addresses.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     ops::Bound::{Excluded, Unbounded},
 };
@@ -515,25 +515,38 @@ fn compare_latency(a: &PeerLatency, b: &PeerLatency) -> std::cmp::Ordering {
         .then_with(|| a.node_id.cmp(&b.node_id))
 }
 
-pub(crate) fn best(
+pub(crate) fn best_by_source<'a>(
     db: &Connection,
     peers: &PeerDirectory,
-    id: &str,
+    ids: impl IntoIterator<Item = &'a str>,
     now: u64,
-) -> Result<Option<PeerLatency>, StorageError> {
-    if !peers.get(id).is_some_and(|node| node.online) {
-        return Ok(None);
+) -> Result<HashMap<String, PeerLatency>, StorageError> {
+    let online: Vec<_> = ids
+        .into_iter()
+        .filter(|id| peers.get(*id).is_some_and(|node| node.online))
+        .collect();
+    let mut best = HashMap::new();
+    if online.is_empty() {
+        return Ok(best);
     }
     let mut statement = db.prepare_cached(
-        "SELECT target_id,address,kind,status,latency_ms,issued_at_ms
+        "SELECT target_id,address,kind,status,latency_ms,issued_at_ms,source_id
          FROM peer_cache.peer_latencies
-         WHERE source_id=?1 AND status='ready' AND issued_at_ms>?2",
+         WHERE source_id IN (SELECT value FROM json_each(?1))
+           AND status='ready' AND issued_at_ms>?2 ORDER BY source_id",
     )?;
-    let mut rows = statement.query(params![id, integer(now) - integer(FRESHNESS_MS)])?;
-    let mut assigned = None;
-    let mut best: Option<PeerLatency> = None;
+    let mut rows = statement.query(params![
+        serde_json::json!(online).to_string(),
+        integer(now) - integer(FRESHNESS_MS)
+    ])?;
+    let mut previous = String::new();
+    let mut assigned = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        let assigned = assigned.get_or_insert_with(|| assigned_targets(peers, id));
+        let source: String = row.get(6)?;
+        if previous != source {
+            assigned = assigned_targets(peers, &source);
+            previous.clone_from(&source);
+        }
         let target: String = row.get(0)?;
         if assigned.contains(target.as_str())
             && let Some(peer) = peers.get(&target)
@@ -542,10 +555,10 @@ pub(crate) fn best(
             let result = latency(&target, peer, true, Some(&sample), now);
             if result.latency_ms.is_some()
                 && best
-                    .as_ref()
+                    .get(&source)
                     .is_none_or(|best| compare_latency(&result, best).is_lt())
             {
-                best = Some(result);
+                best.insert(source, result);
             }
         }
     }
@@ -565,6 +578,15 @@ mod tests {
         MAX_PEER_PROBE_INTERVAL_SECONDS, MIN_PEER_PROBE_INTERVAL_SECONDS, PROTOCOL_VERSION,
         PeerProbeSample,
     };
+
+    fn best(
+        db: &Connection,
+        peers: &PeerDirectory,
+        id: &str,
+        now: u64,
+    ) -> Result<Option<PeerLatency>, StorageError> {
+        Ok(best_by_source(db, peers, [id], now)?.remove(id))
+    }
 
     fn enroll(storage: &Storage, now: u64) -> EnrollmentResponse {
         let secret = storage.create_enrollment(60, now).unwrap();
@@ -822,6 +844,14 @@ mod tests {
             MAX_PEER_PROBE_TARGETS
         );
         let peers = directory(&db, issued, 60).unwrap();
+        // A cached success from a previous assignment must not win on read.
+        let outside = target_ids.first().unwrap();
+        let address = peers[outside].target.as_ref().unwrap().address.to_string();
+        db.execute(
+            "INSERT INTO peer_cache.peer_latencies VALUES(?1,?2,?3,'tcp','ready',0,?4)",
+            params![source.node_id, outside, address, integer(issued)],
+        )
+        .unwrap();
         let lowest = best(&db, &peers, &source.node_id, issued).unwrap().unwrap();
         assert_eq!(lowest.node_id, fastest);
     }
@@ -1028,6 +1058,33 @@ mod tests {
         } else {
             &second
         };
+        {
+            let db = storage.connection().unwrap();
+            let mut peers = directory(&db, now, 60).unwrap();
+            let ids = [source.node_id.as_str(), changed.node_id.as_str()];
+            let other = &rows[1].node_id;
+            let address = peers[other].target.as_ref().unwrap().address.to_string();
+            db.execute(
+                "INSERT INTO peer_cache.peer_latencies VALUES(?1,?2,?3,'tcp','ready',1,?4)",
+                params![changed.node_id, other, address, integer(now)],
+            )
+            .unwrap();
+            let winners = best_by_source(&db, &peers, ids, now).unwrap();
+            assert_eq!(winners[&source.node_id].node_id, changed.node_id);
+            assert_eq!(&winners[&changed.node_id].node_id, other);
+            db.execute(
+                "UPDATE peer_cache.peer_latencies SET address='192.0.2.1'
+                 WHERE source_id=?1 AND target_id=?2",
+                params![source.node_id, changed.node_id],
+            )
+            .unwrap();
+            let winners = best_by_source(&db, &peers, ids, now).unwrap();
+            assert_eq!(&winners[&source.node_id].node_id, other);
+            peers.get_mut(&changed.node_id).unwrap().online = false;
+            let winners = best_by_source(&db, &peers, ids, now).unwrap();
+            assert_eq!(winners.len(), 1);
+            assert_eq!(winners[&source.node_id].node_id, rows[1].node_id);
+        }
         configure(
             &storage,
             changed,

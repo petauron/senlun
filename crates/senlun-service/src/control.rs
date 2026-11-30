@@ -504,7 +504,7 @@ impl Storage {
             let mut value = serde_json::to_value(&options)
                 .map_err(|_| StorageError::InvalidInput("invalid node metadata"))?;
             value["disabled"] = json!(disabled.is_some());
-            let metadata = NodeMetadata::load(&db, &id, Some(&options), now, false, true)?;
+            let metadata = NodeMetadata::admin(&db, &id, &options, now)?;
             let (up, down) = metadata.local.unwrap_or_default();
             value["traffic_used_up"] = json!(up);
             value["traffic_used_down"] = json!(down);
@@ -1320,19 +1320,27 @@ fn local_usage(
         .prepare_cached(TRAFFIC_PERIOD_SQL)?
         .query_row([node], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    Ok(totals.and_then(|(cycle, up, down)| {
-        if cycle == integer(period_start(now, reset_day(options)))
-            || carry_existing_traffic(options, now)
-        {
-            Some((unsigned(up), unsigned(down)))
-        } else if options.is_some_and(|o| o.traffic_reset_transition.is_some()) {
-            None
-        } else {
-            Some((0, 0))
-        }
-    }))
+    Ok(totals.and_then(|row| usage_for_cycle(row, options, now)))
 }
 
+// A mismatched ledger can mean zero, unknown, or a carried balance.
+fn usage_for_cycle(
+    (cycle, up, down): (i64, i64, i64),
+    options: Option<&NodeOptions>,
+    now: u64,
+) -> Option<(u64, u64)> {
+    if cycle == integer(period_start(now, reset_day(options)))
+        || carry_existing_traffic(options, now)
+    {
+        Some((unsigned(up), unsigned(down)))
+    } else if options.is_some_and(|o| o.traffic_reset_transition.is_some()) {
+        None
+    } else {
+        Some((0, 0))
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn selected_traffic(
     db: &Connection,
     node: &str,
@@ -1543,46 +1551,100 @@ pub(crate) fn dashboard_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefiniti
 pub(crate) struct NodeMetadata {
     local: Option<(u64, u64)>,
     external: Option<crate::external_traffic::StoredTrafficSummary>,
-    selected: SelectedTraffic,
+    pub(crate) selected: SelectedTraffic,
+}
+
+pub(crate) struct TrafficBatch {
+    periods: HashMap<String, (i64, i64, i64)>,
+    external: HashMap<String, crate::external_traffic::StoredTrafficSummary>,
+}
+
+impl TrafficBatch {
+    // Statuses expose local counters even when the selected source is a provider.
+    // Clients expose configured external summaries even for locally billed nodes.
+    pub(crate) fn load<'a>(
+        db: &Connection,
+        nodes: impl Iterator<Item = (&'a str, Option<&'a NodeOptions>, bool)>,
+        clients: bool,
+    ) -> Result<Self, StorageError> {
+        let mut local_ids = Vec::new();
+        let mut external_ids = Vec::new();
+        for (id, options, status) in nodes {
+            let provider = options.is_some_and(|o| o.traffic_source == TrafficSource::Provider);
+            if status || !provider {
+                local_ids.push(id);
+            }
+            if clients || provider {
+                external_ids.push(id);
+            }
+        }
+        let mut periods = HashMap::new();
+        if !local_ids.is_empty() {
+            let mut statement = db.prepare_cached(
+                "SELECT node_id,cycle_start_ms,used_up,used_down FROM metrics.traffic_periods
+                 WHERE node_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let rows = statement.query_map([json!(local_ids).to_string()], |row| {
+                Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+            })?;
+            periods = rows.collect::<Result<_, _>>()?;
+        }
+        Ok(Self {
+            periods,
+            external: crate::external_traffic::traffic_summaries(db, &external_ids)?,
+        })
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        id: &str,
+        options: Option<&NodeOptions>,
+        now: u64,
+    ) -> NodeMetadata {
+        let local = self
+            .periods
+            .remove(id)
+            .and_then(|row| usage_for_cycle(row, options, now));
+        NodeMetadata::new(local, self.external.remove(id), options, now)
+    }
 }
 
 impl NodeMetadata {
-    pub(crate) fn load(
+    fn admin(
         db: &Connection,
-        node: &str,
+        id: &str,
+        options: &NodeOptions,
+        now: u64,
+    ) -> Result<Self, StorageError> {
+        let local = local_usage(db, id, Some(options), now)?;
+        let external = if options.traffic_source == TrafficSource::Provider {
+            crate::external_traffic::read_node_traffic_summary(db, id)?
+        } else {
+            None
+        };
+        Ok(Self::new(local, external, Some(options), now))
+    }
+
+    fn new(
+        local: Option<(u64, u64)>,
+        external: Option<crate::external_traffic::StoredTrafficSummary>,
         options: Option<&NodeOptions>,
         now: u64,
-        clients: bool,
-        statuses: bool,
-    ) -> Result<Self, StorageError> {
-        let provider = options.is_some_and(|o| o.traffic_source == TrafficSource::Provider);
-        let local = if statuses || !provider {
-            local_usage(db, node, options, now)?
-        } else {
-            None
-        };
-        let external = if clients || provider {
-            crate::external_traffic::read_node_traffic_summary(db, node)?
-        } else {
-            None
-        };
+    ) -> Self {
         let selected = select_traffic(options, now, local, external.as_ref());
-        Ok(Self {
+        Self {
             local,
             external,
             selected,
-        })
+        }
     }
 
     pub(crate) fn decorate_client(
         &self,
-        db: &Connection,
-        node: &str,
         value: &mut Value,
-        now: u64,
         options: Option<&NodeOptions>,
         extensions: Option<&Value>,
-    ) -> Result<(), StorageError> {
+    ) {
         if let Some(summary) = self.external.as_ref().filter(|s| s.enabled) {
             let last_success = if summary.snapshot_corrupt {
                 0
@@ -1599,9 +1661,7 @@ impl NodeMetadata {
         value["selected_traffic"] = json!(self.selected);
         if let Some(o) = options {
             crate::return_routes::decorate(o, value);
-            crate::return_routes::decorate_checks(db, node, value, now)?;
             crate::ip_unlock::decorate(o, value);
-            crate::ip_unlock::decorate_checks(db, node, value, now)?;
             value["traffic_source"] = json!(o.traffic_source);
             value["name"] = json!(o.name);
             if !o.region.is_empty() {
@@ -1636,7 +1696,6 @@ impl NodeMetadata {
                     .unwrap_or_default()
             );
         }
-        Ok(())
     }
 
     pub(crate) fn decorate_status(&self, value: &mut Value, extensions: &Value) {

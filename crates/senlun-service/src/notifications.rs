@@ -1,14 +1,17 @@
 //! Bounded alert evaluation and a durable webhook outbox. No network operation
 //! runs while holding the SQLite connection; the Service owns one sender worker.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    control::{AlertRule, Channel, NodeOptions, TrafficSource, selected_traffic, validate_webhook},
+    control::{AlertRule, Channel, NodeOptions, TrafficBatch, TrafficSource, validate_webhook},
     storage::{Storage, StorageError},
 };
 
@@ -135,18 +138,24 @@ impl Storage {
             tx.commit()?;
             return Ok(());
         }
-        let nodes = load_nodes(&tx, now_ms)?;
+        let mut rules = Vec::new();
+        {
+            let mut statement =
+                tx.prepare_cached("SELECT data FROM alert_rules ORDER BY id LIMIT ?1")?;
+            let records = statement.query_map(
+                [i64::try_from(MAX_RULES).expect("rule limit fits SQLite")],
+                |row| row.get::<_, String>(0),
+            )?;
+            for record in records {
+                rules.push(decode::<AlertRule>(&record?)?);
+            }
+        }
+        let nodes = load_nodes(&tx, now_ms, &rules)?;
         let occupied: i64 =
             tx.query_row("SELECT count(*) FROM alert_incidents", [], |row| row.get(0))?;
         let mut incident_slots =
             MAX_INCIDENTS.saturating_sub(usize::try_from(occupied).unwrap_or(MAX_INCIDENTS));
-        let mut rules = tx.prepare("SELECT data FROM alert_rules ORDER BY id LIMIT ?1")?;
-        let records = rules.query_map(
-            [i64::try_from(MAX_RULES).expect("rule limit fits SQLite")],
-            |row| row.get::<_, String>(0),
-        )?;
-        for record in records {
-            let rule: AlertRule = decode(&record?)?;
+        for rule in rules {
             if !rule.enabled {
                 tx.execute("DELETE FROM alert_deliveries WHERE incident_id IN (SELECT id FROM alert_incidents WHERE rule_id=?1)", [&rule.id])?;
                 tx.execute(
@@ -188,7 +197,6 @@ impl Storage {
                 }
             }
         }
-        drop(rules);
         tx.execute("DELETE FROM alert_deliveries WHERE incident_id IN (SELECT a.id FROM alert_incidents a JOIN nodes n ON n.id=a.node_id WHERE n.disabled_at_ms IS NOT NULL)", [])?;
         tx.execute(
             "UPDATE alert_incidents
@@ -317,7 +325,24 @@ pub(crate) fn retire_traffic_evaluation(
 
 // Percentages are approximate display/threshold values; byte counters stay exact in storage.
 #[allow(clippy::cast_precision_loss)]
-fn load_nodes(db: &Connection, now_ms: u64) -> Result<HashMap<String, NodeState>, StorageError> {
+fn load_nodes(
+    db: &Connection,
+    now_ms: u64,
+    rules: &[AlertRule],
+) -> Result<HashMap<String, NodeState>, StorageError> {
+    let mut all_traffic = false;
+    let mut target_ids = HashSet::new();
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.enabled && rule.metric == "traffic")
+    {
+        if rule.node_ids.is_empty() {
+            all_traffic = true;
+            break;
+        }
+        target_ids.extend(rule.node_ids.iter().map(String::as_str));
+    }
+    let mut targets = Vec::new();
     let mut statement = db.prepare(
         "SELECT n.id,n.name,n.created_at_ms,ns.last_seen_at_ms,o.data,
                 coalesce(s.cpu_usage_percent,json_extract(m.data,'$.last.cpu')),
@@ -340,9 +365,10 @@ fn load_nodes(db: &Connection, now_ms: u64) -> Result<HashMap<String, NodeState>
             .get::<_, Option<String>>(4)?
             .map(|raw| decode(&raw))
             .transpose()?;
-        let selection = selected_traffic(db, &row.get::<_, String>(0)?, options.as_ref(), now_ms)?;
+        let id: String = row.get(0)?;
+        let needs_traffic = all_traffic || target_ids.contains(id.as_str());
         nodes.insert(
-            row.get(0)?,
+            id.clone(),
             NodeState {
                 name: options
                     .as_ref()
@@ -353,11 +379,29 @@ fn load_nodes(db: &Connection, now_ms: u64) -> Result<HashMap<String, NodeState>
                 cpu: row.get(5)?,
                 memory: percentage(row.get(6)?, row.get(7)?),
                 disk: percentage(row.get(8)?, row.get(9)?),
-                traffic: selection.percentage,
-                traffic_source: selection.source,
-                expiry: options.and_then(|options| options.expired_at_unix_ms),
+                traffic: None,
+                traffic_source: options
+                    .as_ref()
+                    .map_or(TrafficSource::Local, |o| o.traffic_source),
+                expiry: options.as_ref().and_then(|o| o.expired_at_unix_ms),
             },
         );
+        if needs_traffic {
+            targets.push((id, options));
+        }
+    }
+    let mut batch = TrafficBatch::load(
+        db,
+        targets
+            .iter()
+            .map(|(id, o)| (id.as_str(), o.as_ref(), false)),
+        false,
+    )?;
+    for (id, options) in targets {
+        if let Some(node) = nodes.get_mut(&id) {
+            let selected = batch.take(&id, options.as_ref(), now_ms).selected;
+            node.traffic = selected.percentage;
+        }
     }
     Ok(nodes)
 }
@@ -872,6 +916,86 @@ mod tests {
     }
 
     #[test]
+    fn nontraffic_rules_do_not_require_either_traffic_table() {
+        let (_dir, storage, _) = configured_storage();
+        let mut disabled = rule("traffic");
+        disabled.id.clear();
+        disabled.enabled = false;
+        storage.save_alert_rule(&mut disabled).unwrap();
+        storage
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE metrics.traffic_periods;
+                 DROP TABLE external_traffic_sources",
+            )
+            .unwrap();
+        storage.evaluate_alerts(110_000, 90_000).unwrap();
+        assert_eq!(incident_status(&storage), "pending");
+    }
+
+    #[test]
+    fn mixed_rules_only_read_traffic_for_assigned_nodes() {
+        let (_dir, storage, provider) = configured_storage();
+        let local = crate::control_tests::enroll_node(&storage);
+        let now = crate::storage::unix_time_ms().unwrap();
+        storage
+            .ingest(
+                &crate::storage::hash_token(&local.agent_token),
+                &crate::control_tests::sample(now, 0, 0),
+                now,
+            )
+            .unwrap();
+        storage
+            .save_node_options(
+                &provider,
+                &mut NodeOptions {
+                    name: "provider".into(),
+                    currency: "USD".into(),
+                    traffic_source: TrafficSource::Provider,
+                    traffic_limit_type: "sum".into(),
+                    traffic_reset_day: 1,
+                    ..NodeOptions::default()
+                },
+            )
+            .unwrap();
+        set_provider_traffic(&storage, &provider, 95, now, "ok");
+        let mut cpu = rule("cpu");
+        cpu.id.clear();
+        cpu.threshold = 5.0;
+        cpu.duration_seconds = 0;
+        storage.save_alert_rule(&mut cpu).unwrap();
+        let mut traffic = rule("traffic");
+        traffic.id.clear();
+        traffic.duration_seconds = 0;
+        traffic.node_ids.push(provider.clone());
+        storage.save_alert_rule(&mut traffic).unwrap();
+        // The unassigned local ledger must never be opened, even with a site-wide CPU rule.
+        storage
+            .connection()
+            .unwrap()
+            .execute("DROP TABLE metrics.traffic_periods", [])
+            .unwrap();
+        storage.evaluate_alerts(now, 90_000).unwrap();
+        assert_eq!(incident_flags(&storage, &traffic.id).0, "firing");
+        assert_eq!(incident_flags(&storage, &cpu.id).0, "firing");
+        let db = storage.connection().unwrap();
+        let usage = |time| {
+            let nodes = load_nodes(&db, time, &[cpu.clone(), traffic.clone()]).unwrap();
+            assert_eq!(nodes[&local.node_id].traffic, None);
+            nodes[&provider].traffic
+        };
+        assert_eq!(usage(now + 90 * 60 * 1000), Some(95.0));
+        assert_eq!(usage(now + 90 * 60 * 1000 + 1), None);
+        db.execute(
+            "UPDATE external_traffic_sources SET snapshot='broken' WHERE node_id=?1",
+            [&provider],
+        )
+        .unwrap();
+        assert_eq!(usage(now), None);
+    }
+
+    #[test]
     fn offline_traffic_rolls_over_on_the_configured_billing_day() {
         let (_directory, storage, node_id) = configured_storage();
         let mut options = NodeOptions {
@@ -907,11 +1031,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_nodes(&db, billing_boundary - 1).unwrap()[&node_id].traffic,
+            load_nodes(&db, billing_boundary - 1, &[rule("traffic")]).unwrap()[&node_id].traffic,
             Some(90.0)
         );
         assert_eq!(
-            load_nodes(&db, billing_boundary).unwrap()[&node_id].traffic,
+            load_nodes(&db, billing_boundary, &[rule("traffic")]).unwrap()[&node_id].traffic,
             Some(0.0)
         );
         let retained: i64 = db

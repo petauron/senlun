@@ -1540,3 +1540,148 @@ fn empty_dashboard_probe_selection_needs_no_probe_tables() {
     assert_eq!(result["a"], [] as [serde_json::Value; 0]);
     assert_eq!(result["b"], [] as [serde_json::Value; 0]);
 }
+
+fn seed_collector_checks(storage: &Storage, first: &str, second: &str) {
+    let db = storage.connection().unwrap();
+    for (prefix, version) in [("return_route", "test"), ("ip_unlock", "old")] {
+        db.execute(
+            &format!("INSERT INTO {prefix}_collectors VALUES(?1,?2,1)"),
+            [first, version],
+        )
+        .unwrap();
+        for (family, state, expires) in [(6, "failed", 0), (4, "running", 1)] {
+            let sql = format!(
+                "INSERT INTO {prefix}_checks
+                 VALUES(?1,?2,?3,'addr',?4,'collector_error',10,11,12,?5)"
+            );
+            db.execute(
+                &sql,
+                rusqlite::params![first, family, family.to_string(), state, expires],
+            )
+            .unwrap();
+        }
+    }
+    db.execute(
+        "INSERT INTO ip_unlock_checks
+         VALUES(?1,6,'active','addr','pending','',15,0,0,?2)",
+        rusqlite::params![second, i64::MAX],
+    )
+    .unwrap();
+}
+
+#[test]
+fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() {
+    let (_dir, storage, first) = fixture();
+    let second = enroll_node(&storage);
+    let hidden = enroll_node(&storage);
+    let now = unix_time_ms().unwrap();
+    for node in [&first, &second, &hidden] {
+        let options = NodeOptions {
+            name: "collector".into(),
+            hidden: node.node_id == hidden.node_id,
+            traffic_reset_day: if node.node_id == first.node_id { 1 } else { 15 },
+            traffic_source: if node.node_id == second.node_id {
+                crate::control::TrafficSource::Provider
+            } else {
+                crate::control::TrafficSource::Local
+            },
+            traffic_limit_bytes: 100,
+            ..NodeOptions::default()
+        };
+        let db = storage.connection().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO node_options(node_id,data) VALUES(?1,?2)",
+            rusqlite::params![node.node_id, json!(options).to_string()],
+        )
+        .unwrap();
+        let cycle = crate::control::period_start(now, options.traffic_reset_day);
+        db.execute(
+            "INSERT INTO metrics.traffic_periods VALUES(?1,?2,100,100,30,20)",
+            rusqlite::params![node.node_id, crate::control::integer(cycle)],
+        )
+        .unwrap();
+    }
+    seed_collector_checks(&storage, &first.node_id, &second.node_id);
+    let config = crate::control::DashboardProbeConfig::default();
+    let projection = storage.emerald_dashboard(60, 100, &config).unwrap();
+    assert_eq!(projection.clients.len(), 2);
+    assert!(!projection.clients.contains_key(&hidden.node_id));
+    let client = &projection.clients[&first.node_id];
+    assert_eq!(client["selected_traffic"]["used_bytes"], 50);
+    assert_eq!(client["return_route_capability"], "ready");
+    assert_eq!(client["ip_unlock_capability"], "upgrade_required");
+    let second_client = &projection.clients[&second.node_id];
+    assert_eq!(second_client["selected_traffic"]["status"], "unconfigured");
+    for prefix in ["return_route", "ip_unlock"] {
+        let key = format!("{prefix}_checks");
+        let expected = json!([
+            {
+                "family": 4, "state": "failed", "error": "timeout",
+                "created_at_unix_ms": 10, "finished_at_unix_ms": 12
+            },
+            {
+                "family": 6, "state": "failed", "error": "collector_error",
+                "created_at_unix_ms": 10, "finished_at_unix_ms": 12
+            }
+        ]);
+        assert_eq!(client[&key], expected);
+    }
+    assert_eq!(second_client["return_route_checks"], json!([]));
+    assert_eq!(
+        second_client["ip_unlock_checks"],
+        json!([{
+            "family": 6, "state": "pending", "error": "",
+            "created_at_unix_ms": 15, "finished_at_unix_ms": 0
+        }])
+    );
+    assert!(client["peer_latency"].is_null());
+    for node in [&first, &second] {
+        let ids = std::slice::from_ref(&node.node_id);
+        let singleton = storage
+            .emerald_clients(60, 100, &config, Some(ids))
+            .unwrap();
+        assert_eq!(singleton.clients.len(), 1);
+        assert_eq!(
+            singleton.clients[&node.node_id],
+            projection.clients[&node.node_id]
+        );
+        assert_eq!(
+            projection.clients[&node.node_id]["selected_traffic"],
+            json!(local_traffic(&storage, &node.node_id, now))
+        );
+    }
+}
+
+#[test]
+fn batched_local_traffic_uses_each_nodes_schedule_at_rollover() {
+    let (_dir, storage, first) = fixture();
+    let second = enroll_node(&storage);
+    let now = utc_midnight(2026, time::Month::September, 15);
+    let options = |day| NodeOptions {
+        traffic_limit_bytes: 100,
+        traffic_reset_day: day,
+        ..NodeOptions::default()
+    };
+    let first_options = options(1);
+    let second_options = options(15);
+    let nodes = [
+        (first.node_id.as_str(), Some(&first_options), false),
+        (second.node_id.as_str(), Some(&second_options), false),
+    ];
+    let db = storage.connection().unwrap();
+    for (node, opts, _) in nodes {
+        let cycle = crate::control::period_start(now - 1, crate::control::reset_day(opts));
+        db.execute(
+            "INSERT INTO metrics.traffic_periods VALUES(?1,?2,60,30,60,30)",
+            rusqlite::params![node, crate::control::integer(cycle)],
+        )
+        .unwrap();
+    }
+    let mut batch = crate::control::TrafficBatch::load(&db, nodes.into_iter(), false).unwrap();
+    for ((node, opts, _), used) in nodes.into_iter().zip([90, 0]) {
+        let selected = batch.take(node, opts, now).selected;
+        assert_eq!(selected.used_bytes, Some(used));
+        let scalar = crate::control::selected_traffic(&db, node, opts, now).unwrap();
+        assert_eq!(json!(selected), json!(scalar));
+    }
+}

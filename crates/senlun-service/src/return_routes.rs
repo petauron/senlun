@@ -224,46 +224,6 @@ pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
       );")
 }
 
-pub(crate) fn decorate_checks(
-    db: &Connection,
-    node: &str,
-    value: &mut Value,
-    now: u64,
-) -> Result<(), StorageError> {
-    let available: Option<i64> = db
-        .prepare_cached(
-            "SELECT c.available FROM return_route_collectors c
-            JOIN nodes n ON n.id=c.node_id WHERE c.node_id=?1 AND c.agent_version=n.agent_version",
-        )?
-        .query_row([node], |r| r.get(0))
-        .optional()?;
-    value["return_route_capability"] = json!(match available {
-        Some(1) => "ready",
-        Some(_) => "unavailable",
-        None => "upgrade_required",
-    });
-    let mut stmt = db.prepare_cached("SELECT family,state,error,created_at_ms,finished_at_ms,expires_at_ms FROM return_route_checks WHERE node_id=?1 ORDER BY family")?;
-    let rows = stmt.query_map([node], |r| {
-        Ok((
-            r.get::<_, u8>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-        ))
-    })?;
-    let mut checks = Vec::new();
-    for row in rows {
-        let (family, state, error, created, finished, lease_end) = row?;
-        let timed_out =
-            matches!(state.as_str(), "pending" | "running") && unsigned(lease_end) <= now;
-        checks.push(json!({"family":family,"state":if timed_out {"failed"}else{&state},"error":if timed_out {"timeout"}else{&error},"created_at_unix_ms":unsigned(created),"finished_at_unix_ms":unsigned(finished)}));
-    }
-    value["return_route_checks"] = json!(checks);
-    Ok(())
-}
-
 impl Storage {
     pub(crate) fn route_status(&self, node: &str, now: u64) -> Result<Value, StorageError> {
         let db = self.connection()?;
@@ -272,7 +232,9 @@ impl Storage {
         let options: crate::control::NodeOptions = serde_json::from_str(&raw)
             .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
         decorate(&options, &mut value);
-        decorate_checks(&db, node, &mut value, now)?;
+        crate::collector_checks::Kind::ReturnRoute
+            .load(&db, &json!([node]).to_string(), now)?
+            .decorate(node, &mut value);
         Ok(value)
     }
 
