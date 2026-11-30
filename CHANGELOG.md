@@ -4,6 +4,13 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.8.0](https://github.com/petauron/senlun/compare/v0.7.1...v0.8.0) (2026-11-30)
+
+
+### Features
+
+* remove the standalone network quality dashboard ([#375](https://github.com/petauron/senlun/issues/375)) ([362297f](https://github.com/petauron/senlun/commit/362297f03d364cf9cac59ab414cd1bd7e305cf41)), closes [#374](https://github.com/petauron/senlun/issues/374)
+
 ## [0.7.1](https://github.com/petauron/senlun/compare/v0.7.0...v0.7.1) (2026-11-30)
 
 
