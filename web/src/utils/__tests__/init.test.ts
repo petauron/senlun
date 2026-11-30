@@ -96,7 +96,9 @@ describe('dashboard polling', () => {
   })
 
   it.each([30, 60])('polls only full dashboards at a configured %i second interval', async (seconds) => {
-    mocks.getPublicSettings.mockResolvedValue({ theme_settings: { dataUpdateInterval: seconds } })
+    mocks.getPublicSettings.mockResolvedValue({
+      theme_settings: { dataUpdateInterval: seconds },
+    })
     await initApp()
     await vi.advanceTimersByTimeAsync(seconds * 1000 - 1)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
@@ -106,12 +108,35 @@ describe('dashboard polling', () => {
   })
 
   it.each(['local', 'provider'])('updates live %s traffic and offline state while external usage waits for the dashboard', async (source) => {
-    const client = { uuid: 'a', external_traffic: { snapshot: { used_bytes: 4 } } }
-    const initial = { online: true, cpu: 12, selected_traffic: { source, used_bytes: 4 } }
-    const latest = { online: false, cpu: 0, selected_traffic: { source, used_bytes: 8 } }
-    mocks.getDashboard.mockResolvedValueOnce({ clients: { a: client }, statuses: { a: initial } })
+    const client = {
+      uuid: 'a',
+      external_traffic: {
+        snapshot: { used_bytes: 4 },
+      },
+    }
+    const initial = {
+      online: true,
+      cpu: 12,
+      selected_traffic: { source, used_bytes: 4 },
+    }
+    const latest = {
+      online: false,
+      cpu: 0,
+      selected_traffic: { source, used_bytes: 8 },
+    }
+    mocks.getDashboard.mockResolvedValueOnce({
+      clients: { a: client },
+      statuses: { a: initial },
+    })
     mocks.getDashboard.mockResolvedValue({
-      clients: { a: { ...client, external_traffic: { snapshot: { used_bytes: 10 } } } },
+      clients: {
+        a: {
+          ...client,
+          external_traffic: {
+            snapshot: { used_bytes: 10 },
+          },
+        },
+      },
       statuses: { a: latest },
     })
     mocks.getNodesLatestStatus.mockResolvedValue({ a: latest })
@@ -119,13 +144,21 @@ describe('dashboard polling', () => {
     await initApp()
     expect(store.nodesByUuid.get('a')).toMatchObject(initial)
     await vi.advanceTimersByTimeAsync(3000)
-    expect(store.nodesByUuid.get('a')).toMatchObject({ ...client, ...latest })
+    expect(store.nodesByUuid.get('a')).toMatchObject({
+      ...client,
+      ...latest,
+    })
     await vi.advanceTimersByTimeAsync(27_000)
     expect(store.nodesByUuid.get('a')?.external_traffic?.snapshot?.used_bytes).toBe(10)
   })
 
   it('compares against dashboard status keys even when a client has no snapshot', async () => {
-    mocks.getDashboard.mockResolvedValue({ clients: { a: { uuid: 'a' } }, statuses: {} })
+    mocks.getDashboard.mockResolvedValue({
+      clients: {
+        a: { uuid: 'a' },
+      },
+      statuses: {},
+    })
     await initApp()
     await vi.advanceTimersByTimeAsync(9000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
@@ -133,13 +166,31 @@ describe('dashboard polling', () => {
   })
 
   it.each([
-    [[], ['a']],
-    [['a'], []],
-    [['a'], ['b']],
+    [
+      [],
+      ['a'],
+    ],
+    [
+      ['a'],
+      [],
+    ],
+    [
+      ['a'],
+      ['b'],
+    ],
   ])('immediately reconciles status membership from %j to %j', async (before, after) => {
-    const statuses = (keys: string[]) => Object.fromEntries(keys.map(key => [key, { online: true }]))
-    mocks.getDashboard.mockResolvedValueOnce({ clients: {}, statuses: statuses(before) })
-    mocks.getDashboard.mockResolvedValue({ clients: {}, statuses: statuses(after) })
+    const statuses = (keys: string[]) => Object.fromEntries(keys.map(key => [
+      key,
+      { online: true },
+    ]))
+    mocks.getDashboard.mockResolvedValueOnce({
+      clients: {},
+      statuses: statuses(before),
+    })
+    mocks.getDashboard.mockResolvedValue({
+      clients: {},
+      statuses: statuses(after),
+    })
     mocks.getNodesLatestStatus.mockResolvedValue(statuses(after))
     await initApp()
     await vi.advanceTimersByTimeAsync(3000)
@@ -202,7 +253,12 @@ describe('dashboard polling', () => {
   })
 
   it('destroys polling and clears nodes on a current-session 401', async () => {
-    mocks.getDashboard.mockResolvedValueOnce({ clients: { a: { uuid: 'a' } }, statuses: {} })
+    mocks.getDashboard.mockResolvedValueOnce({
+      clients: {
+        a: { uuid: 'a' },
+      },
+      statuses: {},
+    })
     await initApp()
     mocks.getNodesLatestStatus.mockRejectedValueOnce(new RpcError(401, 'Unauthorized'))
     await vi.advanceTimersByTimeAsync(30_000)
@@ -216,7 +272,12 @@ describe('dashboard polling', () => {
     const store = useNodesStore()
     const initNodes = vi.spyOn(store, 'initNodes')
     const updateStatuses = vi.spyOn(store, 'updateNodeStatuses')
-    const privateDashboard = { clients: { a: { uuid: 'a', ipv4: '192.0.2.1' } }, statuses: { a: {} } }
+    const privateDashboard = {
+      clients: {
+        a: { uuid: 'a', ipv4: '192.0.2.1' },
+      },
+      statuses: { a: {} },
+    }
     const pending = deferred<object>()
     if (kind === 'initial') {
       mocks.getDashboard.mockReturnValueOnce(pending.promise)
@@ -240,7 +301,9 @@ describe('dashboard polling', () => {
     auth.epoch += 1
     expect(store.nodes).toHaveLength(0)
     expect(store.earthNodes).toHaveLength(0)
-    pending.resolve(kind === 'status' ? privateDashboard.statuses : privateDashboard)
+    pending.resolve(kind === 'status'
+      ? privateDashboard.statuses
+      : privateDashboard)
     await vi.advanceTimersByTimeAsync(0)
     expect(initNodes).toHaveBeenCalledTimes(1)
     expect(initNodes).toHaveBeenCalledWith({}, {})

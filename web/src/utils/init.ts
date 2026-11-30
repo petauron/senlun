@@ -34,7 +34,10 @@ class InitManager {
     this.appStore = useAppStore()
     this.nodesStore = useNodesStore()
     const auth = useAuthStore()
-    this.stopAuthWatch = watch([() => auth.loggedIn, () => auth.epoch], () => {
+    this.stopAuthWatch = watch([
+      () => auth.loggedIn,
+      () => auth.epoch,
+    ], () => {
       const epoch = ++this.authEpoch
       this.nodesStore.clearNodes()
       this.lastDashboardStatusKeys.clear()
