@@ -231,8 +231,11 @@ pub(crate) fn dashboard_probe_windows(
     let first = start.saturating_add(1);
     let mut visit = |rows: &mut rusqlite::Rows<'_>| -> Result<(), StorageError> {
         while let Some(row) = rows.next()? {
-            let index: usize = row.get(0)?;
-            let window = &mut windows[index];
+            let window = read_u64(row, 0)
+                .ok()
+                .and_then(|key| usize::try_from(key).ok())
+                .and_then(|index| windows.get_mut(index))
+                .ok_or(StorageError::InvalidInput("invalid probe index"))?;
             let contribution = ProbeTotals {
                 samples: read_u64(row, 1)?,
                 successful: read_u64(row, 2)?,
