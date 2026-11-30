@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { PeerLatency } from '@/utils/rpc'
+import { useDocumentVisibility } from '@vueuse/core'
 import { ref, watch } from 'vue'
 import { CardX } from '@/components/ui/card-x'
 import { getSharedApi } from '@/utils/api'
@@ -18,17 +19,27 @@ const labels: Record<PeerLatency['status'], string> = {
   failed: '探测失败',
 }
 
-watch(() => props.nodeId, (nodeId, _, onCleanup) => {
+const visibility = useDocumentVisibility()
+watch([
+  () => props.nodeId,
+  visibility,
+], ([nodeId, state], [previousId], onCleanup) => {
+  if (nodeId !== previousId) {
+    rows.value = []
+    loadState.value = 'loading'
+  }
+  if (state !== 'visible')
+    return
   const controller = new AbortController()
   let timer: number | undefined
-  rows.value = []
-  loadState.value = 'loading'
   onCleanup(() => {
     controller.abort()
     window.clearTimeout(timer)
   })
 
   async function refresh() {
+    if (document.hidden || controller.signal.aborted)
+      return
     try {
       const result = await getSharedApi().get<PeerLatency[]>(`v1/nodes/${encodeURIComponent(nodeId)}/peer-latency`, controller.signal)
       if (!controller.signal.aborted) {

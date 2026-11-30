@@ -276,38 +276,33 @@ const useNodesStore = defineStore('nodes', () => {
     lastEarthSnapshotAt = now
   }
 
+  function mergeNode(uuid: string, client: Client | null, status?: NodeStatus | null): void {
+    const index = nodes.value.findIndex(node => node.uuid === uuid)
+    if (!client) {
+      if (index !== -1)
+        nodes.value.splice(index, 1)
+      return
+    }
+    const base = createNodeFromClient(client)
+    const node = status ? updateNodeStatus(base, extractStatusData(status)) : base
+    if (index === -1)
+      nodes.value.push(node)
+    else
+      nodes.value[index] = node
+  }
+
+  function upsertNode(uuid: string, client: Client | null, status: NodeStatus | null): void {
+    mergeNode(uuid, client, status)
+    refreshEarthNodes(true)
+  }
+
   /**
    * 初始化节点数据（首次加载）
    */
   function initNodes(clients: Record<string, Client>, statuses: Record<string, NodeStatus>): void {
     const uuids = Object.keys(clients)
-    const existingUuids = new Set(nodes.value.map(n => n.uuid))
-
-    // 更新现有节点或添加新节点
-    uuids.forEach((uuid) => {
-      const client = clients[uuid]
-      if (!client)
-        return
-
-      const status = statuses[uuid]
-      const index = nodes.value.findIndex(n => n.uuid === uuid)
-
-      if (existingUuids.has(uuid) && index !== -1) {
-        // 更新现有节点
-        const baseNode = createNodeFromClient(client)
-        nodes.value[index] = status
-          ? updateNodeStatus(baseNode, extractStatusData(status))
-          : baseNode
-      }
-      else {
-        // 添加新节点
-        const newNode = createNodeFromClient(client)
-        nodes.value.push(status
-          ? updateNodeStatus(newNode, extractStatusData(status))
-          : newNode,
-        )
-      }
-    })
+    for (const [uuid, client] of Object.entries(clients))
+      mergeNode(uuid, client, statuses[uuid])
 
     // 移除不存在的节点
     const newUuids = new Set(uuids)
@@ -443,6 +438,7 @@ const useNodesStore = defineStore('nodes', () => {
     nodesByUuid,
     // 方法
     initNodes,
+    upsertNode,
     updateNodeStatuses,
     updateNodeClients,
     sortNodesByWeight,

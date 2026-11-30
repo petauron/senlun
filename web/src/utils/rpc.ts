@@ -351,8 +351,14 @@ export class KomariRpc {
     return this.client.call<DashboardResponse>('common:getDashboard')
   }
 
-  getNodesLatestStatus(): Promise<Record<string, NodeStatus>> {
-    return this.client.call<Record<string, NodeStatus>>('common:getNodesLatestStatus')
+  getNodes(params: { uuid: string }): Promise<Client | null> {
+    return this.client.call('common:getNodes', params)
+  }
+
+  getNodesLatestStatus(): Promise<Record<string, NodeStatus>>
+  getNodesLatestStatus(params: { uuid: string }): Promise<NodeStatus | null>
+  getNodesLatestStatus(params?: { uuid: string }): Promise<Record<string, NodeStatus> | NodeStatus | null> {
+    return this.client.call('common:getNodesLatestStatus', params)
   }
 
   getNodeRecentStatus(
