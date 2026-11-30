@@ -651,8 +651,8 @@ impl SnapshotUpload {
             && Some(confirmed) == hash.as_ref()
         {
             let compact = snapshot.clone().into_compact(confirmed.clone());
-            let response = post_snapshot(client, service_url, token, "snapshots/compact", &compact)
-                .await?;
+            let response =
+                post_snapshot(client, service_url, token, "snapshots/compact", &compact).await?;
             match response.status() {
                 StatusCode::NOT_FOUND => self.compact_unavailable = true,
                 StatusCode::CONFLICT => {}
@@ -1099,7 +1099,8 @@ mod tests {
             "disk_total_bytes": 1, "disk_used_bytes": 1, "network_receive_bytes_per_second": 0,
             "network_transmit_bytes_per_second": 0, "network_total_received_bytes": at,
             "network_total_transmitted_bytes": at
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     const OLD_ACK: &str = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;

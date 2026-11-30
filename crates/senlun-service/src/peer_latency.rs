@@ -235,11 +235,7 @@ impl PeerNode {
 }
 
 #[cfg(test)]
-fn directory(
-    db: &Connection,
-    now: u64,
-    offline: u64,
-) -> Result<PeerDirectory, StorageError> {
+fn directory(db: &Connection, now: u64, offline: u64) -> Result<PeerDirectory, StorageError> {
     let offline_ms = effective_offline_ms(db, offline.saturating_mul(1_000))?;
     load_directory(db, now, offline_ms, None)
 }
@@ -314,7 +310,8 @@ impl Storage {
         offline: u64,
     ) -> Result<PeerDirectory, StorageError> {
         let offline_ms = effective_offline_ms(db, offline.saturating_mul(1_000))?;
-        let generation = db.query_row("SELECT value FROM temp.peer_generation", [], |r| r.get(0))?;
+        let generation =
+            db.query_row("SELECT value FROM temp.peer_generation", [], |r| r.get(0))?;
         let external = db.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
         let stamp = (generation, external);
         let mut cache = self
@@ -769,7 +766,9 @@ mod tests {
         other.execute(update, [&target.node_id]).unwrap();
         assert_eq!(plan().targets[0].address.to_string(), "8.8.8.8");
         report_sample(&storage, &source, original, now + 1, now + 1, Some(5.0));
-        let rows = storage.peer_latencies(&source.node_id, now + 1, 60).unwrap();
+        let rows = storage
+            .peer_latencies(&source.node_id, now + 1, 60)
+            .unwrap();
         assert!(rows[0].latency_ms.is_none());
 
         storage
