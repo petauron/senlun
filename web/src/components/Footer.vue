@@ -28,7 +28,7 @@ const showIcp = computed(() => appStore.icpEnabled && appStore.icpNumber)
 const showPolice = computed(() => appStore.policeEnabled && appStore.policeNumber)
 const showFiling = computed(() => showIcp.value || showPolice.value)
 const showVisitorInfo = computed(() => appStore.visitorInfoCardEnabled
-  && (route.name === 'home' || route.name === 'instance-detail' || route.name === 'network-quality'))
+  && (route.name === 'home' || route.name === 'instance-detail'))
 </script>
 
 <template>

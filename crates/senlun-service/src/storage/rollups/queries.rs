@@ -384,40 +384,6 @@ pub(crate) fn probe_history(
     )
 }
 
-pub(crate) fn probe_comparison(
-    db: &Connection,
-    task: &ProbeDefinition,
-    start: u64,
-    end: u64,
-) -> Result<Vec<Value>, StorageError> {
-    let assigned: HashSet<_> = task.node_ids.iter().map(String::as_str).collect();
-    let mut totals = BTreeMap::<String, ProbeTotals>::new();
-    let mut visibility = BTreeMap::new();
-    probe_summaries(db, None, Some(&task.id), start, end, |p, _| {
-        if !assigned.is_empty() && !assigned.contains(p.node.as_str()) {
-            return Ok(());
-        }
-        let allowed = if let Some(value) = visibility.get(&p.node) {
-            *value
-        } else {
-            if visibility.len() >= 10000 {
-                return Err(StorageError::InvalidInput("comparison node limit exceeded"));
-            }
-            let value = visible(db, &p.node)?;
-            visibility.insert(p.node.clone(), value);
-            value
-        };
-        if allowed {
-            if totals.len() >= 10000 && !totals.contains_key(&p.node) {
-                return Err(StorageError::InvalidInput("node comparison limit exceeded"));
-            }
-            totals.entry(p.node.clone()).or_default().add(&p);
-        }
-        Ok(())
-    })?;
-    Ok(totals.into_iter().map(|(node,v)|json!({"node_id":node,"samples":v.samples,"loss_percent":v.loss(),"avg_latency_ms":v.average()})).collect())
-}
-
 pub(crate) fn probe_overview(
     db: &Connection,
     task: Option<&str>,

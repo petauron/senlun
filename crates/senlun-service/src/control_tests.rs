@@ -790,37 +790,25 @@ fn probes_are_assigned_idempotent_bounded_and_revocable() {
         storage.probe_history(&node.node_id, Some("unknown"), 1, now + 200),
         Err(StorageError::NotFound)
     ));
-    let comparison = storage.probe_comparison(&task.id, 1, now + 200).unwrap();
-    assert_eq!(comparison.len(), 1);
-    assert_eq!(comparison[0]["node_id"], node.node_id);
-    assert_eq!(comparison[0]["samples"], 2);
-    assert_eq!(comparison[0]["avg_latency_ms"], 1.0);
-    assert!(comparison[0].get("target").is_none());
+    assert_eq!(selected["summary"][0]["avg_latency_ms"], 1.0);
+    let later = now + 2 * 3_600_000;
     assert_eq!(
         storage
-            .probe_comparison(&task.id, 1, now + 2 * 3_600_000)
-            .unwrap()
-            .len(),
-        0
+            .probe_history(&node.node_id, Some(&task.id), 1, later)
+            .unwrap()["summary"],
+        json!([])
     );
     assert_eq!(
         storage
-            .probe_comparison(&task.id, 3, now + 2 * 3_600_000)
-            .unwrap()[0]["samples"],
+            .probe_history(&node.node_id, Some(&task.id), 3, later)
+            .unwrap()["summary"][0]["samples"],
         2
     );
+    storage.revoke_node(&node.node_id, now + 1000).unwrap();
     assert!(matches!(
-        storage.probe_comparison("unknown", 1, now + 200),
+        storage.probe_history(&node.node_id, Some(&task.id), 1, now + 1000),
         Err(StorageError::NotFound)
     ));
-    storage.revoke_node(&node.node_id, now + 1000).unwrap();
-    assert_eq!(
-        storage
-            .probe_comparison(&task.id, 1, now + 1000)
-            .unwrap()
-            .len(),
-        0
-    );
     assert!(matches!(
         storage.agent_runtime_config(&node.agent_token),
         Err(StorageError::Unauthorized)

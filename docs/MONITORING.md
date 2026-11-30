@@ -76,7 +76,7 @@ rejected rather than guessed.
 The detail page shows a time-bucketed chart spanning the requested window, with
 at most 1000 points per task and 12000 points per response. The latest 100 raw
 results remain available as a separate table. A selected probe task is filtered
-before aggregation; its summary and the cross-node comparison use all samples
+before aggregation; its summary uses all samples
 in the requested window. Empty chart buckets preserve long reporting gaps as
 breaks, while short gaps use bounded Emerald-style interpolation. Server receipt
 time controls ordering and retention;

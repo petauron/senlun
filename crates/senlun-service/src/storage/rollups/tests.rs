@@ -213,7 +213,7 @@ fn probe(task: &str, now: u64, latency: Option<f64>) -> ProbeResult {
 }
 
 #[test]
-fn single_task_history_and_comparison_preserve_results_and_visibility() {
+fn single_task_history_preserves_results_and_visibility() {
     let (_dir, storage, node) = fixture();
     let start = minute();
     let first = task(&storage, &node.node_id);
@@ -251,10 +251,6 @@ fn single_task_history_and_comparison_preserve_results_and_visibility() {
     assert_eq!(&selected["summary"][0], expected);
     assert_eq!(selected["summary"][0]["samples"], 2);
     assert_eq!(selected["summary"][0]["loss_percent"], 50.0);
-    assert_eq!(
-        storage.probe_comparison(&first.id, 1, now).unwrap().len(),
-        1
-    );
     storage
         .connection()
         .unwrap()
@@ -263,10 +259,10 @@ fn single_task_history_and_comparison_preserve_results_and_visibility() {
             [&node.node_id],
         )
         .unwrap();
-    assert_eq!(
-        storage.probe_comparison(&first.id, 1, now).unwrap().len(),
-        0
-    );
+    assert!(matches!(
+        storage.probe_history(&node.node_id, Some(&first.id), 1, now),
+        Err(StorageError::NotFound)
+    ));
 }
 
 #[test]
@@ -479,10 +475,7 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
         .unwrap();
     assert_eq!(history["summary"][0]["samples"], 33);
     assert_eq!(history["chart_source_points"], 33);
-    let db = storage.connection().unwrap();
-    let comparison = probe_comparison(&db, &task, start, start + 4000).unwrap();
-    assert_eq!(comparison[0]["samples"], 33);
-    assert_eq!(comparison[0]["avg_latency_ms"], 1.25);
+    assert_eq!(history["summary"][0]["avg_latency_ms"], 1.25);
 }
 
 #[test]

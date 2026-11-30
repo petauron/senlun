@@ -12,9 +12,7 @@ mod migration;
 mod queries;
 #[cfg(test)]
 mod tests;
-pub(crate) use queries::{
-    ProbeTotals, history, probe_comparison, probe_history, probe_overview, probe_summaries,
-};
+pub(crate) use queries::{ProbeTotals, history, probe_history, probe_overview, probe_summaries};
 
 pub(crate) const MINUTE: u64 = 60_000;
 const HOT_WINDOW: u64 = 10 * MINUTE;
