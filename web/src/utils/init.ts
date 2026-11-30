@@ -104,8 +104,12 @@ class InitManager {
       if (full) {
         // Join even failed requests before retrying so pending reads stay bounded.
         const [settings, snapshot] = await Promise.allSettled([
-          this.isInitialized ? undefined : getSharedApi().getPublicSettings(),
-          uuid ? this.readNode(uuid) : this.rpc.getDashboard(),
+          this.isInitialized
+            ? undefined
+            : getSharedApi().getPublicSettings(),
+          uuid
+            ? this.readNode(uuid)
+            : this.rpc.getDashboard(),
         ])
         if (stale())
           return
@@ -117,7 +121,9 @@ class InitManager {
           this.appStore.publicSettings = settings.value
         if ('client' in snapshot.value) {
           const { client, status } = snapshot.value
-          const visibleClient = client?.hidden && !useAuthStore().loggedIn ? null : client
+          const visibleClient = client?.hidden && !useAuthStore().loggedIn
+            ? null
+            : client
           this.nodesStore.upsertNode(snapshot.value.uuid, visibleClient, status)
         }
         else {

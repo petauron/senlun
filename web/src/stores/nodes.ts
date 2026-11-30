@@ -284,7 +284,9 @@ const useNodesStore = defineStore('nodes', () => {
       return
     }
     const base = createNodeFromClient(client)
-    const node = status ? updateNodeStatus(base, extractStatusData(status)) : base
+    const node = status
+      ? updateNodeStatus(base, extractStatusData(status))
+      : base
     if (index === -1)
       nodes.value.push(node)
     else

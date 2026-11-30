@@ -46,7 +46,9 @@ export function createSyntheticNodeRpc(
         const templateStatus = statuses[template.uuid]
         for (const override of overrides) {
           const client = { ...template, ...override }
-          const status = templateStatus ? { ...templateStatus, client: client.uuid } : null
+          const status = templateStatus
+            ? { ...templateStatus, client: client.uuid }
+            : null
           nodes.set(client.uuid, { client, status })
           clients[client.uuid] = client
           if (status)
@@ -59,8 +61,12 @@ export function createSyntheticNodeRpc(
       }
     }
 
-    const node = uuid ? nodes.get(uuid) : undefined
-    const result = body.method === 'common:getNodes' ? node?.client : node?.status
+    const node = uuid
+      ? nodes.get(uuid)
+      : undefined
+    const result = body.method === 'common:getNodes'
+      ? node?.client
+      : node?.status
     await route.fulfill({
       json: { jsonrpc: '2.0', id: body.id, result: result ?? null },
     })
