@@ -12,47 +12,70 @@ use std::collections::{BTreeMap, HashSet};
 // persisted samples remain in memory. After eviction or restart, use its
 // summary plus any as-yet-unpersisted hot rows. Partial shutdown buckets and
 // late arrivals therefore cannot create gaps or double counting.
-const SNAPSHOT_COVERED: &str = "CASE WHEN EXISTS(SELECT 1 FROM hot.snapshots h WHERE h.node_id=m.node_id
- AND h.persisted=1 AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000)
- THEN (SELECT sum(x.samples) FROM metrics.snapshot_minutes x WHERE x.node_id=m.node_id AND x.bucket_ms=m.bucket_ms)
- =(SELECT count(*) FROM hot.snapshots h WHERE h.node_id=m.node_id AND h.persisted=1
+const SNAPSHOT_COVERED: &str = "CASE WHEN EXISTS(
+ SELECT 1 FROM hot.snapshots h INDEXED BY snapshots_node_received
+ WHERE h.node_id=m.node_id AND h.persisted=1 AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000)
+ THEN (SELECT sum(x.samples) FROM metrics.snapshot_minutes x
+       WHERE x.node_id=m.node_id AND x.bucket_ms=m.bucket_ms)
+ =(SELECT count(*) FROM hot.snapshots h INDEXED BY snapshots_node_received
+ WHERE h.node_id=m.node_id AND h.persisted=1
  AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000) ELSE 0 END";
-const PROBE_COVERED: &str = "CASE WHEN EXISTS(SELECT 1 FROM hot.probe_results h
+const PROBE_COVERED: &str = "CASE WHEN EXISTS(
+ SELECT 1 FROM hot.probe_results h INDEXED BY probe_node_task_time
  WHERE h.node_id=m.node_id AND h.task_id=m.task_id AND h.persisted=1
  AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000)
  THEN (SELECT sum(x.samples) FROM metrics.probe_minutes x WHERE x.node_id=m.node_id
- AND x.task_id=m.task_id AND x.bucket_ms=m.bucket_ms)=(SELECT count(*) FROM hot.probe_results h
+ AND x.task_id=m.task_id AND x.bucket_ms=m.bucket_ms)
+ =(SELECT count(*) FROM hot.probe_results h INDEXED BY probe_node_task_time
  WHERE h.node_id=m.node_id AND h.task_id=m.task_id AND h.persisted=1
  AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000) ELSE 0 END";
 
-fn snapshots<F>(
-    db: &Connection,
-    node: &str,
-    start: u64,
-    end: u64,
-    mut visit: F,
-) -> Result<(), StorageError>
-where
-    F: FnMut(SnapshotMinute, u64) -> Result<(), StorageError>,
-{
-    let sql = format!(
+fn probe_hot_bucket(db: &Connection) -> rusqlite::Result<Option<i64>> {
+    db.prepare_cached(
+        "SELECT (min(received_at_ms)/60000)*60000 FROM hot.probe_results WHERE persisted=1",
+    )?
+    .query_row([], |r| r.get(0))
+}
+
+pub(super) fn snapshot_sql() -> (String, String) {
+    let hot = format!(
         "SELECT {SNAPSHOT_COLUMNS} FROM hot.snapshots s
       WHERE node_id=?1 AND received_at_ms BETWEEN ?2 AND ?3 AND
       (persisted=0 OR NOT EXISTS(SELECT 1 FROM metrics.snapshot_minutes m
         WHERE m.node_id=s.node_id AND m.bucket_ms=(s.received_at_ms/60000)*60000
         AND NOT ({SNAPSHOT_COVERED}))) ORDER BY received_at_ms,id"
     );
-    let mut statement = db.prepare(&sql)?;
+    let cold = format!(
+        "SELECT data FROM metrics.snapshot_minutes m WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3
+         AND CASE WHEN ?4 IS NULL OR m.bucket_ms<?4 THEN 1 ELSE NOT ({SNAPSHOT_COVERED}) END
+         ORDER BY bucket_ms"
+    );
+    (hot, cold)
+}
+
+fn snapshots<F>(
+    db: &Connection,
+    node: &str,
+    start: u64,
+    end: u64,
+    min_hot_bucket: Option<i64>,
+    mut visit: F,
+) -> Result<(), StorageError>
+where
+    F: FnMut(SnapshotMinute, u64) -> Result<(), StorageError>,
+{
+    let (hot, cold) = snapshot_sql();
+    let mut statement = db.prepare(&hot)?;
     let mut rows = statement.query(params![node, to_i64(start)?, to_i64(end)?])?;
     while let Some(row) = rows.next()? {
         visit(SnapshotMinute::one(history_row(row)?, read_u64(row, 1)?), 0)?;
     }
-    let mut statement=db.prepare(&format!("SELECT data FROM metrics.snapshot_minutes m
-        WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3 AND NOT ({SNAPSHOT_COVERED}) ORDER BY bucket_ms"))?;
+    let mut statement = db.prepare(&cold)?;
     let mut rows = statement.query(params![
         node,
         to_i64(start / MINUTE * MINUTE)?,
-        to_i64(end / MINUTE * MINUTE)?
+        to_i64(end / MINUTE * MINUTE)?,
+        min_hot_bucket
     ])?;
     while let Some(row) = rows.next()? {
         visit(decode(&row.get::<_, String>(0)?)?, MINUTE)?;
@@ -67,11 +90,16 @@ pub(crate) fn history(
     end: u64,
     limit: u32,
 ) -> Result<HistorySeries, StorageError> {
+    let min_hot_bucket = db
+        .prepare_cached(
+            "SELECT (min(received_at_ms)/60000)*60000 FROM hot.snapshots WHERE persisted=1",
+        )?
+        .query_row([], |r| r.get(0))?;
     let mut source = 0;
     let mut first = None::<u64>;
     let mut last = None::<u64>;
     let mut resolution = 0;
-    snapshots(db, node, start, end, |summary, r| {
+    snapshots(db, node, start, end, min_hot_bucket, |summary, r| {
         source += summary.samples;
         first = Some(first.map_or(summary.first_received, |v| v.min(summary.first_received)));
         last = Some(last.map_or(summary.last_received, |v| v.max(summary.last_received)));
@@ -90,7 +118,7 @@ pub(crate) fn history(
         1
     };
     let mut groups = BTreeMap::<u64, SnapshotMinute>::new();
-    snapshots(db, node, start, end, |summary, _| {
+    snapshots(db, node, start, end, min_hot_bucket, |summary, _| {
         let key = if limit == 1 {
             0
         } else {
@@ -122,59 +150,53 @@ pub(crate) fn history(
     })
 }
 
-pub(crate) fn probe_summaries<F>(
-    db: &Connection,
-    node: Option<&str>,
-    task: Option<&str>,
-    start: u64,
-    end: u64,
-    mut visit: F,
-) -> Result<(), StorageError>
-where
-    F: FnMut(ProbeMinute, u64) -> Result<(), StorageError>,
-{
+pub(super) fn probe_summary_sql(by_node: bool, by_task: bool) -> (String, String) {
     // Fixed predicates let SQLite seek by node and task when provided.
-    let hot_node = if node.is_some() {
-        " AND s.node_id=?1"
-    } else {
-        ""
-    };
-    let hot_task = if task.is_some() {
-        " AND s.task_id=?2"
-    } else {
-        ""
-    };
-    let mut statement = db.prepare(&format!(
+    let hot_node = if by_node { " AND s.node_id=?1" } else { "" };
+    let hot_task = if by_task { " AND s.task_id=?2" } else { "" };
+    let hot = format!(
         "SELECT s.node_id,s.task_id,s.collected_at_ms,s.received_at_ms,s.latency_ms,s.success,s.error
         FROM hot.probe_results s WHERE s.received_at_ms BETWEEN ?3 AND ?4{hot_node}{hot_task}
         AND (s.persisted=0 OR NOT EXISTS(
         SELECT 1 FROM metrics.probe_minutes m WHERE m.node_id=s.node_id AND m.task_id=s.task_id
         AND m.bucket_ms=(s.received_at_ms/60000)*60000 AND NOT ({PROBE_COVERED}))) ORDER BY s.received_at_ms,s.id"
-    ))?;
+    );
+    let minute_node = if by_node { " AND m.node_id=?1" } else { "" };
+    let minute_task = if by_task { " AND m.task_id=?2" } else { "" };
+    let cold = format!(
+        "SELECT data FROM metrics.probe_minutes m
+        WHERE m.bucket_ms BETWEEN ?3 AND ?4{minute_node}{minute_task}
+        AND CASE WHEN ?5 IS NULL OR m.bucket_ms<?5 THEN 1 ELSE NOT ({PROBE_COVERED}) END
+        ORDER BY m.bucket_ms"
+    );
+    (hot, cold)
+}
+
+fn probe_summaries<F>(
+    db: &Connection,
+    node: Option<&str>,
+    task: Option<&str>,
+    start: u64,
+    end: u64,
+    min_hot_bucket: Option<i64>,
+    mut visit: F,
+) -> Result<(), StorageError>
+where
+    F: FnMut(ProbeMinute, u64) -> Result<(), StorageError>,
+{
+    let (hot, cold) = probe_summary_sql(node.is_some(), task.is_some());
+    let mut statement = db.prepare(&hot)?;
     let mut rows = statement.query(params![node, task, to_i64(start)?, to_i64(end)?])?;
     while let Some(row) = rows.next()? {
         visit(ProbeMinute::from_row(row)?, 0)?;
     }
-    let minute_node = if node.is_some() {
-        " AND m.node_id=?1"
-    } else {
-        ""
-    };
-    let minute_task = if task.is_some() {
-        " AND m.task_id=?2"
-    } else {
-        ""
-    };
-    let mut statement = db.prepare(&format!(
-        "SELECT data FROM metrics.probe_minutes m
-        WHERE m.bucket_ms BETWEEN ?3 AND ?4{minute_node}{minute_task}
-        AND NOT ({PROBE_COVERED}) ORDER BY m.bucket_ms"
-    ))?;
+    let mut statement = db.prepare(&cold)?;
     let mut rows = statement.query(params![
         node,
         task,
         to_i64(start / MINUTE * MINUTE)?,
-        to_i64(end / MINUTE * MINUTE)?
+        to_i64(end / MINUTE * MINUTE)?,
+        min_hot_bucket
     ])?;
     while let Some(row) = rows.next()? {
         visit(decode(&row.get::<_, String>(0)?)?, MINUTE)?;
@@ -222,11 +244,7 @@ pub(crate) fn dashboard_probe_windows(
         return Ok(windows);
     }
     let keys = super::encode(&pairs)?;
-    let min_hot_bucket: Option<i64> = db
-        .prepare_cached(
-            "SELECT (min(received_at_ms)/60000)*60000 FROM hot.probe_results WHERE persisted=1",
-        )?
-        .query_row([], |r| r.get(0))?;
+    let min_hot_bucket = probe_hot_bucket(db)?;
     let (cold, hot) = dashboard_probe_sql();
     let first = start.saturating_add(1);
     let mut visit = |rows: &mut rusqlite::Rows<'_>| -> Result<(), StorageError> {
@@ -326,6 +344,23 @@ impl ProbeStatistics {
     }
 }
 
+pub(super) fn quantiles_sql() -> String {
+    format!(
+        "WITH samples(value,weight) AS (
+        SELECT latency_ms,1 FROM hot.probe_results s WHERE node_id=?1 AND task_id=?2
+          AND received_at_ms BETWEEN ?3 AND ?4 AND success=1 AND latency_ms IS NOT NULL
+          AND (persisted=0 OR NOT EXISTS(SELECT 1 FROM metrics.probe_minutes m
+            WHERE m.node_id=s.node_id AND m.task_id=s.task_id
+            AND m.bucket_ms=(s.received_at_ms/60000)*60000 AND NOT ({PROBE_COVERED})))
+        UNION ALL
+        SELECT json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')
+        FROM metrics.probe_minutes m,json_each(m.data,'$.latencies') j
+        WHERE node_id=?1 AND task_id=?2 AND bucket_ms BETWEEN ?5 AND ?6
+          AND CASE WHEN ?7 IS NULL OR m.bucket_ms<?7 THEN 1 ELSE NOT ({PROBE_COVERED}) END
+        ) SELECT value,sum(weight) FROM samples GROUP BY value ORDER BY value"
+    )
+}
+
 // Let SQLite merge/sort counted latency values using its bounded cache and
 // mature temporary sorter. Application memory holds only six percentile ranks,
 // even when all values differ across a long retained range.
@@ -337,31 +372,20 @@ pub(super) fn quantiles(
     start: u64,
     end: u64,
     total: u64,
+    min_hot_bucket: Option<i64>,
 ) -> Result<[Option<f64>; 5], StorageError> {
     if total == 0 {
         return Ok([None; 5]);
     }
-    let sql = format!(
-        "WITH samples(value,weight) AS (
-        SELECT latency_ms,1 FROM hot.probe_results s WHERE node_id=?1 AND task_id=?2
-          AND received_at_ms BETWEEN ?3 AND ?4 AND success=1 AND latency_ms IS NOT NULL
-          AND (persisted=0 OR NOT EXISTS(SELECT 1 FROM metrics.probe_minutes m
-            WHERE m.node_id=s.node_id AND m.task_id=s.task_id
-            AND m.bucket_ms=(s.received_at_ms/60000)*60000 AND NOT ({PROBE_COVERED})))
-        UNION ALL
-        SELECT json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')
-        FROM metrics.probe_minutes m,json_each(m.data,'$.latencies') j
-        WHERE node_id=?1 AND task_id=?2 AND bucket_ms BETWEEN ?5 AND ?6 AND NOT ({PROBE_COVERED})
-        ) SELECT value,sum(weight) FROM samples GROUP BY value ORDER BY value"
-    );
-    let mut statement = db.prepare(&sql)?;
+    let mut statement = db.prepare(&quantiles_sql())?;
     let mut rows = statement.query(params![
         node,
         task,
         to_i64(start)?,
         to_i64(end)?,
         to_i64(start / MINUTE * MINUTE)?,
-        to_i64(end / MINUTE * MINUTE)?
+        to_i64(end / MINUTE * MINUTE)?,
+        min_hot_bucket
     ])?;
     let ranks = [50_u64, 95, 99].map(|p| (total - 1) * p);
     let mut selected = [[None::<f64>; 2]; 3];
@@ -396,6 +420,15 @@ pub(super) fn quantiles(
     Ok([min, max, percentile(0), percentile(1), percentile(2)])
 }
 
+pub(super) fn persisted_probe_sql() -> String {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM metrics.probe_minutes m
+         WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3
+         AND task_id IN(SELECT value FROM json_each(?4))
+         AND CASE WHEN ?5 IS NULL OR m.bucket_ms<?5 THEN 1 ELSE NOT ({PROBE_COVERED}) END)"
+    )
+}
+
 pub(crate) fn probe_history(
     db: &Connection,
     node: &str,
@@ -405,9 +438,18 @@ pub(crate) fn probe_history(
 ) -> Result<Value, StorageError> {
     let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
     let points_per_task = 1000_usize.min(12000 / tasks.len().max(1));
-    let persisted:bool=db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM metrics.probe_minutes m
-        WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3 AND task_id IN(SELECT value FROM json_each(?4))
-        AND NOT ({PROBE_COVERED}))"),params![node,to_i64(start/MINUTE*MINUTE)?,to_i64(end/MINUTE*MINUTE)?,json!(ids).to_string()],|r|r.get(0))?;
+    let min_bucket = probe_hot_bucket(db)?;
+    let persisted: bool = db.query_row(
+        &persisted_probe_sql(),
+        params![
+            node,
+            to_i64(start / MINUTE * MINUTE)?,
+            to_i64(end / MINUTE * MINUTE)?,
+            json!(ids).to_string(),
+            min_bucket
+        ],
+        |r| r.get(0),
+    )?;
     let width = end
         .saturating_sub(start)
         .saturating_add(1)
@@ -434,6 +476,7 @@ pub(crate) fn probe_history(
         selected_task,
         start,
         end,
+        min_bucket,
         |p, resolution| {
             if !ids.contains(p.task.as_str()) {
                 return Ok(());
@@ -454,7 +497,8 @@ pub(crate) fn probe_history(
     )?;
     let mut summary = Vec::new();
     for (task, p) in &summaries {
-        let [min, max, p50, p95, p99] = quantiles(db, node, task, start, end, p.total.successful)?;
+        let total = p.total.successful;
+        let [min, max, p50, p95, p99] = quantiles(db, node, task, start, end, total, min_bucket)?;
         let ratio = p50
             .zip(p99)
             .and_then(|(a, b)| (a > 0.0 && b >= a).then(|| (b - a) / a.clamp(10.0, 50.0)));
@@ -488,7 +532,7 @@ pub(crate) fn probe_overview(
     let mut records = BTreeMap::new();
     let mut visibility = BTreeMap::new();
     let mut ordinal = 0_u64;
-    probe_summaries(db, None, task, start, end, |p, resolution| {
+    let visit = |p: ProbeMinute, resolution: u64| {
         let allowed = if let Some(v) = visibility.get(&p.node) {
             *v
         } else {
@@ -509,6 +553,8 @@ pub(crate) fn probe_overview(
             }
         }
         Ok(())
-    })?;
+    };
+    let min_hot_bucket = probe_hot_bucket(db)?;
+    probe_summaries(db, None, task, start, end, min_hot_bucket, visit)?;
     Ok(records.into_values().rev().collect())
 }

@@ -31,7 +31,8 @@ const SNAPSHOT_DUPLICATE_SQL: &str =
 const SNAPSHOT_BUCKET_COUNT_SQL: &str = "SELECT
     coalesce((SELECT sum(samples) FROM (SELECT samples FROM snapshot_minutes
         WHERE node_id=?1 AND bucket_ms=?2 LIMIT 65)),0) +
-    (SELECT count(*) FROM hot.snapshots WHERE node_id=?1 AND received_at_ms>=?2
+    (SELECT count(*) FROM hot.snapshots INDEXED BY snapshots_node_received
+        WHERE node_id=?1 AND received_at_ms>=?2
         AND received_at_ms<?2+60000 AND persisted=0)";
 pub(crate) const RETENTION_PRUNE_BATCH_SIZE: usize = 10_000;
 
