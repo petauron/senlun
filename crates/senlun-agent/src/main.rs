@@ -26,6 +26,8 @@ use senlun_protocol::{
     EnrollmentRequest, EnrollmentResponse, PROTOCOL_VERSION, SnapshotResponse, SystemSnapshot,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use sysinfo::DiskRefreshKind;
 use sysinfo::{Disks, Networks, System};
 use tempfile::NamedTempFile;
 use tokio::{
@@ -271,6 +273,9 @@ struct Collector {
     networks: Networks,
     last_network_refresh: Instant,
     operating_system: String,
+    kernel_version: String,
+    architecture: String,
+    cpu_name: String,
 }
 
 impl Collector {
@@ -281,9 +286,19 @@ impl Collector {
         thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
         system.refresh_cpu_all();
 
+        #[cfg(unix)]
+        let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing())?;
+        #[cfg(not(unix))]
+        let disks = Disks::new_with_refreshed_list()?;
         Ok(Self {
+            cpu_name: system
+                .cpus()
+                .first()
+                .map_or_else(String::new, |cpu| cpu.brand().to_owned()),
+            kernel_version: System::kernel_long_version()?,
+            architecture: System::cpu_arch(),
             system,
-            disks: Disks::new_with_refreshed_list()?,
+            disks,
             networks: Networks::new_with_refreshed_list()?,
             last_network_refresh: Instant::now(),
             operating_system: extended_metrics::operating_system()
@@ -294,25 +309,14 @@ impl Collector {
     }
 
     fn disk_totals(&self, allowed: Option<&HashSet<String>>) -> (u64, u64) {
-        let mut seen_disks = HashSet::new();
-        let mut total_bytes = 0_u64;
-        let mut used_bytes = 0_u64;
-        for disk in &self.disks {
+        sum_distinct_disks(self.disks.iter().filter_map(|disk| {
             let mount_point = disk.mount_point().to_string_lossy();
             if allowed.is_some_and(|mounts| !mounts.contains(mount_point.as_ref())) {
-                continue;
+                return None;
             }
-            let Some((disk_total, disk_used)) = disk_usage(disk) else {
-                continue;
-            };
-            let identity = (disk.name().to_string_lossy().into_owned(), disk_total);
-            if disk_total == 0 || !seen_disks.insert(identity) {
-                continue;
-            }
-            total_bytes = total_bytes.saturating_add(disk_total);
-            used_bytes = used_bytes.saturating_add(disk_used);
-        }
-        (total_bytes, clamp_used_to_total(used_bytes, total_bytes))
+            let (total, used) = disk_usage(disk)?;
+            Some((disk.name().to_string_lossy(), total, used))
+        }))
     }
 
     fn collect(
@@ -322,6 +326,10 @@ impl Collector {
     ) -> Result<SystemSnapshot, Box<dyn Error + Send + Sync>> {
         self.system.refresh_memory();
         self.system.refresh_cpu_usage();
+        #[cfg(unix)]
+        self.disks
+            .refresh_specifics(true, DiskRefreshKind::nothing());
+        #[cfg(not(unix))]
         self.disks.refresh(true);
 
         let elapsed = self.last_network_refresh.elapsed();
@@ -349,12 +357,6 @@ impl Collector {
                 network_total_transmitted.saturating_add(network.total_transmitted());
         }
         let load = System::load_average()?;
-        let cpu_name = self
-            .system
-            .cpus()
-            .first()
-            .map(|cpu| cpu.brand().to_owned())
-            .unwrap_or_default();
         let collected_at = SystemTime::now().duration_since(UNIX_EPOCH)?;
 
         let memory_total_bytes = self.system.total_memory();
@@ -369,9 +371,9 @@ impl Collector {
             host_name: Some(config.node_name.clone()),
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             operating_system: self.operating_system.clone(),
-            kernel_version: System::kernel_long_version()?,
-            architecture: System::cpu_arch(),
-            cpu_name,
+            kernel_version: self.kernel_version.clone(),
+            architecture: self.architecture.clone(),
+            cpu_name: self.cpu_name.clone(),
             cpu_cores: self.system.cpus().len().try_into()?,
             virtualization: config.virtualization.clone(),
             region: config.region.clone(),
@@ -909,6 +911,21 @@ fn include_network_interface(name: &str, allowed: Option<&HashSet<String>>) -> b
     )
 }
 
+fn sum_distinct_disks<'a>(
+    disks: impl Iterator<Item = (std::borrow::Cow<'a, str>, u64, u64)>,
+) -> (u64, u64) {
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0_u64;
+    let mut used_bytes = 0_u64;
+    for (name, total, used) in disks {
+        if total > 0 && seen.insert((name, total)) {
+            total_bytes = total_bytes.saturating_add(total);
+            used_bytes = used_bytes.saturating_add(used);
+        }
+    }
+    (total_bytes, clamp_used_to_total(used_bytes, total_bytes))
+}
+
 #[cfg(unix)]
 fn disk_usage(disk: &sysinfo::Disk) -> Option<(u64, u64)> {
     // Komari counts allocated blocks as used; blocks reserved for the
@@ -946,6 +963,46 @@ fn rate_per_second(bytes: u64, elapsed: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_totals_count_each_nonempty_name_and_capacity_pair_once() {
+        let disks = [
+            ("root".into(), 100, 70),
+            ("root".into(), 100, 80),
+            ("root".into(), 200, 90),
+            ("data".into(), 100, 20),
+            ("empty".into(), 0, 10),
+        ];
+        assert_eq!(sum_distinct_disks(disks.into_iter()), (400, 180));
+    }
+
+    #[test]
+    fn snapshot_uses_cached_host_metadata() {
+        let mut collector = Collector::new_blocking().unwrap();
+        "cached kernel".clone_into(&mut collector.kernel_version);
+        "cached architecture".clone_into(&mut collector.architecture);
+        "cached CPU".clone_into(&mut collector.cpu_name);
+        let config = HostCollectionConfig {
+            node_name: "test".to_owned(),
+            virtualization: String::new(),
+            region: String::new(),
+            group: String::new(),
+            disk_mount_points: None,
+            network_interfaces: Some(HashSet::new()),
+        };
+        let snapshot = collector
+            .collect(&config, extended_metrics::ExtendedSnapshot::default())
+            .unwrap();
+        #[cfg(unix)]
+        assert!(snapshot.disk_total_bytes > 0);
+        assert_eq!(snapshot.kernel_version, "cached kernel");
+        assert_eq!(snapshot.architecture, "cached architecture");
+        assert_eq!(snapshot.cpu_name, "cached CPU");
+        assert_eq!(
+            usize::try_from(snapshot.cpu_cores).unwrap(),
+            collector.system.cpus().len()
+        );
+    }
 
     #[tokio::test]
     async fn slow_snapshot_delivery_keeps_only_the_latest_pending_sample() {
