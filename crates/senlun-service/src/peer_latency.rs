@@ -780,7 +780,7 @@ mod tests {
             )
             .unwrap();
         let before = loaded();
-        assert!(plan().targets.is_empty());
+        assert_eq!(plan().targets, [] as [PeerProbeTarget; 0]);
         assert_eq!(loaded(), before);
         heartbeat(&storage, &target, now + 3000);
         assert_eq!(plan().targets.len(), 1);
@@ -792,7 +792,7 @@ mod tests {
                 [&target.node_id],
             )
             .unwrap();
-        assert!(plan().targets.is_empty());
+        assert_eq!(plan().targets, [] as [PeerProbeTarget; 0]);
     }
 
     #[test]
