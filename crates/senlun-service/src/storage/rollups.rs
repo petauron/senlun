@@ -105,6 +105,8 @@ impl SnapshotMinute {
             self.last.clone_from(&other.last);
         }
     }
+    // Reference implementation for history equivalence tests.
+    #[cfg(test)]
     // Display aggregates may round byte-valued gauges; the independent traffic
     // ledger and the last cumulative counter values remain integers.
     #[allow(
@@ -161,6 +163,94 @@ impl SnapshotMinute {
     }
 }
 
+// Cold history skips write-side deduplication state.
+#[derive(Deserialize)]
+struct ReadSnapshotMinute {
+    samples: u64,
+    first_received: u64,
+    last_received: u64,
+    metrics: BTreeMap<String, Statistic>,
+    last: Value,
+}
+
+impl From<SnapshotMinute> for ReadSnapshotMinute {
+    fn from(minute: SnapshotMinute) -> Self {
+        Self {
+            samples: minute.samples,
+            first_received: minute.first_received,
+            last_received: minute.last_received,
+            metrics: minute.metrics,
+            last: minute.last,
+        }
+    }
+}
+
+impl ReadSnapshotMinute {
+    fn merge_owned(&mut self, other: Self) {
+        self.samples += other.samples;
+        self.first_received = self.first_received.min(other.first_received);
+        for (name, stat) in other.metrics {
+            self.metrics
+                .entry(name)
+                .and_modify(|v| v.merge(&stat))
+                .or_insert(stat);
+        }
+        if other.last_received >= self.last_received {
+            self.last_received = other.last_received;
+            self.last = other.last;
+        }
+    }
+
+    // Display aggregates may round byte-valued gauges; the independent traffic
+    // ledger and the last cumulative counter values remain integers.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn into_record(self, resolution: u64) -> Value {
+        let mut value = self.last;
+        let mut peaks = serde_json::Map::new();
+        for (name, stat) in self.metrics {
+            let keep_last = matches!(
+                name.as_str(),
+                "net_total_up" | "net_total_down" | "clock_skew_ms"
+            );
+            if (self.samples > 1 || resolution > 0) && !keep_last {
+                let v = if matches!(
+                    name.as_str(),
+                    "ram_total" | "swap_total" | "disk_total" | "temp"
+                ) {
+                    stat.max
+                } else {
+                    stat.sum / stat.count as f64
+                };
+                value[&name] = if matches!(
+                    name.as_str(),
+                    "cpu"
+                        | "gpu"
+                        | "temp"
+                        | "load"
+                        | "load5"
+                        | "load15"
+                        | "connections"
+                        | "connections_udp"
+                ) {
+                    json!(v)
+                } else {
+                    json!(v.max(0.0) as u64)
+                };
+            }
+            peaks.insert(name, json!(stat.max));
+        }
+        value["time"] = json!(format_timestamp(self.last_received));
+        value["samples"] = json!(self.samples);
+        value["resolution_ms"] = json!(resolution);
+        value["peaks"] = Value::Object(peaks);
+        value
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProbeMinute {
     pub node: String,
@@ -181,15 +271,25 @@ pub(crate) struct ProbeMinute {
     pub last_success: Option<(u64, f64)>,
     pub recent_ids: BTreeSet<String>,
 }
-impl ProbeMinute {
+#[derive(Deserialize)]
+struct ReadProbeMinute {
+    node: String,
+    task: String,
+    samples: u64,
+    successful: u64,
+    latency_sum: f64,
+    last_received: u64,
+    last_collected: u64,
+    last_latency: Option<f64>,
+    last_error: Option<String>,
+    last_success: Option<(u64, f64)>,
+}
+
+impl ReadProbeMinute {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let latency: Option<f64> = row.get(4)?;
         let successful: bool = row.get(5)?;
         let error: Option<String> = row.get(6)?;
-        let mut errors = BTreeMap::new();
-        if let Some(e) = &error {
-            errors.insert(e.clone(), 1);
-        }
         let received = read_u64(row, 3)?;
         Ok(Self {
             node: row.get(0)?,
@@ -197,14 +297,40 @@ impl ProbeMinute {
             samples: 1,
             successful: u64::from(successful),
             latency_sum: latency.unwrap_or(0.0),
-            latencies: latency.map(|v| vec![(v, 1)]).unwrap_or_default(),
-            errors,
-            first_received: received,
             last_received: received,
             last_collected: read_u64(row, 2)?,
             last_latency: latency,
             last_error: error,
             last_success: latency.map(|value| (received, value)),
+        })
+    }
+    #[allow(clippy::cast_precision_loss)]
+    fn average(&self) -> Option<f64> {
+        (self.successful > 0).then(|| self.latency_sum / self.successful as f64)
+    }
+}
+
+impl ProbeMinute {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let p = ReadProbeMinute::from_row(row)?;
+        let mut errors = BTreeMap::new();
+        if let Some(error) = &p.last_error {
+            errors.insert(error.clone(), 1);
+        }
+        Ok(Self {
+            node: p.node,
+            task: p.task,
+            samples: p.samples,
+            successful: p.successful,
+            latency_sum: p.latency_sum,
+            latencies: p.last_latency.map(|v| vec![(v, 1)]).unwrap_or_default(),
+            errors,
+            first_received: p.last_received,
+            last_received: p.last_received,
+            last_collected: p.last_collected,
+            last_latency: p.last_latency,
+            last_error: p.last_error,
+            last_success: p.last_success,
             recent_ids: BTreeSet::new(),
         })
     }
@@ -238,10 +364,6 @@ impl ProbeMinute {
         {
             self.last_success = other.last_success;
         }
-    }
-    #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn average(&self) -> Option<f64> {
-        (self.successful > 0).then(|| self.latency_sum / self.successful as f64)
     }
 }
 
