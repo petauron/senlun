@@ -4,6 +4,16 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.8.1](https://github.com/petauron/senlun/compare/v0.8.0...v0.8.1) (2026-11-30)
+
+
+### Performance Improvements
+
+* **agent:** avoid duplicate unix statvfs, cache static host metadata, and drain small ACKs ([#380](https://github.com/petauron/senlun/issues/380)) ([4e70a83](https://github.com/petauron/senlun/commit/4e70a83e73027dae5788e16c3f277bbbf58265a5)), closes [#378](https://github.com/petauron/senlun/issues/378)
+* **service:** batch dashboard queries and split lightweight node projections ([#379](https://github.com/petauron/senlun/issues/379)) ([9ca0c79](https://github.com/petauron/senlun/commit/9ca0c795f7c48580c7a26ddc3c8d60e7aec4b7f6))
+* **service:** bound custom theme reads and move settings I/O off Tokio workers ([#382](https://github.com/petauron/senlun/issues/382)) ([3d060ce](https://github.com/petauron/senlun/commit/3d060ce1254e25de98458c1f7352fb26808b073d)), closes [#377](https://github.com/petauron/senlun/issues/377)
+* **service:** reuse configuration reads within ingest transactions ([#383](https://github.com/petauron/senlun/issues/383)) ([838cd4c](https://github.com/petauron/senlun/commit/838cd4c4c99f468c06789c68ab71877210407766)), closes [#377](https://github.com/petauron/senlun/issues/377)
+
 ## [0.8.0](https://github.com/petauron/senlun/compare/v0.7.1...v0.8.0) (2026-11-30)
 
 
