@@ -403,8 +403,10 @@ fn mixed_probe_history_and_overview_preserve_full_records() {
                 "latest_latency_ms":110.0,"p50_latency_ms":60.0,"p95_latency_ms":105.0,
                 "p99_latency_ms":109.0,"p99_p50_ratio":0.98}));
             for (at, latency, samples, failed) in [(cold, 10.0, 2, 1), (hot, 110.0, 1, 0)] {
-                chart.push(json!({"task_id":id,"received_at_unix_ms":at,"latency_ms":latency,
-                    "samples":samples,"failed_samples":failed}));
+                chart.push(
+                    json!({"task_id":id,"received_at_unix_ms":at,"latency_ms":latency,
+                    "samples":samples,"failed_samples":failed}),
+                );
             }
         }
         for (at, latency, success, error, samples, failed, resolution) in [
