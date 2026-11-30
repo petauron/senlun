@@ -26,7 +26,12 @@ export function createSyntheticNodeRpc(
     if (!uuid || !nodes.has(uuid)) {
       // The fixture also serves getNodes, whose clients use full probe objects.
       const response = await route.fetch({
-        postData: { jsonrpc: '2.0', id: body.id, method: 'common:getDashboard', params: { view: 'full' } },
+        postData: {
+          jsonrpc: '2.0',
+          id: body.id,
+          method: 'common:getDashboard',
+          params: { view: 'full' },
+        },
       })
       if (!response.ok()) {
         await route.fulfill({ response })

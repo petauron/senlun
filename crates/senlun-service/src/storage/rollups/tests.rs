@@ -211,7 +211,13 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         .unwrap();
     assert_eq!(total(&storage), 3);
     let history = storage
-        .history(&node.node_id, 1, 500, start + 12 * MINUTE, HistoryView::Full)
+        .history(
+            &node.node_id,
+            1,
+            500,
+            start + 12 * MINUTE,
+            HistoryView::Full,
+        )
         .unwrap();
     assert_eq!(history.coverage.source_points, 3);
     assert_eq!(history.records.len(), 2);
@@ -255,7 +261,13 @@ fn partial_hot_eviction_switches_the_whole_minute_to_its_summary() {
     );
     drop(db);
     let result = storage
-        .history(&node.node_id, 1, 100, start + HOT_WINDOW + 2000, HistoryView::Full)
+        .history(
+            &node.node_id,
+            1,
+            100,
+            start + HOT_WINDOW + 2000,
+            HistoryView::Full,
+        )
         .unwrap();
     assert_eq!(result.coverage.source_points, 2);
     assert_eq!(result.records.len(), 1);

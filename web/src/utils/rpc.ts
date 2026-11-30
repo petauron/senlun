@@ -379,7 +379,14 @@ export class KomariRpc {
           if (!Array.isArray(point))
             return point
           const [latency, loss, samples] = point
-          return { bucket, time: start + bucket * width, latency, loss, samples, successful_samples: 0 }
+          return {
+            bucket,
+            time: start + bucket * width,
+            latency,
+            loss,
+            samples,
+            successful_samples: 0,
+          }
         }),
       }))
       clients[uuid] = { ...client, probes }

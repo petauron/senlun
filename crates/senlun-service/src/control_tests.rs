@@ -728,7 +728,13 @@ fn hidden_metadata_applies_to_all_public_read_models() {
             .is_empty()
     );
     assert!(matches!(
-        storage.history(&node.node_id, 1, 10, unix_time_ms().unwrap(), HistoryView::Full),
+        storage.history(
+            &node.node_id,
+            1,
+            10,
+            unix_time_ms().unwrap(),
+            HistoryView::Full
+        ),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
