@@ -18,13 +18,13 @@ interface JsonRpcResponse<T> {
 export interface NodeProbe {
   id: string
   name: string
-  interval_seconds: number
+  interval_seconds?: number
   kind: 'icmp' | 'tcp' | 'http'
   samples: number
   avg_latency_ms: number | null
   hour_loss_percent?: number | null
   loss_percent: number | null
-  points: { bucket: number, time: number, latency: number | null, loss: number, samples: number, successful_samples: number }[]
+  points: { bucket: number, time: number, latency: number | null, loss: number, samples: number, successful_samples?: number }[]
 }
 
 export interface SelectedTraffic {
@@ -162,22 +162,22 @@ export interface Client {
 
 export interface NodeStatus {
   selected_traffic?: SelectedTraffic
-  client: string
+  client?: string
   time: string
   collected_time?: string
   clock_skew_ms?: number
   cpu: number
   gpu: number | null
   ram: number
-  ram_total: number
+  ram_total?: number
   swap: number
-  swap_total: number
+  swap_total?: number
   load: number
   load5: number
   load15: number
   temp: number | null
   disk: number
-  disk_total: number
+  disk_total?: number
   net_in: number
   net_out: number
   net_total_up: number
@@ -200,7 +200,13 @@ export interface HistoryCoverage {
   downsampled: boolean
 }
 
-export type StatusRecord = Omit<NodeStatus, 'online' | 'uptime'>
+export interface StatusRecord extends Omit<NodeStatus, 'online' | 'uptime' | 'load5' | 'load15'> {
+  load5?: number
+  load15?: number
+  ram_total: number
+  swap_total: number
+  disk_total: number
+}
 
 export interface HistoryResponse {
   count: number
@@ -212,6 +218,18 @@ export interface DashboardResponse {
   clients: Record<string, Client>
   statuses: Record<string, NodeStatus>
 }
+
+type ProbeTuple = [latency: number | null, loss: number, samples: number]
+type WireProbe = Omit<NodeProbe, 'points'> & { points: (ProbeTuple | NodeProbe['points'][number])[] }
+type WireClient = Omit<Client, 'probes'> & { probes?: WireProbe[] }
+
+interface CompactDashboard {
+  probe_window: { start: number, width: number }
+  clients: Record<string, WireClient>
+  statuses: Record<string, NodeStatus>
+}
+
+type WireDashboard = CompactDashboard | (DashboardResponse & { probe_window?: undefined })
 
 export interface PublicInfo {
   allow_cors: boolean
@@ -347,8 +365,33 @@ export class KomariRpc {
     return this.client
   }
 
-  getDashboard(): Promise<DashboardResponse> {
-    return this.client.call<DashboardResponse>('common:getDashboard')
+  async getDashboard(): Promise<DashboardResponse> {
+    const result = await this.client.call<WireDashboard>('common:getDashboard', { view: 'emerald' })
+    if (!result.probe_window)
+      return result
+
+    const { start, width } = result.probe_window
+    const clients: Record<string, Client> = {}
+    for (const [uuid, client] of Object.entries(result.clients)) {
+      const probes = client.probes?.map(probe => ({
+        ...probe,
+        points: probe.points.map((point, bucket) => {
+          if (!Array.isArray(point))
+            return point
+          const [latency, loss, samples] = point
+          return {
+            bucket,
+            time: start + bucket * width,
+            latency,
+            loss,
+            samples,
+            successful_samples: 0,
+          }
+        }),
+      }))
+      clients[uuid] = { ...client, probes }
+    }
+    return { clients, statuses: result.statuses }
   }
 
   getNodes(params: { uuid: string }): Promise<Client | null> {
@@ -358,7 +401,7 @@ export class KomariRpc {
   getNodesLatestStatus(): Promise<Record<string, NodeStatus>>
   getNodesLatestStatus(params: { uuid: string }): Promise<NodeStatus | null>
   getNodesLatestStatus(params?: { uuid: string }): Promise<Record<string, NodeStatus> | NodeStatus | null> {
-    return this.client.call('common:getNodesLatestStatus', params)
+    return this.client.call('common:getNodesLatestStatus', { ...params, view: 'emerald' })
   }
 
   getNodeRecentStatus(
@@ -366,7 +409,7 @@ export class KomariRpc {
     limit = 150,
     signal?: AbortSignal,
   ): Promise<HistoryResponse> {
-    return this.client.call<HistoryResponse>('common:getNodeRecentStatus', { uuid, limit }, signal)
+    return this.client.call<HistoryResponse>('common:getNodeRecentStatus', { uuid, limit, view: 'chart' }, signal)
   }
 
   getLoadRecords(
@@ -377,6 +420,7 @@ export class KomariRpc {
   ): Promise<HistoryResponse> {
     return this.client.call<HistoryResponse>('common:getRecords', {
       type: 'load',
+      view: 'chart',
       uuid,
       hours,
       max_count: maxCount,

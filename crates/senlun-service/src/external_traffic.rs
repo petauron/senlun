@@ -1387,7 +1387,12 @@ mod tests {
 
         let dashboard = state
             .storage
-            .emerald_dashboard(90, 100, &crate::control::DashboardProbeConfig::default())
+            .emerald_dashboard(
+                90,
+                100,
+                &crate::control::DashboardProbeConfig::default(),
+                crate::storage::DashboardView::Full,
+            )
             .unwrap()
             .dashboard();
         let clients = dashboard["clients"].as_object().unwrap();

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::storage::{Storage, StorageError, hash_token};
+use crate::storage::{DashboardView, Storage, StorageError, hash_token};
 
 const MAX_CONFIG_ROWS: usize = 128;
 const MAX_CHANNELS: usize = 16;
@@ -38,6 +38,11 @@ pub(crate) struct DashboardProbeConfig {
 }
 
 impl DashboardProbeConfig {
+    pub(crate) fn window(&self, now: u64) -> (u64, u64) {
+        let range_ms = u64::from(self.hours) * 3_600_000;
+        (now.saturating_sub(range_ms), range_ms.div_ceil(10).max(1))
+    }
+
     pub(crate) fn from_theme(settings: &Value, retention_days: u32) -> Self {
         let hours = bounded_theme_integer(settings, "homePingHistoryHours", 1, 1, 168)
             .min(retention_days.saturating_mul(24).max(1));
@@ -1478,10 +1483,9 @@ pub(crate) fn dashboard_probes<'a>(
     tasks: &[ProbeDefinition],
     now: u64,
     config: &DashboardProbeConfig,
+    view: DashboardView,
 ) -> Result<HashMap<&'a str, Vec<Value>>, StorageError> {
-    let range_ms = u64::from(config.hours) * 3_600_000;
-    let start = now.saturating_sub(range_ms);
-    let width = range_ms.div_ceil(10).max(1);
+    let (start, width) = config.window(now);
     let mut pairs = Vec::new();
     let mut selections = Vec::new();
     for node in nodes {
@@ -1503,7 +1507,7 @@ pub(crate) fn dashboard_probes<'a>(
         .map(|(node, selected)| {
             let values = selected
                 .into_iter()
-                .map(|(task, index)| probe_preview(task, &windows[index], start, width))
+                .map(|(task, index)| probe_preview(task, &windows[index], start, width, view))
                 .collect();
             (node, values)
         })
@@ -1515,6 +1519,7 @@ fn probe_preview(
     window: &crate::storage::rollups::ProbeWindow,
     start: u64,
     width: u64,
+    view: DashboardView,
 ) -> Value {
     let crate::storage::rollups::ProbeWindow {
         total,
@@ -1525,6 +1530,10 @@ fn probe_preview(
         .iter()
         .enumerate()
         .map(|(index, bucket)| {
+            if view == DashboardView::Emerald {
+                let loss = bucket.loss().unwrap_or(0.0);
+                return json!([bucket.average(), loss, bucket.samples]);
+            }
             json!({
                 "time": start.saturating_add((index as u64).saturating_mul(width)),
                 "latency": bucket.average(),
@@ -1535,13 +1544,16 @@ fn probe_preview(
             })
         })
         .collect();
-    json!({
+    let mut result = json!({
         "id": task.id, "name": task.name, "kind": task.kind,
-        "interval_seconds": task.interval_seconds,
-        "hour_loss_percent": if hour.samples >= 2 { hour.loss() } else { None },
         "samples": total.samples, "avg_latency_ms": total.average(),
         "loss_percent": total.loss(), "points": points,
-    })
+    });
+    if view == DashboardView::Full {
+        result["interval_seconds"] = json!(task.interval_seconds);
+        result["hour_loss_percent"] = json!(if hour.samples >= 2 { hour.loss() } else { None });
+    }
+    result
 }
 
 pub(crate) fn dashboard_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
@@ -1644,6 +1656,7 @@ impl NodeMetadata {
         value: &mut Value,
         options: Option<&NodeOptions>,
         extensions: Option<&Value>,
+        include_selected: bool,
     ) {
         if let Some(summary) = self.external.as_ref().filter(|s| s.enabled) {
             let last_success = if summary.snapshot_corrupt {
@@ -1658,7 +1671,9 @@ impl NodeMetadata {
                 "last_success_unix_ms": last_success,
             });
         }
-        value["selected_traffic"] = json!(self.selected);
+        if include_selected {
+            value["selected_traffic"] = json!(self.selected);
+        }
         if let Some(o) = options {
             crate::return_routes::decorate(o, value);
             crate::ip_unlock::decorate(o, value);
@@ -1698,21 +1713,28 @@ impl NodeMetadata {
         }
     }
 
-    pub(crate) fn decorate_status(&self, value: &mut Value, extensions: &Value) {
+    pub(crate) fn decorate_status(
+        &self,
+        value: &mut Value,
+        extensions: &Value,
+        view: DashboardView,
+    ) {
         let (up, down) = self.local.unwrap_or_default();
         value["net_total_up"] = json!(up);
         value["net_total_down"] = json!(down);
         value["selected_traffic"] = json!(self.selected);
-        apply_extensions(extensions, value);
+        apply_extensions(extensions, value, view == DashboardView::Full);
     }
 }
 
-pub(crate) fn apply_extensions(data: &Value, value: &mut Value) {
-    value["tcp_connection_count"] = data["tcp_connection_count"].clone();
-    value["udp_connection_count"] = data["udp_connection_count"].clone();
+pub(crate) fn apply_extensions(data: &Value, value: &mut Value, full: bool) {
+    if full {
+        value["tcp_connection_count"] = data["tcp_connection_count"].clone();
+        value["udp_connection_count"] = data["udp_connection_count"].clone();
+        value["gpus"] = data["gpus"].clone();
+    }
     value["connections"] = data["tcp_connection_count"].clone();
     value["connections_udp"] = data["udp_connection_count"].clone();
-    value["gpus"] = data["gpus"].clone();
     value["gpu"] = data["gpu"].clone();
     value["temp"] = data["temp"].clone();
     if let Some(gpus) = data["gpus"].as_array() {
