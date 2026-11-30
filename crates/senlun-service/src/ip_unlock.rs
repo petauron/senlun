@@ -295,20 +295,19 @@ pub(crate) fn decorate_checks(
     now: u64,
 ) -> Result<(), StorageError> {
     let available: Option<i64> = db
-        .query_row(
+        .prepare_cached(
             "SELECT c.available FROM ip_unlock_collectors c \
              JOIN nodes n ON n.id=c.node_id \
              WHERE c.node_id=?1 AND c.agent_version=n.agent_version",
-            [node],
-            |r| r.get(0),
-        )
+        )?
+        .query_row([node], |r| r.get(0))
         .optional()?;
     value["ip_unlock_capability"] = json!(match available {
         Some(1) => "ready",
         Some(_) => "unavailable",
         None => "upgrade_required",
     });
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare_cached(
         "SELECT family,state,error,created_at_ms,finished_at_ms,expires_at_ms \
          FROM ip_unlock_checks WHERE node_id=?1 ORDER BY family",
     )?;

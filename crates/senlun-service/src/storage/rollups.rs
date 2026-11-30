@@ -12,7 +12,9 @@ mod migration;
 mod queries;
 #[cfg(test)]
 mod tests;
-pub(crate) use queries::{ProbeTotals, history, probe_history, probe_overview, probe_summaries};
+pub(crate) use queries::{
+    ProbeWindow, dashboard_probe_windows, history, probe_history, probe_overview,
+};
 
 pub(crate) const MINUTE: u64 = 60_000;
 const HOT_WINDOW: u64 = 10 * MINUTE;
@@ -268,34 +270,41 @@ fn encode<T: Serialize>(value: &T) -> Result<String, StorageError> {
 pub(crate) fn latest_extensions(
     db: &Connection,
     node: &str,
-) -> Result<Option<String>, StorageError> {
-    let hot:Option<String>=db.query_row("SELECT extensions FROM hot.snapshots WHERE node_id=?1 ORDER BY received_at_ms DESC,id DESC LIMIT 1",[node],|r|r.get(0)).optional()?;
-    if hot.is_some() {
-        return Ok(hot);
+) -> Result<Option<Value>, StorageError> {
+    let hot: Option<String> = db
+        .prepare_cached(
+            "SELECT extensions FROM hot.snapshots WHERE node_id=?1
+             ORDER BY received_at_ms DESC, id DESC LIMIT 1",
+        )?
+        .query_row([node], |r| r.get(0))
+        .optional()?;
+    if let Some(raw) = hot {
+        return Ok(Some(decode(&raw)?));
     }
     let minute: Option<String> = db
-        .query_row(
-            "SELECT data FROM snapshot_minutes WHERE node_id=?1 ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1",
-            [node],
-            |r| r.get(0),
-        )
+        .prepare_cached(
+            "SELECT data FROM snapshot_minutes WHERE node_id=?1
+             ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1",
+        )?
+        .query_row([node], |r| r.get(0))
         .optional()?;
     minute
         .map(|data| {
             let summary: SnapshotMinute = decode(&data)?;
-            encode(&summary.last["extensions"])
+            Ok(summary.last["extensions"].clone())
         })
         .transpose()
 }
 
 pub(crate) fn latest_minutes(
     db: &Connection,
+    ids: &str,
 ) -> Result<Vec<(SnapshotMinute, Option<u64>)>, StorageError> {
-    let mut statement=db.prepare("SELECT m.data,ns.last_seen_at_ms FROM nodes n
+    let mut statement=db.prepare_cached("SELECT m.data,ns.last_seen_at_ms FROM nodes n
         JOIN metrics.snapshot_minutes m ON m.id=(SELECT id FROM metrics.snapshot_minutes x WHERE x.node_id=n.id ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1)
         LEFT JOIN node_state ns ON ns.node_id=m.node_id
-        WHERE n.disabled_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM hot.snapshots h WHERE h.node_id=n.id)")?;
-    let mut rows = statement.query([])?;
+        WHERE n.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS(SELECT 1 FROM hot.snapshots h WHERE h.node_id=n.id)")?;
+    let mut rows = statement.query([ids])?;
     let mut records = Vec::new();
     while let Some(row) = rows.next()? {
         let seen = row

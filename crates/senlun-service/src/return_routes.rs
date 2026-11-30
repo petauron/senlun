@@ -230,15 +230,19 @@ pub(crate) fn decorate_checks(
     value: &mut Value,
     now: u64,
 ) -> Result<(), StorageError> {
-    let available: Option<i64> = db.query_row(
-        "SELECT c.available FROM return_route_collectors c JOIN nodes n ON n.id=c.node_id WHERE c.node_id=?1 AND c.agent_version=n.agent_version", [node], |r| r.get(0)
-    ).optional()?;
+    let available: Option<i64> = db
+        .prepare_cached(
+            "SELECT c.available FROM return_route_collectors c
+            JOIN nodes n ON n.id=c.node_id WHERE c.node_id=?1 AND c.agent_version=n.agent_version",
+        )?
+        .query_row([node], |r| r.get(0))
+        .optional()?;
     value["return_route_capability"] = json!(match available {
         Some(1) => "ready",
         Some(_) => "unavailable",
         None => "upgrade_required",
     });
-    let mut stmt = db.prepare("SELECT family,state,error,created_at_ms,finished_at_ms,expires_at_ms FROM return_route_checks WHERE node_id=?1 ORDER BY family")?;
+    let mut stmt = db.prepare_cached("SELECT family,state,error,created_at_ms,finished_at_ms,expires_at_ms FROM return_route_checks WHERE node_id=?1 ORDER BY family")?;
     let rows = stmt.query_map([node], |r| {
         Ok((
             r.get::<_, u8>(0)?,

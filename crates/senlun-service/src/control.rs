@@ -152,6 +152,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn offline_ms(&self, configured: u64) -> u64 {
+        configured.max(self.agent_interval_seconds.saturating_mul(3000))
+    }
+
     pub(crate) fn peer_probe_interval(&self) -> u64 {
         self.peer_probe_interval_seconds
             .unwrap_or(DEFAULT_PEER_PROBE_INTERVAL_SECONDS)
@@ -491,10 +495,11 @@ impl Storage {
             let mut value = serde_json::to_value(&options)
                 .map_err(|_| StorageError::InvalidInput("invalid node metadata"))?;
             value["disabled"] = json!(disabled.is_some());
-            let (up, down) = period_usage(&db, &id)?;
+            let metadata = NodeMetadata::load(&db, &id, Some(&options), now, false, true)?;
+            let (up, down) = metadata.local.unwrap_or_default();
             value["traffic_used_up"] = json!(up);
             value["traffic_used_down"] = json!(down);
-            value["selected_traffic"] = json!(selected_traffic(&db, &id, Some(&options), now)?);
+            value["selected_traffic"] = json!(metadata.selected);
             value["traffic_next_reset_unix_ms"] =
                 json!(next_period_start(now, options.traffic_reset_day));
             nodes.push(value);
@@ -1023,7 +1028,7 @@ pub(crate) fn read_settings(db: &Connection) -> Result<Settings, StorageError> {
 /// A configured slow reporting interval must not manufacture offline flapping.
 pub(crate) fn effective_offline_ms(db: &Connection, configured: u64) -> Result<u64, StorageError> {
     let settings = read_settings(db)?;
-    Ok(configured.max(settings.agent_interval_seconds.saturating_mul(3000)))
+    Ok(settings.offline_ms(configured))
 }
 
 pub(crate) fn remove_node_assignments(
@@ -1239,29 +1244,56 @@ pub(crate) fn update_traffic(
     Ok(())
 }
 
-fn period_usage(db: &Connection, node: &str) -> Result<(u64, u64), StorageError> {
-    let now = crate::storage::unix_time_ms()?;
-    let options = options_or_none(db, node)?;
-    let day = reset_day(options.as_ref());
-    let cycle = integer(period_start(now, day));
-    Ok(db
-        .query_row(
-            "SELECT used_up,used_down FROM traffic_periods WHERE node_id=?1 AND (cycle_start_ms=?2 OR ?3)",
-            params![node, cycle, carry_existing_traffic(options.as_ref(), now)],
-            |row| Ok((unsigned(row.get(0)?), unsigned(row.get(1)?))),
-        )
-        .optional()?
-        .unwrap_or_default())
+fn local_usage(
+    db: &Connection,
+    node: &str,
+    options: Option<&NodeOptions>,
+    now: u64,
+) -> Result<Option<(u64, u64)>, StorageError> {
+    let totals: Option<(i64, i64, i64)> = db
+        .prepare_cached(
+            "SELECT cycle_start_ms,used_up,used_down FROM traffic_periods WHERE node_id=?1",
+        )?
+        .query_row([node], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    Ok(totals.and_then(|(cycle, up, down)| {
+        if cycle == integer(period_start(now, reset_day(options)))
+            || carry_existing_traffic(options, now)
+        {
+            Some((unsigned(up), unsigned(down)))
+        } else if options.is_some_and(|o| o.traffic_reset_transition.is_some()) {
+            None
+        } else {
+            Some((0, 0))
+        }
+    }))
 }
 
-// One read model feeds display and threshold evaluation; raw local counters stay local.
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn selected_traffic(
     db: &Connection,
     node: &str,
     options: Option<&NodeOptions>,
     now: u64,
 ) -> Result<SelectedTraffic, StorageError> {
+    let (local, external) = if options.is_some_and(|o| o.traffic_source == TrafficSource::Provider)
+    {
+        (
+            None,
+            crate::external_traffic::read_node_traffic_summary(db, node)?,
+        )
+    } else {
+        (local_usage(db, node, options, now)?, None)
+    };
+    Ok(select_traffic(options, now, local, external.as_ref()))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn select_traffic(
+    options: Option<&NodeOptions>,
+    now: u64,
+    local: Option<(u64, u64)>,
+    external: Option<&crate::external_traffic::StoredTrafficSummary>,
+) -> SelectedTraffic {
     let source = options.map_or(TrafficSource::Local, |options| options.traffic_source);
     let mut result = SelectedTraffic {
         source,
@@ -1275,31 +1307,12 @@ pub(crate) fn selected_traffic(
         reset_at: None,
     };
     if source == TrafficSource::Local {
-        let day = reset_day(options);
-        let totals: Option<(i64, i64, i64)> = db
-            .query_row(
-                "SELECT cycle_start_ms,used_up,used_down FROM traffic_periods WHERE node_id=?1",
-                [node],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
         let limit = options.map_or(0, |options| options.traffic_limit_bytes);
         result.limit_bytes = Some(limit);
-        let Some((cycle, up, down)) = totals else {
+        let Some((up, down)) = local else {
             result.status = "no_data";
-            return Ok(result);
+            return result;
         };
-        let (up, down) =
-            if cycle == integer(period_start(now, day)) || carry_existing_traffic(options, now) {
-                (unsigned(up), unsigned(down))
-            } else if options.is_some_and(|value| value.traffic_reset_transition.is_some()) {
-                // Do not invent a current-cycle value until the first new sample.
-                result.status = "no_data";
-                return Ok(result);
-            } else {
-                // An existing baseline crossed its local billing boundary.
-                (0, 0)
-            };
         let used = match options.map_or("sum", |options| options.traffic_limit_type.as_str()) {
             "up" => up,
             "down" => down,
@@ -1312,8 +1325,8 @@ pub(crate) fn selected_traffic(
         result.down_bytes = Some(down);
         result.status = if limit > 0 { "ready" } else { "unlimited" };
     } else {
-        let Some(summary) = crate::external_traffic::read_node_traffic_summary(db, node)? else {
-            return Ok(result);
+        let Some(summary) = external else {
+            return result;
         };
         apply_provider_traffic(&mut result, summary, now);
     }
@@ -1323,23 +1336,23 @@ pub(crate) fn selected_traffic(
             .zip(result.limit_bytes)
             .map(|(used, limit)| used as f64 / limit as f64 * 100.0);
     }
-    Ok(result)
+    result
 }
 
 fn apply_provider_traffic(
     result: &mut SelectedTraffic,
-    summary: crate::external_traffic::StoredTrafficSummary,
+    summary: &crate::external_traffic::StoredTrafficSummary,
     now: u64,
 ) {
     if !summary.snapshot_corrupt {
         result.last_success_unix_ms =
             (summary.last_success_ms > 0).then_some(unsigned(summary.last_success_ms));
-        if let Some(snapshot) = summary.snapshot {
+        if let Some(snapshot) = &summary.snapshot {
             result.used_bytes = Some(snapshot.used_bytes);
             result.limit_bytes = snapshot.limit_bytes;
             result.up_bytes = Some(snapshot.up_bytes);
             result.down_bytes = Some(snapshot.down_bytes);
-            result.reset_at = snapshot.reset_at;
+            result.reset_at.clone_from(&snapshot.reset_at);
         }
     }
     let failed_status = summary.status != "ok" && summary.status != "pending";
@@ -1368,162 +1381,207 @@ fn apply_provider_traffic(
     };
 }
 
-/// Full-window totals plus a bounded ten-bucket trend for the theme-selected tasks.
-pub(crate) fn dashboard_probes(
-    db: &Connection,
+fn selected_tasks<'a>(
     node: &str,
-    tasks: &[ProbeDefinition],
-    now: u64,
+    tasks: &'a [ProbeDefinition],
     config: &DashboardProbeConfig,
-) -> Result<Vec<Value>, StorageError> {
-    use crate::storage::rollups::{ProbeTotals, probe_summaries};
-    let hour_start = now.saturating_sub(3_600_000);
-    let range_ms = u64::from(config.hours) * 3_600_000;
-    let start = now.saturating_sub(range_ms);
-    let width = range_ms.div_ceil(10).max(1);
+) -> Vec<&'a ProbeDefinition> {
     let available: Vec<_> = tasks
         .iter()
         .filter(|t| t.enabled && (t.node_ids.is_empty() || t.node_ids.iter().any(|id| id == node)))
         .collect();
-    let selected: Vec<_> = if let Some(ids) = config.tasks_by_node.get(node) {
+    if let Some(ids) = config.tasks_by_node.get(node) {
         ids.iter()
             .take(config.row_count)
             .filter_map(|id| available.iter().find(|t| t.id == *id).copied())
             .collect()
     } else {
         available.into_iter().take(config.row_count).collect()
-    };
-    let mut result = Vec::new();
-    for task in selected {
-        let mut total = ProbeTotals::default();
-        let mut hour = ProbeTotals::default();
-        let mut buckets: [ProbeTotals; 10] = std::array::from_fn(|_| ProbeTotals::default());
-        probe_summaries(
-            db,
-            Some(node),
-            Some(&task.id),
-            start.saturating_add(1),
-            now,
-            |p, _| {
-                total.add(&p);
-                if p.last_received > hour_start {
-                    hour.add(&p);
-                }
-                let index = p.last_received.saturating_sub(start).saturating_sub(1) / width;
-                if let Some(bucket) = usize::try_from(index).ok().and_then(|i| buckets.get_mut(i)) {
-                    bucket.add(&p);
-                }
-                Ok(())
-            },
-        )?;
-        let points:Vec<_>=buckets.into_iter().enumerate().map(|(i,v)|json!({
-            "time":start.saturating_add((i as u64).saturating_mul(width)),"latency":v.average(),
-            "loss":v.loss().unwrap_or(0.0),"samples":v.samples,"successful_samples":v.successful,"bucket":i
-        })).collect();
-        result.push(json!({"id":task.id,"name":task.name,"kind":task.kind,"interval_seconds":task.interval_seconds,
-            "hour_loss_percent":if hour.samples >= 2 { hour.loss() } else { None },
-            "samples":total.samples,"avg_latency_ms":total.average(),"loss_percent":total.loss(),"points":points}));
     }
-    Ok(result)
+}
+
+pub(crate) fn dashboard_probes<'a>(
+    db: &Connection,
+    nodes: impl Iterator<Item = &'a str>,
+    tasks: &[ProbeDefinition],
+    now: u64,
+    config: &DashboardProbeConfig,
+) -> Result<HashMap<&'a str, Vec<Value>>, StorageError> {
+    let range_ms = u64::from(config.hours) * 3_600_000;
+    let start = now.saturating_sub(range_ms);
+    let width = range_ms.div_ceil(10).max(1);
+    let mut pairs = Vec::new();
+    let mut selections = Vec::new();
+    for node in nodes {
+        let mut indices = HashMap::new();
+        let mut selected = Vec::new();
+        for task in selected_tasks(node, tasks, config) {
+            let index = *indices.entry(task.id.as_str()).or_insert_with(|| {
+                let index = pairs.len();
+                pairs.push((node, task.id.as_str()));
+                index
+            });
+            selected.push((task, index));
+        }
+        selections.push((node, selected));
+    }
+    let windows = crate::storage::rollups::dashboard_probe_windows(db, &pairs, start, now, width)?;
+    Ok(selections
+        .into_iter()
+        .map(|(node, selected)| {
+            let values = selected
+                .into_iter()
+                .map(|(task, index)| probe_preview(task, &windows[index], start, width))
+                .collect();
+            (node, values)
+        })
+        .collect())
+}
+
+fn probe_preview(
+    task: &ProbeDefinition,
+    window: &crate::storage::rollups::ProbeWindow,
+    start: u64,
+    width: u64,
+) -> Value {
+    let crate::storage::rollups::ProbeWindow {
+        total,
+        hour,
+        buckets,
+    } = window;
+    let points: Vec<_> = buckets
+        .iter()
+        .enumerate()
+        .map(|(index, bucket)| {
+            json!({
+                "time": start.saturating_add((index as u64).saturating_mul(width)),
+                "latency": bucket.average(),
+                "loss": bucket.loss().unwrap_or(0.0),
+                "samples": bucket.samples,
+                "successful_samples": bucket.successful,
+                "bucket": index,
+            })
+        })
+        .collect();
+    json!({
+        "id": task.id, "name": task.name, "kind": task.kind,
+        "interval_seconds": task.interval_seconds,
+        "hour_loss_percent": if hour.samples >= 2 { hour.loss() } else { None },
+        "samples": total.samples, "avg_latency_ms": total.average(),
+        "loss_percent": total.loss(), "points": points,
+    })
 }
 
 pub(crate) fn dashboard_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
     list_probe_tasks(db)
 }
 
-pub(crate) fn decorate_client(
-    db: &Connection,
-    node: &str,
-    value: &mut Value,
-) -> Result<(), StorageError> {
-    if let Some(summary) = crate::external_traffic::read_node_traffic_summary(db, node)?
-        && summary.enabled
-    {
-        let last_success = if summary.snapshot_corrupt {
-            0
-        } else {
-            unsigned(summary.last_success_ms)
-        };
-        value["external_traffic"] = json!({
-            "snapshot": summary.snapshot,
-            "name": summary.name,
-            "status": summary.status,
-            "last_success_unix_ms": last_success,
-        });
-    }
-    let options = options_or_none(db, node)?;
-    value["selected_traffic"] = json!(selected_traffic(
-        db,
-        node,
-        options.as_ref(),
-        crate::storage::unix_time_ms()?,
-    )?);
-    if let Some(o) = options {
-        let now = crate::storage::unix_time_ms()?;
-        crate::return_routes::decorate(&o, value);
-        crate::return_routes::decorate_checks(db, node, value, now)?;
-        crate::ip_unlock::decorate(&o, value);
-        crate::ip_unlock::decorate_checks(db, node, value, now)?;
-        value["traffic_source"] = json!(o.traffic_source);
-        value["name"] = json!(o.name);
-        if !o.region.is_empty() {
-            value["region"] = json!(o.region);
-        }
-        value["group"] = json!(o.group);
-        value["weight"] = json!(o.weight);
-        value["hidden"] = json!(o.hidden);
-        value["tags"] = json!(o.tags);
-        value["public_remark"] = json!(o.public_remark);
-        value["price"] = json!(o.price);
-        value["currency"] = json!(o.currency);
-        value["billing_cycle"] = json!(o.billing_cycle_days);
-        value["auto_renewal"] = json!(o.auto_renewal);
-        value["expired_at"] = json!(
-            o.expired_at_unix_ms
-                .map(crate::storage::format_timestamp)
-                .unwrap_or_default()
-        );
-        value["traffic_limit"] = json!(o.traffic_limit_bytes);
-        value["traffic_limit_type"] = json!(o.traffic_limit_type);
-    }
-    let raw = crate::storage::rollups::latest_extensions(db, node)?;
-    if let Some(raw) = raw {
-        let data: Value = decode(&raw)?;
-        value["gpu_name"] = json!(
-            data["gpus"]
-                .as_array()
-                .map(|gpus| gpus
-                    .iter()
-                    .filter_map(|g| g["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default()
-        );
-    }
-    Ok(())
+pub(crate) struct NodeMetadata {
+    local: Option<(u64, u64)>,
+    external: Option<crate::external_traffic::StoredTrafficSummary>,
+    selected: SelectedTraffic,
 }
 
-pub(crate) fn decorate_status(
-    db: &Connection,
-    node: &str,
-    value: &mut Value,
-) -> Result<(), StorageError> {
-    let (up, down) = period_usage(db, node)?;
-    value["net_total_up"] = json!(up);
-    value["net_total_down"] = json!(down);
-    let options = options_or_none(db, node)?;
-    value["selected_traffic"] = json!(selected_traffic(
-        db,
-        node,
-        options.as_ref(),
-        crate::storage::unix_time_ms()?,
-    )?);
-    let extensions = crate::storage::rollups::latest_extensions(db, node)?;
-    if let Some(raw) = extensions {
-        let data: Value = decode(&raw)?;
-        apply_extensions(&data, value);
+impl NodeMetadata {
+    pub(crate) fn load(
+        db: &Connection,
+        node: &str,
+        options: Option<&NodeOptions>,
+        now: u64,
+        clients: bool,
+        statuses: bool,
+    ) -> Result<Self, StorageError> {
+        let provider = options.is_some_and(|o| o.traffic_source == TrafficSource::Provider);
+        let local = if statuses || !provider {
+            local_usage(db, node, options, now)?
+        } else {
+            None
+        };
+        let external = if clients || provider {
+            crate::external_traffic::read_node_traffic_summary(db, node)?
+        } else {
+            None
+        };
+        let selected = select_traffic(options, now, local, external.as_ref());
+        Ok(Self {
+            local,
+            external,
+            selected,
+        })
     }
-    Ok(())
+
+    pub(crate) fn decorate_client(
+        &self,
+        db: &Connection,
+        node: &str,
+        value: &mut Value,
+        now: u64,
+        options: Option<&NodeOptions>,
+        extensions: Option<&Value>,
+    ) -> Result<(), StorageError> {
+        if let Some(summary) = self.external.as_ref().filter(|s| s.enabled) {
+            let last_success = if summary.snapshot_corrupt {
+                0
+            } else {
+                unsigned(summary.last_success_ms)
+            };
+            value["external_traffic"] = json!({
+                "snapshot": summary.snapshot,
+                "name": summary.name,
+                "status": summary.status,
+                "last_success_unix_ms": last_success,
+            });
+        }
+        value["selected_traffic"] = json!(self.selected);
+        if let Some(o) = options {
+            crate::return_routes::decorate(o, value);
+            crate::return_routes::decorate_checks(db, node, value, now)?;
+            crate::ip_unlock::decorate(o, value);
+            crate::ip_unlock::decorate_checks(db, node, value, now)?;
+            value["traffic_source"] = json!(o.traffic_source);
+            value["name"] = json!(o.name);
+            if !o.region.is_empty() {
+                value["region"] = json!(o.region);
+            }
+            value["group"] = json!(o.group);
+            value["weight"] = json!(o.weight);
+            value["hidden"] = json!(o.hidden);
+            value["tags"] = json!(o.tags);
+            value["public_remark"] = json!(o.public_remark);
+            value["price"] = json!(o.price);
+            value["currency"] = json!(o.currency);
+            value["billing_cycle"] = json!(o.billing_cycle_days);
+            value["auto_renewal"] = json!(o.auto_renewal);
+            value["expired_at"] = json!(
+                o.expired_at_unix_ms
+                    .map(crate::storage::format_timestamp)
+                    .unwrap_or_default()
+            );
+            value["traffic_limit"] = json!(o.traffic_limit_bytes);
+            value["traffic_limit_type"] = json!(o.traffic_limit_type);
+        }
+        if let Some(data) = extensions {
+            value["gpu_name"] = json!(
+                data["gpus"]
+                    .as_array()
+                    .map(|gpus| gpus
+                        .iter()
+                        .filter_map(|g| g["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decorate_status(&self, value: &mut Value, extensions: &Value) {
+        let (up, down) = self.local.unwrap_or_default();
+        value["net_total_up"] = json!(up);
+        value["net_total_down"] = json!(down);
+        value["selected_traffic"] = json!(self.selected);
+        apply_extensions(extensions, value);
+    }
 }
 
 pub(crate) fn apply_extensions(data: &Value, value: &mut Value) {

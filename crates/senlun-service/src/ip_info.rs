@@ -478,90 +478,74 @@ async fn refresh(
         .map(Json)
 }
 
-pub(crate) async fn enrich_nodes(
+pub(crate) async fn enrich_projection(
     state: &AppState,
     headers: &HeaderMap,
-    value: &mut Value,
+    projection: &mut crate::storage::ClientProjection,
 ) -> Result<(), ApiError> {
     let include_addresses = state.auth.authorize(headers, true, true).await.is_ok();
-    let (include_scores, nodes) = state
-        .database(move |db| {
-            let enabled = db.settings()?.ip_info_enabled;
-            if !enabled && !include_addresses {
-                return Ok((false, HashMap::new()));
-            }
-            let connection = db.connection()?;
-            let mut statement = connection.prepare(
-                "SELECT n.id, coalesce(json_extract(o.data,'$.ipv4'),''), coalesce(json_extract(o.data,'$.ipv6'),'')
-                 FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id WHERE n.disabled_at_ms IS NULL",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    [row.get::<_, String>(1)?, row.get::<_, String>(2)?],
-                ))
-            })?;
-            Ok((enabled, rows.collect::<Result<HashMap<_, _>, _>>()?))
-        })
-        .await?;
-    if !include_scores {
-        if include_addresses {
-            enrich_scores(value, &nodes, None, true);
-        }
+    if !include_addresses && !projection.scores_enabled {
         return Ok(());
     }
-    let entries = state
-        .ip_info
-        .entries
-        .read()
+    let entries = projection
+        .scores_enabled
+        .then(|| state.ip_info.entries.read())
+        .transpose()
         .map_err(|_| ApiError::unavailable("IP cache unavailable"))?;
-    enrich_scores(value, &nodes, Some(&entries), include_addresses);
+    for (id, client) in &mut projection.clients {
+        let Some(addresses) = projection.addresses.get(id) else {
+            continue;
+        };
+        enrich_scores(client, addresses, entries.as_deref(), include_addresses);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn projected_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<Value, ApiError> {
+    let ids = vec![id.to_owned()];
+    let config = crate::dashboard_probe_config(state);
+    let mut projection = state
+        .database(move |db| db.emerald_clients(90, 100, &config, Some(&ids)))
+        .await?;
+    enrich_projection(state, headers, &mut projection).await?;
+    Ok(projection.clients.remove(id).unwrap())
 }
 
 // Only attach cached scores to nodes already visible in this response. Public
 // clients receive the family and score metadata without the registered address.
 fn enrich_scores(
     value: &mut Value,
-    nodes: &HashMap<String, [String; 2]>,
+    addresses: &[String; 2],
     entries: Option<&HashMap<String, Entry>>,
     include_addresses: bool,
 ) {
-    if let Some(id) = value["uuid"].as_str() {
-        let Some(addresses) = nodes.get(id) else {
-            return;
-        };
-        if include_addresses {
-            value["ipv4"] = json!(addresses[0]);
-            value["ipv6"] = json!(addresses[1]);
-        }
-        if let Some(entries) = entries {
-            let scores: Vec<Value> = addresses
-                .iter()
-                .zip([4, 6])
-                .filter_map(|(address, family)| {
-                    let ip = address.parse::<IpAddr>().ok()?;
-                    let entry = entries.get(&format!("{ip}:false"));
-                    let score =
-                        entry.and_then(|entry| entry.data["reputation"]["trust_score"].as_f64());
-                    Some(json!({
-                        "family": family,
-                        "score": score,
-                        "provider": "Net.Coffee",
-                        "updated_at_unix_ms": entry.map(|entry| entry.updated * 1000)
-                    }))
-                })
-                .collect();
-            value["ip_scores"] = json!(scores);
-        }
-    } else if let Some(items) = value.as_object_mut() {
-        for item in items.values_mut() {
-            enrich_scores(item, nodes, entries, include_addresses);
-        }
-    } else if let Some(items) = value.as_array_mut() {
-        for item in items {
-            enrich_scores(item, nodes, entries, include_addresses);
-        }
+    if include_addresses {
+        value["ipv4"] = json!(addresses[0]);
+        value["ipv6"] = json!(addresses[1]);
+    }
+    if let Some(entries) = entries {
+        let scores: Vec<Value> = addresses
+            .iter()
+            .zip([4, 6])
+            .filter_map(|(address, family)| {
+                let ip = address.parse::<IpAddr>().ok()?;
+                let entry = entries.get(&format!("{ip}:false"));
+                let score =
+                    entry.and_then(|entry| entry.data["reputation"]["trust_score"].as_f64());
+                Some(json!({
+                    "family": family,
+                    "score": score,
+                    "provider": "Net.Coffee",
+                    "updated_at_unix_ms": entry.map(|entry| entry.updated * 1000)
+                }))
+            })
+            .collect();
+        value["ip_scores"] = json!(scores);
     }
 }
 
@@ -879,16 +863,15 @@ mod tests {
         });
         started_rx.await.unwrap();
 
-        let mut visitor = json!({"data": [{"uuid": node_id}]});
-        tokio::time::timeout(
+        let visitor = tokio::time::timeout(
             Duration::from_secs(2),
-            enrich_nodes(&state, &HeaderMap::new(), &mut visitor),
+            projected_client(&state, &HeaderMap::new(), &node_id),
         )
         .await
         .expect("dashboard score enrichment must not wait on provider I/O")
         .unwrap();
-        assert_eq!(visitor["data"][0]["ip_scores"][0]["score"], json!(88.5));
-        assert!(visitor["data"][0].get("ipv4").is_none());
+        assert_eq!(visitor["ip_scores"][0]["score"], json!(88.5));
+        assert!(visitor.get("ipv4").is_none());
 
         release_tx
             .send(Ok(json!({
@@ -936,10 +919,9 @@ mod tests {
         });
         locked_rx.await.unwrap();
 
-        let mut visitor = json!({"uuid": node_id});
-        tokio::time::timeout(
+        let visitor = tokio::time::timeout(
             Duration::from_secs(2),
-            enrich_nodes(&state, &HeaderMap::new(), &mut visitor),
+            projected_client(&state, &HeaderMap::new(), &node_id),
         )
         .await
         .expect("disabled visitor enrichment must skip score cache lock")
@@ -947,10 +929,9 @@ mod tests {
         assert!(visitor.get("ipv4").is_none());
         assert!(visitor.get("ip_scores").is_none());
 
-        let mut admin = json!({"uuid": node_id});
-        tokio::time::timeout(
+        let admin = tokio::time::timeout(
             Duration::from_secs(2),
-            enrich_nodes(&state, &headers, &mut admin),
+            projected_client(&state, &headers, &node_id),
         )
         .await
         .expect("disabled admin enrichment must skip score cache lock")

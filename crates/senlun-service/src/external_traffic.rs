@@ -176,12 +176,13 @@ pub(crate) fn read_node_traffic_summary(
     node_id: &str,
 ) -> Result<Option<StoredTrafficSummary>, StorageError> {
     let row: Option<(String, Option<String>, String, i64)> = db
-        .query_row(
+        .prepare_cached(
             "SELECT config,snapshot,status,last_success_ms
              FROM external_traffic_sources WHERE node_id=?1",
-            [node_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
+        )?
+        .query_row([node_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()?;
     let Some((raw_config, raw_snapshot, status, last_success_ms)) = row else {
         return Ok(None);
@@ -1369,7 +1370,8 @@ mod tests {
         let dashboard = state
             .storage
             .emerald_dashboard(90, 100, &crate::control::DashboardProbeConfig::default())
-            .unwrap();
+            .unwrap()
+            .dashboard();
         let clients = dashboard["clients"].as_object().unwrap();
         assert_eq!(clients.len(), 3);
         assert_eq!(clients[&healthy]["selected_traffic"]["status"], "ready");
