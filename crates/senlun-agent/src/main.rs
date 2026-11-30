@@ -40,6 +40,7 @@ const DEFAULT_SERVICE_URL: &str = "http://127.0.0.1:8080";
 const DEFAULT_INTERVAL_SECONDS: u64 = 3;
 const MIN_INTERVAL_SECONDS: u64 = 1;
 const MAX_INTERVAL_SECONDS: u64 = 300;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const COLLECTION_STALE_AFTER: Duration = Duration::from_secs(10);
 
@@ -411,7 +412,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
         .pool_max_idle_per_host(1)
         .user_agent(concat!("senlun-agent/", env!("CARGO_PKG_VERSION")))
         .build()?;

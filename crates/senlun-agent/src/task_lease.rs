@@ -6,6 +6,40 @@ use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
 use uuid::Uuid;
 
+const MAX_SMALL_ACK_BYTES: usize = 256;
+const ACK_DRAIN_CAP: Duration = Duration::from_millis(250);
+
+/// Consume a small, explicitly sized success body so HTTP/1.1 can reuse the connection.
+pub(crate) async fn drain_small_ack(mut response: reqwest::Response, deadline: Instant) {
+    use reqwest::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+
+    let now = Instant::now();
+    let deadline = deadline.min(now + ACK_DRAIN_CAP);
+    if deadline <= now || response.headers().contains_key(TRANSFER_ENCODING) {
+        return;
+    }
+    let length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if !matches!(length, Some(1..=MAX_SMALL_ACK_BYTES)) {
+        return;
+    }
+
+    // The status already acknowledged delivery. Body errors only forfeit reuse.
+    let _ = tokio::time::timeout_at(deadline.into(), async {
+        let mut consumed = 0_usize;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            consumed = consumed.saturating_add(chunk.len());
+            if consumed > MAX_SMALL_ACK_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultDelivery {
     /// Result accepted or permanently rejected/expired; clear pending state.
@@ -27,6 +61,7 @@ pub(crate) async fn post_result<T: Serialize>(
     if Instant::now() >= deadline {
         return ResultDelivery::Done;
     }
+    let request_deadline = deadline.min(Instant::now() + crate::REQUEST_TIMEOUT);
     match tokio::time::timeout_at(
         deadline.into(),
         client
@@ -40,9 +75,12 @@ pub(crate) async fn post_result<T: Serialize>(
         Ok(Ok(response)) if response.status() == StatusCode::UNAUTHORIZED => {
             ResultDelivery::Unauthorized
         }
+        Ok(Ok(response)) if response.status().is_success() => {
+            drain_small_ack(response, request_deadline).await;
+            ResultDelivery::Done
+        }
         Ok(Ok(response))
-            if response.status().is_success()
-                || response.status() == StatusCode::CONFLICT
+            if response.status() == StatusCode::CONFLICT
                 || response.status() == StatusCode::BAD_REQUEST =>
         {
             ResultDelivery::Done
