@@ -87,11 +87,12 @@ const providerTraffic = computed(() => {
       return null
 
     return {
-      name: external?.name || '服务商',
+      name: selection.provider_name || external?.name || '服务商',
       used: selection.used_bytes,
       quota: selectedQuota.value,
       percentage: selection.percentage,
-      stale: selection.used_bytes == null || (selection.status !== 'ready' && selection.status !== 'unlimited')
+      stale: selection.used_bytes == null
+        || (selection.status !== 'ready' && selection.status !== 'unlimited' && selection.status !== 'quota_missing')
         || (selection.last_success_unix_ms != null && Date.now() - selection.last_success_unix_ms > staleAfter),
     }
   }
@@ -182,7 +183,7 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
             </div>
             <ProgressThin :percentage="memPercentage" :status="memStatus" :height="4" />
             <DataTooltip :stop-click-propagation="false" placement="top" class="relative z-10 block" :disabled="!props.node.swap">
-              <div class="text-[11px] text-muted-foreground truncate">
+              <div data-testid="memory-usage" class="text-[11px] text-muted-foreground truncate">
                 {{ formatBytes(props.node.ram ?? 0) }} / {{ formatBytes(props.node.mem_total ?? 0) }}
               </div>
               <template #content>
@@ -203,7 +204,7 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
               <span>{{ diskPercentage.toFixed(1) }}%</span>
             </div>
             <ProgressThin :percentage="diskPercentage" :status="diskStatus" :height="4" />
-            <div class="text-[11px] text-muted-foreground truncate">
+            <div data-testid="disk-usage" class="text-[11px] text-muted-foreground truncate">
               {{ formatBytes(props.node.disk ?? 0) }} / {{ formatBytes(props.node.disk_total ?? 0) }}
             </div>
           </div>
@@ -214,7 +215,10 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
               <span class="text-muted-foreground">流量</span>
               <span>{{ selectedTraffic?.percentage === null || selectedTraffic?.percentage === undefined ? '--' : `${selectedTraffic.percentage.toFixed(1)}%` }}</span>
             </div>
-            <ProgressThin v-if="selectedTraffic?.percentage !== null && selectedTraffic?.percentage !== undefined" :percentage="Math.min(selectedTraffic.percentage, 100)" status="success" :height="4" />
+            <ProgressThin
+              v-if="selectedTraffic?.percentage !== null && selectedTraffic?.percentage !== undefined"
+              data-testid="traffic-progress" :percentage="Math.min(selectedTraffic.percentage, 100)" status="success" :height="4"
+            />
             <div v-else role="img" class="h-1 rounded bg-muted" aria-label="流量额度使用率不可判定" />
             <DataTooltip
               :stop-click-propagation="false" placement="top" class="relative z-10 block rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabindex="0" role="group"
@@ -253,11 +257,11 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
           <template v-if="providerTraffic.used != null">
             <div class="mt-1 flex items-center justify-between gap-2">
               <span class="text-muted-foreground">计费已用</span>
-              <span class="font-medium">{{ formatBytes(providerTraffic.used) }} / {{ providerTraffic.quota }}</span>
+              <span data-testid="provider-usage" class="font-medium">{{ formatBytes(providerTraffic.used) }} / {{ providerTraffic.quota }}</span>
             </div>
             <ProgressThin
               v-if="providerTraffic.percentage != null"
-              class="mt-1" :percentage="Math.min(providerTraffic.percentage, 100)"
+              data-testid="traffic-progress" class="mt-1" :percentage="Math.min(providerTraffic.percentage, 100)"
               :status="providerTraffic.stale ? 'warning' : 'success'" :height="4"
             />
           </template>

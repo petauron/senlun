@@ -176,6 +176,10 @@ test('home rates, capacity, provider usage and peer availability follow the same
   const source = '00000000-0000-4000-8000-000000000401'
   const neighbor = '00000000-0000-4000-8000-000000000402'
   const peer = '00000000-0000-4000-8000-000000000403'
+  const japanIds = [
+    '00000000-0000-4000-8000-000000000404',
+    '00000000-0000-4000-8000-000000000405',
+  ]
   const now = Date.now()
   let frame = 0
   const serveNodes = createSyntheticNodeRpc([
@@ -219,14 +223,28 @@ test('home rates, capacity, provider usage and peer availability follow the same
       region: 'JP',
       group: 'Other',
     },
+    ...japanIds.map((uuid, index) => ({
+      uuid,
+      name: `frame-jp-${index + 1}`,
+      region: 'JP',
+      group: 'Frame',
+    })),
   ], undefined, (uuid, status, latest) => {
     const version = latest ? frame : 0
     if (uuid === peer)
       return { ...status, online: version === 0 }
+    if (japanIds.includes(uuid)) {
+      return {
+        ...status,
+        online: version === 1,
+        net_out: 2,
+        net_in: 3,
+      }
+    }
     if (uuid === neighbor) {
       return {
         ...status,
-        online: true,
+        online: version !== 1,
         net_out: 30,
         net_in: 40,
       }
@@ -245,6 +263,7 @@ test('home rates, capacity, provider usage and peer availability follow the same
       disk_total: version ? 128 : 256,
       selected_traffic: {
         source: 'provider',
+        provider_name: version ? 'Provider B' : 'Provider A',
         status: version === 2
           ? 'disabled'
           : 'ready',
@@ -261,7 +280,10 @@ test('home rates, capacity, provider usage and peer availability follow the same
     }
   })
   await page.clock.install()
-  await page.addInitScript(() => localStorage.setItem('nodeSelectedGroup', 'Frame'))
+  await page.addInitScript(() => {
+    localStorage.setItem('nodeSelectedGroup', 'Frame')
+    localStorage.setItem('nodeViewMode', 'card')
+  })
   await page.route('**/api/public', async (route) => {
     const response = await route.fetch()
     const payload = await response.json()
@@ -273,74 +295,115 @@ test('home rates, capacity, provider usage and peer availability follow the same
   if (await page.evaluate(() => innerWidth <= 640))
     await page.getByRole('button', { name: /地区流量/ }).click()
 
+  await expect(page.getByRole('link', { name: '查看 frame-source 节点详情' })).toBeVisible()
   const region = page.getByTestId('earth-map').locator('button[data-code="SG"]')
   await region.click()
   await region.focus()
-  const link = page.getByRole('link', { name: '查看 frame-source 节点详情' })
-  const card = page.getByTestId('node-card').filter({ has: link })
-  const usage = card.getByRole('group', { name: /^服务商流量，/ })
-  const provider = card.getByRole('group', { name: '服务商记录流量' })
-  await expect(usage).toContainText('8 B / 32B')
-  await expect(provider).toContainText('8 B / 32B')
-  await expect(card).toContainText('32 B / 128 B')
-  await expect(card).toContainText('17 ms')
   await expect(page.getByRole('link', { name: '查看 frame-peer 节点详情' })).toHaveCount(0)
 
   // Capture the other readouts on the first animation frame with the new headline.
-  async function readFrame(up: number, down: number) {
+  async function readFrame(total: string) {
     const handle = await page.waitForFunction((expected) => {
-      const headline = document.querySelector('.headline > div:last-child strong')
-      if (headline?.textContent?.replace(/\s/g, '') !== expected)
+      const headline = document.querySelector('.headline > div:last-child strong')?.textContent?.replace(/\s/g, '')
+      if (headline !== expected)
         return null
-      const button = document.querySelector('button[data-code="SG"]')
+      const buttons = document.querySelectorAll<HTMLButtonElement>('[aria-label="地区上下行速率"] button[data-code]')
+      const button = Array.from(buttons).find(item => item.dataset.code === 'SG')
       const rows = document.querySelectorAll<HTMLTableRowElement>('[aria-label="地区节点速率"] tbody tr')
+      const card = document.querySelector('[data-testid="node-card"] a[aria-label="查看 frame-source 节点详情"]')
+        ?.closest('[data-testid="node-card"]')
+      const provider = card?.querySelector('[aria-label="服务商记录流量"]')
+      const value = (element?: Element | null) => element?.textContent?.trim().replace(/\s+/g, ' ') ?? null
       return {
-        up: button?.querySelector('.up')?.textContent,
-        down: button?.querySelector('.down')?.textContent,
+        headline,
+        order: Array.from(buttons, item => item.dataset.code),
+        up: value(button?.querySelector('.up')),
+        down: value(button?.querySelector('.down')),
         expanded: button?.getAttribute('aria-expanded'),
         focused: document.activeElement === button,
         rows: Array.from(rows, row => Array.from(row.cells, cell => cell.textContent?.trim())),
+        memory: value(card?.querySelector('[data-testid="memory-usage"]')),
+        disk: value(card?.querySelector('[data-testid="disk-usage"]')),
+        usage: value(card?.querySelector('[role="group"][aria-label^="服务商流量，"]')),
+        providerVisible: provider?.checkVisibility() ?? false,
+        providerName: value(provider?.querySelector('[title]')),
+        providerUsage: value(provider?.querySelector('[data-testid="provider-usage"]')),
+        peer: value(card?.querySelector('[data-testid="peer-latency"]'))?.replace(/\s/g, ''),
+        status: value(card?.querySelector('[role="status"][title]')),
       }
-    }, `↑${up}↓${down}B/s`)
-    return handle.jsonValue()
+    }, total, { polling: 'raf' })
+    try {
+      return await handle.jsonValue()
+    }
+    finally {
+      await handle.dispose()
+    }
   }
 
-  expect(await readFrame(40, 60)).toMatchObject({
+  const expanded = { expanded: 'true', focused: true }
+  expect(await readFrame('↑40↓60B/s')).toEqual({
+    ...expanded,
+    headline: '↑40↓60B/s',
+    order: ['SG', 'JP'],
+    up: '40 B/s',
+    down: '60 B/s',
     rows: [
       ['frame-neighbor', '30 B/s', '40 B/s'],
       ['frame-source', '10 B/s', '20 B/s'],
     ],
+    memory: '32 B / 128 B',
+    disk: '64 B / 256 B',
+    usage: '8 B / 32B',
+    providerVisible: true,
+    providerName: '服务商流量 · Provider A',
+    providerUsage: '8 B / 32B',
+    peer: '节点互测frame-peerTCP17ms',
+    status: '周期未知，按服务商快照计费值',
   })
-  for (const version of [1, 2]) {
-    frame = version
-    const up = 10 + version * 40
-    const down = 20 + version * 40
+  const fastFrames = [
+    {
+      headline: '↑54↓66B/s',
+      order: ['JP', 'SG'],
+      up: '50 B/s',
+      down: '60 B/s',
+      rows: [
+        ['frame-source', '50 B/s', '60 B/s'],
+        ['frame-neighbor', '离线', '—'],
+      ],
+      providerVisible: true,
+      providerName: '服务商流量 · Provider B',
+      providerUsage: '12 B / 32B',
+      status: '周期未知，按服务商快照计费值',
+    },
+    {
+      headline: '↑120↓140B/s',
+      order: ['SG', 'JP'],
+      up: '120 B/s',
+      down: '140 B/s',
+      rows: [
+        ['frame-source', '90 B/s', '100 B/s'],
+        ['frame-neighbor', '30 B/s', '40 B/s'],
+      ],
+      providerVisible: false,
+      providerName: null,
+      providerUsage: null,
+      status: '服务商同步已停用，显示上次值',
+    },
+  ]
+  for (const expected of fastFrames) {
+    frame++
     const [visible] = await Promise.all([
-      readFrame(up + 30, down + 40),
+      readFrame(expected.headline),
       page.clock.fastForward(3000),
     ])
     expect(visible).toEqual({
-      up: `${up + 30} B/s`,
-      down: `${down + 40} B/s`,
-      expanded: 'true',
-      focused: true,
-      rows: [
-        ['frame-source', `${up} B/s`, `${down} B/s`],
-        ['frame-neighbor', '30 B/s', '40 B/s'],
-      ],
+      ...expected,
+      ...expanded,
+      memory: '96 B / 256 B',
+      disk: '16 B / 128 B',
+      usage: '12 B / 32B',
+      peer: '节点互测暂无有效结果',
     })
-    await expect(card).toContainText('96 B / 256 B')
-    await expect(card).toContainText('16 B / 128 B')
-    await expect(card).toContainText('暂无有效结果')
-    await expect(card.getByText('17 ms', { exact: true })).toHaveCount(0)
-    if (version === 1) {
-      await expect(usage).toContainText('12 B / 32B')
-      await expect(provider).toContainText('12 B / 32B')
-    }
-    else {
-      await expect(card.getByRole('status').filter({ hasText: '服务商同步已停用' })).toBeVisible()
-      await expect(provider).toHaveCount(0)
-    }
   }
 })
 

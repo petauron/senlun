@@ -1696,6 +1696,9 @@ mod tests {
         )
         .await;
         assert_eq!(&latest["result"], status);
+        let selected = &latest["result"]["selected_traffic"];
+        assert_eq!(selected["source"], "local");
+        assert!(selected.get("provider_name").is_none());
     }
 
     #[tokio::test]

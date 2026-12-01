@@ -22,6 +22,7 @@ class InitManager {
   private requestVersion = 0
   private isDestroyed = false
   private fullRefreshPending = true
+  private settingsLoaded = false
   private detailHasSample = false
   private lastSnapshotAt = 0
   private lastDashboardStatusKeys = new Set<string>()
@@ -40,6 +41,7 @@ class InitManager {
       () => auth.epoch,
     ], () => {
       this.invalidate()
+      this.settingsLoaded = false
       this.nodesStore.clearNodes()
       this.lastDashboardStatusKeys.clear()
       this.markDetailLoading()
@@ -139,7 +141,7 @@ class InitManager {
         this.inFlight = null
         this.controller = null
         this.appStore.loading = false
-        if (target.kind !== 'paused' && document.visibilityState === 'visible') {
+        if ((target.kind !== 'paused' || !this.settingsLoaded) && document.visibilityState === 'visible') {
           const refreshNow = this.fullRefreshPending && !this.appStore.connectionError
           const delay = refreshNow
             ? 0
@@ -153,11 +155,12 @@ class InitManager {
 
   private async read(target: DashboardTarget, version: number, signal: AbortSignal): Promise<void> {
     if (target.kind === 'paused') {
-      if (!this.appStore.publicSettings) {
+      if (!this.settingsLoaded) {
         const settings = await getSharedApi().getPublicSettings(signal)
         if (!this.isCurrent(version))
           return
-        this.appStore.publicSettings ??= settings
+        this.appStore.publicSettings = settings
+        this.settingsLoaded = true
       }
       this.fullRefreshPending = false
       this.appStore.connectionError = false
@@ -171,31 +174,41 @@ class InitManager {
         if (!this.isCurrent(version))
           return
         this.nodesStore.updateNodeStatuses(statuses)
-        const keys = Object.keys(statuses)
-        if (keys.length !== this.lastDashboardStatusKeys.size || keys.some(key => !this.lastDashboardStatusKeys.has(key)))
+        for (const key of this.lastDashboardStatusKeys) {
+          if (!Object.hasOwn(statuses, key)) {
+            this.nodesStore.clearNodeStatus(key)
+            this.fullRefreshPending = true
+          }
+        }
+        if (Object.keys(statuses).length !== this.lastDashboardStatusKeys.size)
           this.fullRefreshPending = true
       }
-      else if (this.detailHasSample) {
+      else {
         const { uuid } = target
         const status = await this.rpc.getNodesLatestStatus({ uuid }, signal)
         if (!this.isCurrent(version))
           return
         if (status) {
           this.nodesStore.updateNodeStatuses({ [uuid]: status })
+          if (!this.detailHasSample) {
+            this.detailHasSample = true
+            this.fullRefreshPending = true
+          }
         }
-        else {
+        else if (this.detailHasSample) {
           this.nodesStore.clearNodeStatus(uuid)
           this.detailHasSample = false
+          this.fullRefreshPending = true
         }
       }
     }
-    if (this.fullRefreshPending || due || (target.kind === 'detail' && !this.detailHasSample)) {
+    if (this.fullRefreshPending || due) {
       this.fullRefreshPending = true
       const params = target.kind === 'detail'
         ? { uuid: target.uuid }
         : undefined
       const [settings, snapshot] = await Promise.allSettled([
-        this.appStore.publicSettings
+        this.settingsLoaded
           ? undefined
           : getSharedApi().getPublicSettings(signal),
         this.rpc.getDashboard(params, signal),
@@ -204,8 +217,10 @@ class InitManager {
         return
       if (settings.status === 'rejected')
         throw settings.reason
-      if (settings.value)
-        this.appStore.publicSettings ??= settings.value
+      if (settings.value) {
+        this.appStore.publicSettings = settings.value
+        this.settingsLoaded = true
+      }
       if (snapshot.status === 'rejected')
         throw snapshot.reason
       this.applyDashboard(target, snapshot.value)

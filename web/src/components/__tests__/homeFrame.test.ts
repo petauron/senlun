@@ -183,12 +183,14 @@ describe('node card provider traffic', () => {
     expect((await renderSource(NodeCard)).match(/4 B\s*\/\s*32B/g)).toHaveLength(2)
     selectTraffic({ used_bytes: 8, limit_bytes: 40, percentage: 20 })
     const current = await renderSource(NodeCard)
+    expect(current).toContain('服务商流量 · Provider A')
     expect(current.match(/8 B\s*\/\s*40B/g)).toHaveLength(2)
+    expect(current.match(/data-testid="traffic-progress"/g)).toHaveLength(2)
     expect(current.match(/width:\s*20%/g)).toHaveLength(2)
     expect(current).not.toContain('上次值')
     expect(current).not.toMatch(/NaN|Infinity/)
 
-    for (const status of ['stale', 'sync_failed', 'quota_missing'] as const) {
+    for (const status of ['stale', 'sync_failed', 'authentication_required'] as const) {
       selectTraffic({ status, used_bytes: 0, percentage: null })
       const stale = await renderSource(NodeCard)
       expect(stale).toContain('上次值')
@@ -211,6 +213,31 @@ describe('node card provider traffic', () => {
       selectTraffic({ status })
       expect(await renderSource(NodeCard)).not.toContain('aria-label="服务商记录流量"')
     }
+  })
+
+  it.each([null, 0])('renders fresh zero usage without progress when the provider quota is %s', async (limit) => {
+    selectTraffic({
+      status: 'quota_missing',
+      used_bytes: 0,
+      limit_bytes: limit,
+      percentage: null,
+    })
+    const html = await renderSource(NodeCard)
+    expect(html.match(/0 B\s*\/\s*额度未知/g)).toHaveLength(2)
+    expect(html).toContain('aria-label="流量额度使用率不可判定"')
+    expect(html).not.toContain('data-testid="traffic-progress"')
+    expect(html).not.toContain('上次值')
+    expect(html).not.toContain('待同步')
+  })
+
+  it('takes the provider name and usage from the same fast sample after a source switch', async () => {
+    selectTraffic({ provider_name: 'Provider A' })
+    expect(await renderSource(NodeCard)).toContain('服务商流量 · Provider A')
+    selectTraffic({ provider_name: 'Provider B', used_bytes: 8, percentage: 25 })
+    const html = await renderSource(NodeCard)
+    expect(html).toContain('服务商流量 · Provider B')
+    expect(html).not.toContain('Provider A')
+    expect(html.match(/8 B\s*\/\s*32B/g)).toHaveLength(2)
   })
 
   it('shows the current selection even before provider metadata arrives', async () => {
@@ -254,7 +281,7 @@ describe('node probe panel peer status', () => {
     update('a', { online: true })
     update('b', { online: true })
     expect(await renderSource(NodeProbePanel)).toContain('17 ms')
-    update('b', { online: false })
+    store.clearNodeStatus('b')
     expect(await renderSource(NodeProbePanel)).toContain('暂无有效结果')
 
     store.initNodes({ a: client }, {})

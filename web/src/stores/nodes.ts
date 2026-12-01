@@ -320,9 +320,10 @@ const useNodesStore = defineStore('nodes', () => {
   }
 
   function clearNodeStatus(uuid: string): void {
-    const node = nodesByUuid.value.get(uuid)
+    const index = nodes.value.findIndex(node => node.uuid === uuid)
+    const node = nodes.value[index]
     if (node)
-      upsertNode(uuid, { ...node, selected_traffic: undefined }, null)
+      nodes.value[index] = createNodeFromClient({ ...node, selected_traffic: undefined })
   }
 
   function initNodes(clients: Record<string, Client>, statuses: Record<string, NodeStatus>): void {

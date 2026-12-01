@@ -96,20 +96,29 @@ const currentSectionDraft = computed(() => {
 // Either request may finish first on a direct visit to the management page.
 watch([
   () => state.value?.settings,
-  () => Boolean(app.publicSettings),
-], ([admin]) => {
-  if (admin && app.publicSettings) {
-    app.publicSettings = {
-      ...app.publicSettings,
-      sitename: admin.site_name,
-      private_site: admin.private_site,
-      theme_settings: {
-        ...app.publicSettings.theme_settings,
-        dataUpdateInterval: admin.agent_interval_seconds,
-        dailyExchangeRates: admin.daily_exchange_rates,
-        earthViewMode: normalizeSiteSettings(admin).earth_view_mode,
-      },
-    }
+  () => app.publicSettings,
+], ([admin, current]) => {
+  if (!admin || !current)
+    return
+  const theme = current.theme_settings
+  const earthViewMode = normalizeSiteSettings(admin).earth_view_mode
+  const matches = current.sitename === admin.site_name
+    && current.private_site === admin.private_site
+    && theme?.dataUpdateInterval === admin.agent_interval_seconds
+    && theme?.dailyExchangeRates === admin.daily_exchange_rates
+    && theme?.earthViewMode === earthViewMode
+  if (matches)
+    return
+  app.publicSettings = {
+    ...current,
+    sitename: admin.site_name,
+    private_site: admin.private_site,
+    theme_settings: {
+      ...theme,
+      dataUpdateInterval: admin.agent_interval_seconds,
+      dailyExchangeRates: admin.daily_exchange_rates,
+      earthViewMode,
+    },
   }
 })
 
