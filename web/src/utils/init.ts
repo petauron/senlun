@@ -159,13 +159,13 @@ class InitManager {
       || (error instanceof ApiError && error.statusCode === 401)
   }
 
-  private applySettledPublicSettings(result: PromiseSettledResult<PublicSettings | undefined>): void {
+  private applySettledPublicSettings(result: PromiseSettledResult<PublicSettings | undefined>): boolean {
     if (result.status === 'fulfilled') {
       if (result.value) {
         this.appStore.publicSettings = result.value
         this.settingsLoaded = true
       }
-      return
+      return false
     }
     if (this.isAuthError(result.reason))
       throw result.reason
@@ -173,6 +173,7 @@ class InitManager {
       ? result.reason.message
       : String(result.reason)
     console.warn('[Senlun] Public settings refresh failed:', message)
+    return true
   }
 
   private async read(target: DashboardTarget, version: number, signal: AbortSignal): Promise<void> {
@@ -190,6 +191,7 @@ class InitManager {
     }
 
     let settingsAttempted = false
+    let settingsFailed = false
     const startSettings = () => {
       if (this.settingsLoaded || settingsAttempted)
         return undefined
@@ -206,7 +208,8 @@ class InitManager {
         ])
         if (!this.isCurrent(version))
           return
-        this.applySettledPublicSettings(settings)
+        if (this.applySettledPublicSettings(settings))
+          settingsFailed = true
         if (statuses.status === 'rejected')
           throw statuses.reason
         this.nodesStore.updateNodeStatuses(statuses.value)
@@ -227,7 +230,8 @@ class InitManager {
         ])
         if (!this.isCurrent(version))
           return
-        this.applySettledPublicSettings(settings)
+        if (this.applySettledPublicSettings(settings))
+          settingsFailed = true
         if (status.status === 'rejected')
           throw status.reason
         if (status.value) {
@@ -255,14 +259,15 @@ class InitManager {
       ])
       if (!this.isCurrent(version))
         return
-      this.applySettledPublicSettings(settings)
+      if (this.applySettledPublicSettings(settings))
+        settingsFailed = true
       if (snapshot.status === 'rejected')
         throw snapshot.reason
       this.applyDashboard(target, snapshot.value)
       this.lastSnapshotAt = Date.now()
       this.fullRefreshPending = false
     }
-    this.appStore.connectionError = false
+    this.appStore.connectionError = settingsFailed && !this.appStore.publicSettings
   }
 
   private applyDashboard(target: Exclude<DashboardTarget, { kind: 'paused' }>, dashboard: DashboardResponse): void {

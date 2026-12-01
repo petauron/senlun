@@ -681,6 +681,30 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
   })
 
+  it('surfaces connectionError on cold load when public settings fail until recovered on a fast tick', async () => {
+    const loaded = {
+      theme_settings: { dataUpdateInterval: 3 },
+    }
+    mocks.getPublicSettings
+      .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
+      .mockResolvedValueOnce(loaded)
+    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
+    mocks.getNodesLatestStatus.mockResolvedValue({
+      [firstId]: { online: true, cpu: 12 },
+    })
+    await initApp()
+    expect(useNodesStore().dashboardReady).toBe(true)
+    expect(mocks.app.publicSettings).toBeNull()
+    expect(mocks.app.connectionError).toBe(true)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.app.publicSettings).toEqual(loaded)
+    expect(mocks.app.connectionError).toBe(false)
+  })
+
   it('marks an invalid detail missing locally without a monitoring request', async () => {
     await syncDashboardRoute('instance-detail', 'invalid')
     await vi.advanceTimersByTimeAsync(30_000)
