@@ -423,17 +423,30 @@ fn expiry_cycles_use_calendar_months_and_keep_the_original_billing_day() {
         let expiry = utc_midnight(year, month, day) + 3_600_123;
         let expected = utc_midnight(next_year, next_month, next_day) + 3_600_123;
         assert_eq!(
-            crate::control::next_expiry(expiry, expiry, days),
+            crate::control::next_expiry(expiry, expiry, days, 0),
             Some(expected)
         );
     }
     let baseline = utc_midnight(2028, January, 31);
     let short_month = utc_midnight(2028, February, 29);
     assert_eq!(
-        crate::control::next_expiry(baseline, short_month, 30),
+        crate::control::next_expiry(baseline, short_month, 30, 0),
         Some(utc_midnight(2028, March, 31))
     );
-    assert_eq!(crate::control::next_expiry(baseline, baseline, 0), None);
+    assert_eq!(crate::control::next_expiry(baseline, baseline, 0, 0), None);
+
+    // A midnight on the 30th in UTC+08:00 is still the previous day in UTC.
+    let offset_ms = 8 * 3_600_000;
+    let baseline = utc_midnight(2028, January, 30) - offset_ms;
+    let short_month = utc_midnight(2028, February, 29) - offset_ms;
+    assert_eq!(
+        crate::control::next_expiry(baseline, baseline, 30, 480),
+        Some(short_month)
+    );
+    assert_eq!(
+        crate::control::next_expiry(baseline, short_month, 30, 480),
+        Some(utc_midnight(2028, March, 30) - offset_ms)
+    );
 }
 
 #[test]
@@ -449,6 +462,7 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
         expired_at_unix_ms: Some(expiry),
         auto_renewal: true,
         auto_extend_expiry: Some(true),
+        billing_utc_offset_minutes: Some(480),
         traffic_limit_type: "sum".into(),
         traffic_reset_day: 1,
         ..NodeOptions::default()
@@ -503,11 +517,13 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
 
     options.public_remark = "Updated separately".into();
     options.auto_extend_expiry = None;
+    options.billing_utc_offset_minutes = Some(0);
     options.estimated_expiry_unix_ms = Some(expiry + 100);
     storage
         .save_node_options(&node.node_id, &mut options)
         .unwrap();
     assert_eq!(options.auto_extend_expiry, Some(true));
+    assert_eq!(options.billing_utc_offset_minutes, Some(480));
     assert_eq!(options.estimated_expiry_unix_ms, Some(expected));
     let audits: Vec<_> = storage
         .audit_events(20)
@@ -518,6 +534,17 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
     assert_eq!(audits.len(), 1);
     assert!(audits[0].subject.contains("2028-01-31"));
     assert!(audits[0].subject.contains("2028-02-29"));
+
+    options.auto_extend_expiry = Some(false);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    storage.evaluate_alerts(now + 2000, 90_000).unwrap();
+    assert_eq!(options.effective_expiry(), Some(expiry));
+    assert_eq!(
+        storage.admin_state().unwrap()["incidents"][0]["status"],
+        "firing"
+    );
 
     let manual = utc_midnight(2028, March, 1);
     options.expired_at_unix_ms = Some(manual);

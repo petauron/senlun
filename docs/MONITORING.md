@@ -125,7 +125,9 @@ the Service received a snapshot strictly after its effective expiry. If one
 cycle would leave the date at or before the current time, the expiry stays due
 for manual correction.
 
-Calendar calculations use UTC and follow the
+Calendar calculations use the fixed UTC offset captured when the
+administrator enables extension or edits the recorded date. An API request
+without a recorded offset defaults to UTC. The periods follow the
 [Komari cycle ranges](https://github.com/komari-monitor/komari/blob/1.6.2/utils/renewal/renewal.go#L49-L66).
 The existing cycle values 27–32, 87–95,
 175–185, 360–370, 720–750, 1080–1150, and 1800–1850 days map to 1, 3, 6,
@@ -133,9 +135,8 @@ The existing cycle values 27–32, 87–95,
 fixed days. Short months use their last day and the next cycle retains the
 original billing day. The estimate is shown separately from the recorded
 date, is used by expiry alerts, and records the previous and new dates in
-the audit log. Editing the recorded date replaces the estimate. Turning off
-automatic extension stops further changes and retains the last estimate
-until the administrator edits the recorded date.
+the audit log. Editing the recorded date or turning off automatic extension
+clears the estimate and restores the manually recorded expiry.
 
 Rules monitor offline state, CPU/memory/disk utilization, traffic-limit percentage
 or days until expiry. Traffic uses the node's selected local/provider source,

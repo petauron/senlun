@@ -9,7 +9,7 @@ use senlun_protocol::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use time::{Date, Month, OffsetDateTime};
+use time::{Date, Month, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::storage::{DashboardView, Storage, StorageError, hash_token};
@@ -228,6 +228,8 @@ pub(crate) struct NodeOptions {
     pub auto_renewal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_extend_expiry: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_utc_offset_minutes: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_expiry_unix_ms: Option<u64>,
     pub traffic_source: TrafficSource,
@@ -566,6 +568,9 @@ impl Storage {
             || options
                 .expired_at_unix_ms
                 .is_some_and(|v| v > MAX_EXPIRY_MS)
+            || options
+                .billing_utc_offset_minutes
+                .is_some_and(|minutes| !(-840..=840).contains(&minutes))
         {
             return Err(StorageError::InvalidInput("invalid node metadata"));
         }
@@ -576,11 +581,21 @@ impl Storage {
         if options.auto_extend_expiry.is_none() {
             options.auto_extend_expiry = previous.as_ref().and_then(|old| old.auto_extend_expiry);
         }
-        // An estimate belongs to the recorded expiry. Only a manual date change
-        // resets it; an older editor must not overwrite a newer estimate.
-        options.estimated_expiry_unix_ms = previous
+        let same_expiry = previous
             .as_ref()
-            .filter(|old| old.expired_at_unix_ms == options.expired_at_unix_ms)
+            .filter(|old| old.expired_at_unix_ms == options.expired_at_unix_ms);
+        // Once recorded, keep the calendar offset across unrelated edits.
+        if options.expired_at_unix_ms.is_none() {
+            options.billing_utc_offset_minutes = None;
+        } else if let Some(old) = same_expiry.filter(|old| {
+            old.auto_extend_expiry == Some(true) || old.billing_utc_offset_minutes.is_some()
+        }) {
+            options.billing_utc_offset_minutes = old.billing_utc_offset_minutes;
+        }
+        // Client metadata saves cannot replace a computed date. Disabling
+        // extension or editing the recorded due date restores the manual date.
+        options.estimated_expiry_unix_ms = same_expiry
+            .filter(|_| options.auto_extend_expiry == Some(true))
             .and_then(|old| old.estimated_expiry_unix_ms);
         if options.peer_probe.is_none() {
             options.peer_probe = previous.as_ref().and_then(|old| old.peer_probe);
@@ -1241,8 +1256,13 @@ fn monthly_boundary(year: i32, month: Month, day: u8) -> Option<u64> {
         .checked_mul(1000)
 }
 
-pub(crate) fn next_expiry(baseline_ms: u64, expiry_ms: u64, days: u32) -> Option<u64> {
-    // Interpret existing billing periods like Komari. Calendar arithmetic uses UTC.
+pub(crate) fn next_expiry(
+    baseline_ms: u64,
+    expiry_ms: u64,
+    days: u32,
+    offset_minutes: i16,
+) -> Option<u64> {
+    // Interpret existing billing periods like Komari.
     let months = match days {
         0 => return None,
         27..=32 => 1,
@@ -1254,9 +1274,13 @@ pub(crate) fn next_expiry(baseline_ms: u64, expiry_ms: u64, days: u32) -> Option
         1800..=1850 => 60,
         _ => return expiry_ms.checked_add(u64::from(days) * 86_400_000),
     };
-    let expiry =
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(expiry_ms) * 1_000_000).ok()?;
-    let anchor = OffsetDateTime::from_unix_timestamp(integer(baseline_ms / 1000)).ok()?;
+    let offset = UtcOffset::from_whole_seconds(i32::from(offset_minutes) * 60).ok()?;
+    let expiry = OffsetDateTime::from_unix_timestamp_nanos(i128::from(expiry_ms) * 1_000_000)
+        .ok()?
+        .to_offset(offset);
+    let anchor = OffsetDateTime::from_unix_timestamp(integer(baseline_ms / 1000))
+        .ok()?
+        .to_offset(offset);
     // Keep the original billing day after a short month clamps a date to its end.
     let month_index = i32::from(u8::from(expiry.month())) - 1 + months;
     let year = expiry.year() + month_index / 12;
@@ -1276,7 +1300,8 @@ pub(crate) fn advance_expiry_estimates(
                     json_extract(o.data,'$.expired_at_unix_ms'),
                     coalesce(json_extract(o.data,'$.estimated_expiry_unix_ms'),
                              json_extract(o.data,'$.expired_at_unix_ms')),
-                    json_extract(o.data,'$.billing_cycle_days')
+                    json_extract(o.data,'$.billing_cycle_days'),
+                    coalesce(json_extract(o.data,'$.billing_utc_offset_minutes'),0)
              FROM node_options o JOIN nodes n ON n.id=o.node_id
              JOIN metrics.node_state s ON s.node_id=o.node_id
              WHERE n.disabled_at_ms IS NULL
@@ -1299,14 +1324,15 @@ pub(crate) fn advance_expiry_estimates(
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, u32>(3)?,
+                    row.get::<_, i16>(4)?,
                 ))
             },
         )?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    for (id, baseline, expiry, days) in due {
+    for (id, baseline, expiry, days, offset_minutes) in due {
         let expiry = unsigned(expiry);
-        let Some(next) = next_expiry(unsigned(baseline), expiry, days)
+        let Some(next) = next_expiry(unsigned(baseline), expiry, days, offset_minutes)
             .filter(|next| *next > now_ms && *next <= MAX_EXPIRY_MS)
         else {
             continue;

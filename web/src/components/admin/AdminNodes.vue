@@ -277,7 +277,8 @@ const summaryNode = computed<ManagedNode | undefined>(() => {
   return {
     ...node,
     ...committed.submitted.draft,
-    estimated_expiry_unix_ms: committed.submitted.draft.expired_at_unix_ms === node.expired_at_unix_ms
+    estimated_expiry_unix_ms: committed.submitted.draft.auto_extend_expiry
+      && committed.submitted.draft.expired_at_unix_ms === node.expired_at_unix_ms
       ? node.estimated_expiry_unix_ms
       : undefined,
   }
@@ -1350,14 +1351,28 @@ async function save(): Promise<void> {
   }
   const normalizedRemark = normalizePublicRemark(draft.value.public_remark)
   const numericQuota = Number(quotaGiB.value) || 0
-  const baseline = savedBaseline.value
-  const editedExpiry = expires.value ? new Date(expires.value).getTime() : null
+  const unchangedExpiry = expires.value === savedBaseline.value?.expires
+    ? savedBaseline.value
+    : null
+  const enteredExpiry = expires.value
+    ? new Date(expires.value).getTime()
+    : null
+  const expiry = unchangedExpiry
+    ? unchangedExpiry.draft.expired_at_unix_ms
+    : enteredExpiry
+  if (expiry != null && !Number.isFinite(expiry)) {
+    saveValidationError.value = '请输入有效的到期时间。'
+    saveSuccess.value = ''
+    return
+  }
+  const billingOffset = unchangedExpiry?.draft.billing_utc_offset_minutes
   const node: NodeDraftForm = {
     ...cloneNodeDraft(draft.value),
     public_remark: normalizedRemark,
-    expired_at_unix_ms: baseline && expires.value === baseline.expires
-      ? baseline.draft.expired_at_unix_ms
-      : editedExpiry,
+    expired_at_unix_ms: expiry,
+    billing_utc_offset_minutes: draft.value.auto_extend_expiry && expiry != null && !unchangedExpiry?.draft.auto_extend_expiry
+      ? billingOffset ?? -new Date(expiry).getTimezoneOffset()
+      : billingOffset,
     traffic_limit_bytes: Math.round(numericQuota * 1024 ** 3),
   }
   const submittedExpires = expires.value
@@ -1382,6 +1397,7 @@ async function save(): Promise<void> {
         return
       draft.value.public_remark = normalizedRemark
       draft.value.expired_at_unix_ms = node.expired_at_unix_ms
+      draft.value.billing_utc_offset_minutes = node.billing_utc_offset_minutes
       quotaGiB.value = numericQuota
       newTagText.value = ''
       tagError.value = ''
@@ -2349,7 +2365,7 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                         当前推算到期：{{ utcTime(summaryNode.estimated_expiry_unix_ms) }}。编辑手工登记时间可重新设定账期。
                       </p>
                       <p v-if="draft.auto_extend_expiry" class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
-                        填写计费周期和到期时间后，系统会在到期后收到新上报时顺延一期。月付、季付、半年付和年付按 UTC 自然月计算。
+                        到期后收到新上报时顺延一期。自然月按启用或编辑到期时间时的本地 UTC 偏移计算。关闭后恢复手工登记日期。
                       </p>
                       <p class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
                         这些信息用于资产记录和提醒，Senlun 不会执行支付或扣款。
