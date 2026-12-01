@@ -100,11 +100,19 @@ interface StatusData {
   uptime: number
 }
 
+interface DetailState {
+  uuid: string
+  status: 'loading' | 'ready' | 'missing' | 'error'
+}
+
 const EARTH_SNAPSHOT_INTERVAL_MS = 60_000
 
 const useNodesStore = defineStore('nodes', () => {
   // ===== 状态 =====
   const nodes = ref<NodeData[]>([])
+  const homeNodeIds = ref<string[]>([])
+  const dashboardReady = ref(false)
+  const detailState = ref<DetailState | null>(null)
   const earthNodes = ref<NodeData[]>([])
   const wsConnectionState = ref<WsConnectionState>('disconnected')
   const wsReconnectAttempts = ref<number>(0)
@@ -117,15 +125,6 @@ const useNodesStore = defineStore('nodes', () => {
   /** 总节点数量 */
   const totalCount = computed(() => nodes.value.length)
 
-  /** 所有分组 */
-  const groups = computed(() => {
-    const groupSet = new Set<string>()
-    nodes.value.forEach((n) => {
-      parseNodeGroups(n.group).forEach(group => groupSet.add(group))
-    })
-    return Array.from(groupSet)
-  })
-
   /** 按 UUID 索引的节点映射 */
   const nodesByUuid = computed(() => {
     const map = new Map<string, NodeData>()
@@ -135,7 +134,27 @@ const useNodesStore = defineStore('nodes', () => {
     return map
   })
 
+  const homeNodes = computed(() => homeNodeIds.value.flatMap((uuid) => {
+    const node = nodesByUuid.value.get(uuid)
+    return node
+      ? [node]
+      : []
+  }))
+
+  /** 所有分组 */
+  const groups = computed(() => {
+    const groupSet = new Set<string>()
+    homeNodes.value.forEach((n) => {
+      parseNodeGroups(n.group).forEach(group => groupSet.add(group))
+    })
+    return Array.from(groupSet)
+  })
+
   // ===== 方法 =====
+
+  function setDetailState(state: DetailState | null): void {
+    detailState.value = state
+  }
 
   /**
    * 从 Client 对象创建节点数据
@@ -276,47 +295,42 @@ const useNodesStore = defineStore('nodes', () => {
     lastEarthSnapshotAt = now
   }
 
-  function mergeNode(uuid: string, client: Client | null, status?: NodeStatus | null): void {
-    const index = nodes.value.findIndex(node => node.uuid === uuid)
-    if (!client) {
-      if (index !== -1)
-        nodes.value.splice(index, 1)
-      return
-    }
+  function projectedNode(client: Client, status?: NodeStatus | null): NodeData {
     const base = createNodeFromClient(client)
-    const node = status
+    return status
       ? updateNodeStatus(base, extractStatusData(status))
       : base
-    if (index === -1)
-      nodes.value.push(node)
-    else
-      nodes.value[index] = node
   }
 
   function upsertNode(uuid: string, client: Client | null, status: NodeStatus | null): void {
-    mergeNode(uuid, client, status)
+    const index = nodes.value.findIndex(node => node.uuid === uuid)
+    if (client) {
+      const node = projectedNode(client, status)
+      if (index === -1) {
+        // Keep at most one detail-only entity alongside the last home snapshot.
+        nodes.value = [...homeNodes.value, node]
+      }
+      else {
+        nodes.value[index] = node
+      }
+    }
+    else if (index !== -1) {
+      nodes.value.splice(index, 1)
+    }
     refreshEarthNodes(true)
   }
 
-  /**
-   * 初始化节点数据（首次加载）
-   */
+  function clearNodeStatus(uuid: string): void {
+    const node = nodesByUuid.value.get(uuid)
+    if (node)
+      upsertNode(uuid, { ...node, selected_traffic: undefined }, null)
+  }
+
   function initNodes(clients: Record<string, Client>, statuses: Record<string, NodeStatus>): void {
-    const uuids = Object.keys(clients)
-    for (const [uuid, client] of Object.entries(clients))
-      mergeNode(uuid, client, statuses[uuid])
-
-    // 移除不存在的节点
-    const newUuids = new Set(uuids)
-    for (let i = nodes.value.length - 1; i >= 0; i--) {
-      const node = nodes.value[i]
-      if (node && !newUuids.has(node.uuid)) {
-        nodes.value.splice(i, 1)
-      }
-    }
-
-    // 按 weight 降序排序（weight 越大越靠前）
+    nodes.value = Object.entries(clients).map(([uuid, client]) => projectedNode(client, statuses[uuid]))
     sortNodesByWeight()
+    homeNodeIds.value = nodes.value.map(node => node.uuid)
+    dashboardReady.value = true
     refreshEarthNodes(true)
   }
 
@@ -423,6 +437,9 @@ const useNodesStore = defineStore('nodes', () => {
    * 清空所有节点数据
    */
   function clearNodes(): void {
+    dashboardReady.value = false
+    homeNodeIds.value = []
+    detailState.value = null
     nodes.value = []
     refreshEarthNodes(true)
   }
@@ -430,6 +447,10 @@ const useNodesStore = defineStore('nodes', () => {
   return {
     // 状态
     nodes,
+    homeNodeIds,
+    homeNodes,
+    dashboardReady,
+    detailState,
     earthNodes,
     wsConnectionState,
     wsReconnectAttempts,
@@ -441,6 +462,8 @@ const useNodesStore = defineStore('nodes', () => {
     // 方法
     initNodes,
     upsertNode,
+    clearNodeStatus,
+    setDetailState,
     updateNodeStatuses,
     updateNodeClients,
     sortNodesByWeight,

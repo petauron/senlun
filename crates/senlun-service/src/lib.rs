@@ -854,12 +854,18 @@ async fn rpc_result(
             rpc_nodes(state, headers, request).await
         }
         "common:getDashboard" => {
+            if request.params.get("uuids").is_some() {
+                return Err(ApiError::bad_request("expected a single uuid"));
+            }
+            let ids = node_filter(&request.params, state.max_nodes)?;
             let view = dashboard_view(&request.params)?;
             let offline = state.offline_after_seconds;
             let limit = state.max_nodes;
             let config = dashboard_probe_config(state).await?;
             let mut projection = state
-                .database(move |db| db.emerald_dashboard(offline, limit, &config, view))
+                .database(move |db| {
+                    db.emerald_dashboard(offline, limit, &config, ids.as_deref(), view)
+                })
                 .await?;
             ip_info::enrich_projection(state, headers, &mut projection).await?;
             Ok(projection.dashboard())
@@ -1387,7 +1393,18 @@ mod tests {
         state.max_nodes = 1;
         state.database_permit.close();
         let id = Uuid::new_v4().to_string();
+        let request = RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "common:getDashboard".into(),
+            params: json!({"uuid":"invalid","view":"emerald"}),
+            id: json!(1),
+        };
+        let error = rpc_result(&state, &HeaderMap::new(), &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
         for method in [
+            "common:getDashboard",
             "common:getNodes",
             "public:getNodesInformation",
             "common:getNodesLatestStatus",
@@ -1517,6 +1534,64 @@ mod tests {
             (2, vec![all[1].clone()])
         );
         assert_eq!(state.storage.native_nodes(2, 1, 90).unwrap(), (2, vec![]));
+    }
+
+    #[tokio::test]
+    async fn scoped_dashboard_respects_visibility_and_keeps_unsampled_clients() {
+        let (_directory, mut state) = test_state();
+        let now = unix_time_ms().unwrap();
+        let sampled = enroll_dashboard_node(&state.storage, now);
+        let waiting = enroll_without_snapshot(&state.storage, now + 1).node_id;
+        let outside = enroll_dashboard_node(&state.storage, now + 2);
+        let hidden = enroll_dashboard_node(&state.storage, now);
+        let disabled = enroll_dashboard_node(&state.storage, now);
+        let deleted = enroll_dashboard_node(&state.storage, now);
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO node_options(node_id,data) VALUES(?1,?2),(?3,?4)",
+                [
+                    sampled.as_str(),
+                    r#"{"ipv4":"192.0.2.1","ipv6":"2001:db8::1"}"#,
+                    hidden.as_str(),
+                    r#"{"hidden":true}"#,
+                ],
+            )
+            .unwrap();
+        state.storage.revoke_node(&disabled, now).unwrap();
+        state.storage.delete_node(&deleted, now).unwrap();
+        let method = "common:getDashboard";
+        let present = node_rpc(&state, method, json!({"uuid":outside})).await;
+        assert_eq!(present["result"]["clients"][&outside]["uuid"], outside);
+
+        state.max_nodes = 2;
+        for view in ["emerald", "full"] {
+            for id in [&sampled, &waiting] {
+                let reply = node_rpc(&state, method, json!({"uuid":id,"view":view})).await;
+                let result = &reply["result"];
+                let client = &result["clients"][id];
+                assert_eq!(client["uuid"], id.as_str());
+                assert!(client.get("ipv4").is_none());
+                assert!(client.get("ipv6").is_none());
+                assert_eq!(result["clients"].as_object().unwrap().len(), 1);
+                if id == &sampled {
+                    let statuses = result["statuses"].as_object().unwrap();
+                    assert_eq!(statuses.len(), 1);
+                    assert_eq!(statuses[id]["gpu"], 20.0);
+                    assert_eq!(statuses[id].get("ram_total").is_some(), view == "full");
+                } else {
+                    assert_eq!(result["statuses"], json!({}));
+                }
+                assert_eq!(result.get("probe_window").is_some(), view == "emerald");
+            }
+            for id in [&outside, &hidden, &disabled, &deleted] {
+                let reply = node_rpc(&state, method, json!({"uuid":id,"view":view})).await;
+                assert_eq!(reply["result"]["clients"], json!({}));
+                assert_eq!(reply["result"]["statuses"], json!({}));
+            }
+        }
     }
 
     fn insert_dashboard_probe(storage: &Storage, id: &str, received: u64) {

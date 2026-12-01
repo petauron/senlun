@@ -51,10 +51,12 @@ let page: FakeDocument
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => {
     resolve = done
+    reject = fail
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 beforeEach(() => {
@@ -206,122 +208,271 @@ describe('dashboard polling', () => {
   const firstId = '00000001-0000-0000-0000-000000000000'
   const secondId = '00000002-0000-0000-0000-000000000000'
 
-  it('polls detail status and metadata on separate intervals and preserves other nodes', async () => {
+  function snapshot(uuid: string, name = 'current', sampled = true) {
+    const client = { uuid, name, weight: 1 }
+    const status = { online: true, cpu: 10 }
+    return {
+      clients: { [uuid]: client },
+      statuses: sampled
+        ? { [uuid]: status }
+        : {},
+    }
+  }
+
+  it('reads only the requested detail from an older unfiltered dashboard and preserves home membership', async () => {
     const store = useNodesStore()
-    mocks.getDashboard.mockResolvedValue({
-      clients: {
-        [secondId]: { uuid: secondId, name: 'other' },
-      },
-      statuses: {},
-    })
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(secondId, 'other'))
     await syncDashboardRoute('home')
     const other = store.nodesByUuid.get(secondId)
-    mocks.getNodes.mockResolvedValue({ uuid: firstId, name: 'first' })
-    mocks.getNodesLatestStatus.mockResolvedValue({ online: true, cpu: 1 })
-    await syncDashboardRoute('instance-detail', 'home', firstId)
-    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'first', cpu: 1 })
-    mocks.getNodesLatestStatus.mockResolvedValue({ online: false, cpu: 0 })
-    await vi.advanceTimersByTimeAsync(3000)
-    expect(mocks.getNodes).toHaveBeenCalledTimes(1)
-    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: firstId })
-    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'first', online: false })
-    mocks.getNodes.mockResolvedValue({ uuid: firstId, name: 'updated', probes: [] })
-    await vi.advanceTimersByTimeAsync(27_000)
-    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
-    expect(mocks.getNodes).toHaveBeenLastCalledWith({ uuid: firstId })
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
-    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'updated', probes: [], cpu: 0 })
+    const detail = snapshot(firstId)
+    mocks.getDashboard.mockResolvedValue({
+      clients: {
+        ...detail.clients,
+        [secondId]: { uuid: secondId, name: 'ignore' },
+      },
+      statuses: {
+        ...detail.statuses,
+        [secondId]: { cpu: 99 },
+      },
+    })
+    await syncDashboardRoute('instance-detail', firstId)
+    expect(mocks.getDashboard).toHaveBeenLastCalledWith({ uuid: firstId }, expect.any(AbortSignal))
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ name: 'current', cpu: 10 })
+    expect(store.detailState).toEqual({ uuid: firstId, status: 'ready' })
+    expect(store.homeNodeIds).toEqual([secondId])
     expect(store.nodesByUuid.get(secondId)).toBe(other)
+    mocks.getNodesLatestStatus.mockResolvedValue({ online: false, cpu: 0 })
+    await vi.advanceTimersByTimeAsync(27_000)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(9)
+    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: firstId }, expect.any(AbortSignal))
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ online: false, cpu: 0 })
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
+    expect(mocks.getNodes).not.toHaveBeenCalled()
   })
 
-  it('removes a missing detail node and reconciles the full list on return home', async () => {
+  it('rebuilds equal-weight home membership in response order after direct detail', async () => {
     const store = useNodesStore()
-    mocks.getDashboard.mockResolvedValueOnce({
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(secondId))
+    await syncDashboardRoute('instance-detail', secondId)
+    expect(store.dashboardReady).toBe(false)
+    expect(store.homeNodes).toEqual([])
+    const pending = deferred<object>()
+    mocks.getDashboard.mockReturnValueOnce(pending.promise)
+    const home = syncDashboardRoute('home')
+    expect(store.dashboardReady).toBe(false)
+    expect(store.homeNodes).toEqual([])
+    const lighter = '00000003-0000-0000-0000-000000000000'
+    pending.resolve({
       clients: {
-        [firstId]: { uuid: firstId },
-        [secondId]: { uuid: secondId },
+        ...snapshot(firstId).clients,
+        ...snapshot(secondId).clients,
+        [lighter]: { uuid: lighter, weight: -1 },
       },
       statuses: {},
     })
-    await syncDashboardRoute('home')
-    await syncDashboardRoute('instance-detail', 'home', firstId)
-    expect(store.nodesByUuid.has(firstId)).toBe(false)
-    expect(store.earthNodes.map(node => node.uuid)).toEqual([secondId])
-    await syncDashboardRoute('home', 'instance-detail')
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
-    expect(store.nodes).toHaveLength(0)
+    await home
+    expect(store.dashboardReady).toBe(true)
+    expect(store.homeNodeIds).toEqual([lighter, firstId, secondId])
+    expect(store.homeNodes[2]).toBe(store.nodesByUuid.get(secondId))
+    store.clearNodes()
+    expect(store.dashboardReady).toBe(false)
+    expect(store.homeNodeIds).toEqual([])
+    expect(store.detailState).toBeNull()
   })
 
-  it('starts on one node and resets the slow interval on a detail parameter change', async () => {
-    mocks.getNodes.mockImplementation(({ uuid }) => Promise.resolve({ uuid }))
-    await syncDashboardRoute('instance-detail', undefined, firstId)
-    await vi.advanceTimersByTimeAsync(27_000)
-    await syncDashboardRoute('instance-detail', 'instance-detail', secondId)
-    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
-    expect(mocks.getNodes).toHaveBeenLastCalledWith({ uuid: secondId })
-    await vi.advanceTimersByTimeAsync(29_999)
-    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: secondId })
-    expect(mocks.getNodes).toHaveBeenCalledTimes(2)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(mocks.getNodes).toHaveBeenCalledTimes(3)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
-    expect(mocks.getDashboard).not.toHaveBeenCalled()
-    await syncDashboardRoute('home', 'instance-detail')
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
-  })
-
-  it('discards an old detail response after the target changes', async () => {
-    const pending = deferred<object>()
-    mocks.getNodes.mockReturnValueOnce(pending.promise)
-    mocks.getNodes.mockResolvedValue({ uuid: secondId })
-    const first = syncDashboardRoute('instance-detail', undefined, firstId)
-    await syncDashboardRoute('instance-detail', 'instance-detail', secondId)
-    pending.resolve({ uuid: firstId })
-    await first
-    await vi.advanceTimersByTimeAsync(0)
-    expect(useNodesStore().nodes.map(node => node.uuid)).toEqual([secondId])
-  })
-
-  it('clears detail state synchronously and cancels both scoped reads on logout', async () => {
+  it.each([false, true])('immediately starts the next target and rejects obsolete replies (return to A: %s)', async (returnToA) => {
     const store = useNodesStore()
-    mocks.getNodes.mockResolvedValue({ uuid: firstId })
-    await syncDashboardRoute('instance-detail', undefined, firstId)
-    expect(store.nodesByUuid.has(firstId)).toBe(true)
     const pending = deferred<object>()
-    mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
-    await vi.advanceTimersByTimeAsync(3000)
-    auth.loggedIn = false
-    auth.epoch += 1
-    expect(store.nodes).toHaveLength(0)
-    pending.resolve({ online: true })
-    await Promise.resolve()
-    destroyInitManager()
-    await vi.advanceTimersByTimeAsync(30_000)
-    expect(mocks.getNodes).toHaveBeenCalledTimes(1)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
-    expect(mocks.getDashboard).not.toHaveBeenCalled()
+    mocks.getDashboard.mockReturnValueOnce(pending.promise)
+    const first = syncDashboardRoute('instance-detail', firstId)
+    const oldSignal = mocks.getDashboard.mock.calls[0]?.[1] as AbortSignal
+    expect(store.detailState).toEqual({ uuid: firstId, status: 'loading' })
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(secondId))
+    await syncDashboardRoute('instance-detail', secondId)
+    expect(oldSignal.aborted).toBe(true)
+    if (returnToA) {
+      mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+      await syncDashboardRoute('instance-detail', firstId)
+    }
+    pending.resolve(snapshot(firstId, 'obsolete'))
+    await first
+    const uuid = returnToA ? firstId : secondId
+    expect(store.detailState).toEqual({ uuid, status: 'ready' })
+    expect(store.nodesByUuid.get(uuid)?.name).toBe('current')
+    expect(store.nodesByUuid.has(firstId)).toBe(returnToA)
+    expect(vi.getTimerCount()).toBe(1)
   })
 
-  it.each(['home', 'instance-detail'])('coalesces admin return to %s with other refreshes behind the active request', async (name) => {
-    await syncDashboardRoute('admin', 'home')
+  it('coalesces explicit refreshes during a status read and starts a new detail interval on navigation', async () => {
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+    await syncDashboardRoute('instance-detail', firstId)
+    mocks.getNodesLatestStatus.mockResolvedValue({ cpu: 5 })
+    await vi.advanceTimersByTimeAsync(24_000)
     const pending = deferred<object>()
     mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
     await vi.advanceTimersByTimeAsync(3000)
-    await syncDashboardRoute(name, 'admin')
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+    const refresh = getInitManager()?.requestFullRefresh()
+    const sameRefresh = getInitManager()?.requestFullRefresh()
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+    pending.resolve({ cpu: 6 })
+    await Promise.all([refresh, sameRefresh])
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+
+    mocks.getDashboard.mockResolvedValue(snapshot(secondId))
+    await syncDashboardRoute('instance-detail', secondId)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
+    expect(mocks.getNodesLatestStatus).toHaveBeenLastCalledWith({ uuid: secondId }, expect.any(AbortSignal))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(4)
+    expect(mocks.getDashboard).toHaveBeenLastCalledWith({ uuid: secondId }, expect.any(AbortSignal))
+  })
+
+  it.each(['no sample', 'deleted', 'read error'])('clears a vanished sample and verifies %s with a single scoped read', async (outcome) => {
+    const store = useNodesStore()
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+    await syncDashboardRoute('instance-detail', firstId)
+    const pending = deferred<object>()
+    mocks.getNodesLatestStatus.mockResolvedValue(null)
+    mocks.getDashboard.mockReturnValueOnce(pending.promise)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(store.nodesByUuid.get(firstId)).toMatchObject({ online: false, cpu: 0, time: '' })
+    const retry = getInitManager()?.requestFullRefresh()
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(mocks.getDashboard).toHaveBeenLastCalledWith({ uuid: firstId }, expect.any(AbortSignal))
+    if (outcome === 'read error')
+      pending.reject(new Error('read failed'))
+    else if (outcome === 'deleted')
+      pending.resolve({ clients: {}, statuses: {} })
+    else
+      pending.resolve(snapshot(firstId, 'waiting', false))
+    await retry
+    expect(store.nodesByUuid.has(firstId)).toBe(outcome !== 'deleted')
+    const expected = outcome === 'deleted'
+      ? 'missing'
+      : 'ready'
+    expect(store.detailState?.status).toBe(expected)
+    expect(mocks.app.connectionError).toBe(outcome === 'read error')
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    mocks.getNodesLatestStatus.mockResolvedValue({ online: true, cpu: 20 })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(store.nodesByUuid.get(firstId)?.cpu).toBe(20)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
+  })
+
+  it('marks a failed uncached read as retryable and removes a guest-hidden unsampled client', async () => {
+    auth.loggedIn = false
+    const store = useNodesStore()
+    mocks.getDashboard.mockRejectedValueOnce(new Error('unavailable'))
+    await syncDashboardRoute('instance-detail', firstId)
+    expect(store.detailState).toEqual({ uuid: firstId, status: 'error' })
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId, 'waiting', false))
+    const retry = getInitManager()?.requestFullRefresh()
+    expect(store.detailState?.status).toBe('loading')
+    await retry
+    expect(store.detailState?.status).toBe('ready')
+    mocks.getDashboard.mockResolvedValueOnce({
+      clients: {
+        [firstId]: { uuid: firstId, hidden: true },
+      },
+      statuses: {
+        [firstId]: { online: true },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+    expect(store.detailState?.status).toBe('missing')
+    expect(store.nodes).toEqual([])
+    expect(store.earthNodes).toEqual([])
+  })
+
+  it('aborts detail status on logout before accepting a guest response for the same UUID', async () => {
+    const store = useNodesStore()
+    mocks.getDashboard.mockResolvedValueOnce(snapshot(firstId))
+    await syncDashboardRoute('instance-detail', firstId)
+    const pending = deferred<object>()
+    mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
+    await vi.advanceTimersByTimeAsync(3000)
+    const signal = mocks.getNodesLatestStatus.mock.calls[0]?.[1] as AbortSignal
+    auth.loggedIn = false
+    auth.epoch++
+    expect(signal.aborted).toBe(true)
+    expect(store.nodes).toEqual([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.detailState?.status).toBe('missing')
+    pending.reject(new RpcError(401, 'old session'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.close).not.toHaveBeenCalled()
+    expect(mocks.app.connectionError).toBe(false)
+    expect(store.nodes).toEqual([])
+  })
+
+  it('ignores a stale cancellation after visibility resumes and coalesces current full refreshes', async () => {
+    const pending = deferred<object>()
+    mocks.getDashboard.mockReturnValueOnce(pending.promise)
+    const old = initApp()
+    const signal = mocks.getDashboard.mock.calls[0]?.[1] as AbortSignal
+    page.setVisible(false)
+    expect(signal.aborted).toBe(true)
+    page.setVisible(true)
+    const current = getInitManager()?.requestFullRefresh()
+    await getInitManager()?.requestFullRefresh()
+    await current
+    pending.reject(new DOMException('cancelled', 'AbortError'))
+    await old
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(mocks.app.connectionError).toBe(false)
+    expect(vi.getTimerCount()).toBe(1)
+  })
+
+  it.each(['home', 'instance-detail'])('pauses on admin, loads settings once and refreshes immediately on return to %s', async (name) => {
+    await syncDashboardRoute('admin')
+    expect(mocks.app.loading).toBe(false)
+    expect(mocks.app.publicSettings).toEqual({ theme_settings: {} })
     page.setVisible(false)
     page.setVisible(true)
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
+    expect(mocks.getDashboard).not.toHaveBeenCalled()
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+    await syncDashboardRoute(name, firstId)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
-    pending.resolve({})
-    await vi.advanceTimersByTimeAsync(0)
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    const params = name === 'home'
+      ? undefined
+      : { uuid: firstId }
+    expect(mocks.getDashboard).toHaveBeenCalledWith(params, expect.any(AbortSignal))
   })
 
-  it.each(['home', 'instance-detail'])('refreshes immediately on admin return to %s when idle', async (name) => {
+  it('aborts an active home read on admin entry even if public settings fail', async () => {
+    const pending = deferred<object>()
+    mocks.getDashboard.mockReturnValueOnce(pending.promise)
+    const home = initApp()
+    const signal = mocks.getDashboard.mock.calls[0]?.[1] as AbortSignal
+    mocks.getPublicSettings.mockRejectedValueOnce(new Error('settings offline'))
     await syncDashboardRoute('admin')
-    await syncDashboardRoute(name, 'admin')
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(signal.aborted).toBe(true)
+    expect(mocks.app.loading).toBe(false)
+    pending.resolve(snapshot(firstId))
+    await home
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(useNodesStore().dashboardReady).toBe(false)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+  })
+
+  it('marks an invalid detail missing locally without a monitoring request', async () => {
+    await syncDashboardRoute('instance-detail', 'invalid')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(useNodesStore().detailState).toEqual({ uuid: 'invalid', status: 'missing' })
+    expect(mocks.app.loading).toBe(false)
+    expect(mocks.app.publicSettings).toBeTruthy()
+    expect(mocks.getDashboard).not.toHaveBeenCalled()
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
   })
 

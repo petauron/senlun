@@ -126,7 +126,7 @@ export class SenlunApi {
         throw new ApiError(`服务返回了无法读取的响应（HTTP ${response.status}）`, response.status, true)
       }
       if (!response.ok) {
-        if (response.status === 401 && !path.startsWith('auth/'))
+        if (response.status === 401 && !signal?.aborted && !path.startsWith('auth/'))
           requireLogin(generation)
         const failure = payload as { error?: string | { message?: string }, message?: string } | null
         const message = typeof failure?.error === 'string'
@@ -214,8 +214,8 @@ export class SenlunApi {
     }
   }
 
-  getPublicSettings(): Promise<PublicSettings> {
-    return this.request<PublicSettings>('public', true)
+  getPublicSettings(signal?: AbortSignal): Promise<PublicSettings> {
+    return this.request<PublicSettings>('public', true, undefined, signal)
   }
 
   getVersion(): Promise<VersionInfo> {

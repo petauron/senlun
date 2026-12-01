@@ -37,7 +37,7 @@ describe('emerald projections', () => {
       statuses: {},
     })
     const { clients, statuses } = await rpc.getDashboard()
-    expect(call).toHaveBeenCalledWith('common:getDashboard', { view: 'emerald' })
+    expect(call).toHaveBeenCalledWith('common:getDashboard', { view: 'emerald' }, undefined)
     expect(clients.a?.probes?.[0]?.points).toEqual([
       {
         bucket: 0,
@@ -45,7 +45,6 @@ describe('emerald projections', () => {
         latency: null,
         loss: 100,
         samples: 2,
-        successful_samples: 0,
       },
       {
         bucket: 1,
@@ -53,7 +52,6 @@ describe('emerald projections', () => {
         latency: 12,
         loss: 0,
         samples: 4,
-        successful_samples: 0,
       },
     ])
     const store = useNodesStore()
@@ -101,18 +99,32 @@ describe('emerald projections', () => {
     const rpc = new KomariRpc()
     const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({})
     const signal = new AbortController().signal
-    await rpc.getNodesLatestStatus()
-    await rpc.getNodesLatestStatus({ uuid: 'a' })
+    await rpc.getDashboard({ uuid: 'a' }, signal)
+    await rpc.getNodes({ uuid: 'a' }, signal)
+    await rpc.getNodesLatestStatus(undefined, signal)
+    await rpc.getNodesLatestStatus({ uuid: 'a' }, signal)
     await rpc.getNodeRecentStatus('a', 150, signal)
     await rpc.getLoadRecords('a', 4, 1000, signal)
     expect(call.mock.calls).toEqual([
       [
+        'common:getDashboard',
+        { uuid: 'a', view: 'emerald' },
+        signal,
+      ],
+      [
+        'common:getNodes',
+        { uuid: 'a' },
+        signal,
+      ],
+      [
         'common:getNodesLatestStatus',
         { view: 'emerald' },
+        signal,
       ],
       [
         'common:getNodesLatestStatus',
         { uuid: 'a', view: 'emerald' },
+        signal,
       ],
       [
         'common:getNodeRecentStatus',

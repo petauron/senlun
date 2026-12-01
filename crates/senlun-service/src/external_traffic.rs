@@ -1391,6 +1391,7 @@ mod tests {
                 90,
                 100,
                 &crate::control::DashboardProbeConfig::default(),
+                None,
                 crate::storage::DashboardView::Full,
             )
             .unwrap()

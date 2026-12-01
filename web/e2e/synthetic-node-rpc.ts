@@ -1,81 +1,107 @@
 import type { Route } from '@playwright/test'
-import type { Client, DashboardResponse, NodeStatus } from '../src/utils/rpc'
+import type { NodeStatus, WireClient, WireDashboard } from '../src/utils/rpc'
 
 interface RpcRequest {
   id?: number
   method?: string
-  params?: { uuid?: string }
+  params?: { uuid?: string, view?: 'emerald' | 'full' }
 }
 
 export function createSyntheticNodeRpc(
-  overrides: (Partial<Client> & { uuid: string })[],
-  prepareTemplate?: (client: Client) => void,
+  overrides: (Partial<WireClient> & { uuid: string })[],
+  prepareTemplate?: (client: WireClient) => void,
 ) {
-  const nodes = new Map<string, { client: Client, status: NodeStatus | null }>()
+  let templateUuid: string | undefined
+
+  function projectStatuses(original: Record<string, NodeStatus>, uuid?: string) {
+    const source = templateUuid
+      ? original[templateUuid]
+      : Object.values(original)[0]
+    const statuses: Record<string, NodeStatus> = uuid
+      ? {}
+      : { ...original }
+    if (source) {
+      for (const node of overrides) {
+        if (!uuid || uuid === node.uuid) {
+          statuses[node.uuid] = source.client
+            ? { ...source, client: node.uuid }
+            : source
+        }
+      }
+    }
+    return statuses
+  }
 
   return async (route: Route, body: RpcRequest | null) => {
-    const uuid = body?.method === 'common:getNodes' || body?.method === 'common:getNodesLatestStatus'
-      ? body.params?.uuid
-      : undefined
-    if (!body || (body.method !== 'common:getDashboard' && !overrides.some(node => node.uuid === uuid))) {
+    const uuid = body?.params?.uuid
+    const dashboard = body?.method === 'common:getDashboard'
+    const latest = body?.method === 'common:getNodesLatestStatus'
+    const singleClient = body?.method === 'common:getNodes' && Boolean(uuid)
+    if (!body || (!dashboard && !latest && !singleClient) || (uuid && !overrides.some(node => node.uuid === uuid))) {
       await route.continue()
       return
     }
 
-    // A direct detail navigation can request the fixture before the first dashboard.
-    if (!uuid || !nodes.has(uuid)) {
-      // The fixture also serves getNodes, whose clients use full probe objects.
-      const response = await route.fetch({
-        postData: {
-          jsonrpc: '2.0',
-          id: body.id,
-          method: 'common:getDashboard',
-          params: { view: 'full' },
-        },
-      })
-      if (!response.ok()) {
-        await route.fulfill({ response })
-        return
-      }
-      const payload = await response.json() as { result?: DashboardResponse }
+    // Synthetic IDs share one real node. Ask for the same wire projection as the caller.
+    const response = await route.fetch({
+      postData: {
+        jsonrpc: '2.0',
+        id: body.id,
+        method: singleClient ? 'common:getDashboard' : body.method,
+        params: { view: body.params?.view },
+      },
+    })
+    if (!response.ok()) {
+      await route.fulfill({ response })
+      return
+    }
+
+    if (latest) {
+      const payload = await response.json() as { result?: Record<string, NodeStatus> }
       if (!payload.result) {
         await route.fulfill({ response })
         return
       }
-      const { clients, statuses } = payload.result
-      const template = Object.values(clients)[0]
-      nodes.clear()
-      if (template) {
-        prepareTemplate?.(template)
-        const templateStatus = statuses[template.uuid]
-        for (const override of overrides) {
-          const client = {
-            ...template,
-            ...override,
-          }
-          const status = templateStatus
-            ? { ...templateStatus, client: client.uuid }
-            : null
-          nodes.set(client.uuid, { client, status })
-          clients[client.uuid] = client
-          if (status)
-            statuses[client.uuid] = status
-        }
-      }
-      if (!uuid) {
-        await route.fulfill({ response, json: payload })
-        return
-      }
+      const statuses = projectStatuses(payload.result, uuid)
+      const result = uuid
+        ? statuses[uuid] ?? null
+        : statuses
+      await route.fulfill({
+        response,
+        json: { ...payload, result },
+      })
+      return
     }
 
-    const node = uuid
-      ? nodes.get(uuid)
-      : undefined
-    const result = body.method === 'common:getNodes'
-      ? node?.client
-      : node?.status
+    const payload = await response.json() as { result?: WireDashboard }
+    if (!payload.result) {
+      await route.fulfill({ response })
+      return
+    }
+    const original = payload.result
+    const clients: Record<string, WireClient> = uuid
+      ? {}
+      : { ...original.clients }
+    const template = Object.values(original.clients)[0]
+    templateUuid = template?.uuid
+    if (template) {
+      prepareTemplate?.(template)
+      for (const node of overrides) {
+        if (!uuid || uuid === node.uuid) {
+          clients[node.uuid] = {
+            ...template,
+            ...node,
+          }
+        }
+      }
+    }
+    const statuses = projectStatuses(original.statuses, uuid)
+    const result = singleClient && uuid
+      ? clients[uuid] ?? null
+      : { ...original, clients, statuses }
     await route.fulfill({
-      json: { jsonrpc: '2.0', id: body.id, result: result ?? null },
+      response,
+      json: { ...payload, result },
     })
   }
 }

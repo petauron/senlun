@@ -13,12 +13,14 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { CardX } from '@/components/ui/card-x'
 import { Empty } from '@/components/ui/empty'
+import { Spinner } from '@/components/ui/spinner'
 import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useExchangeRates } from '@/composables/useExchangeRates'
 import { useNodeFormatters } from '@/composables/useNodeFormatters'
 import { useNodesStore } from '@/stores/nodes'
 import { getStoredFinanceCurrency } from '@/utils/financeHelper'
 import { formatDateTime, formatTrafficQuota } from '@/utils/helper'
+import { getInitManager, UUID_PATTERN } from '@/utils/init'
 import { buildInstanceBillingCards } from '@/utils/instanceBilling'
 import { getTrafficUsed } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
@@ -42,7 +44,15 @@ onMounted(() => {
   window.scrollTo({ top: 0, behavior: 'instant' })
 })
 
-const data = computed(() => nodesStore.nodes.find(node => node.uuid === route.params.id))
+const uuid = computed(() => String(route.params.id ?? ''))
+const data = computed(() => nodesStore.nodesByUuid.get(uuid.value))
+const detailStatus = computed(() => {
+  if (!UUID_PATTERN.test(uuid.value))
+    return 'missing'
+  return nodesStore.detailState?.uuid === uuid.value
+    ? nodesStore.detailState.status
+    : 'loading'
+})
 
 interface InfoItem {
   label: string
@@ -187,13 +197,21 @@ const trafficProgressStyle = computed(() => ({
         class="border-none transition-all rounded-md"
         :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
       >
-        <Empty description="节点不存在或已被删除">
+        <Empty v-if="detailStatus === 'error'" description="节点详情加载失败">
+          <template #extra>
+            <Button @click="getInitManager()?.requestFullRefresh()">
+              重试
+            </Button>
+          </template>
+        </Empty>
+        <Empty v-else-if="detailStatus === 'missing'" description="节点不存在或已被删除">
           <template #extra>
             <Button @click="router.push('/')">
               返回首页
             </Button>
           </template>
         </Empty>
+        <Spinner v-else class="min-h-32" description="正在加载节点详情" role="status" />
       </CardX>
     </div>
 

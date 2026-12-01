@@ -58,6 +58,7 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await page.getByRole('combobox', { name: '切换金额显示币种' }).click()
   await page.getByRole('option', { name: 'USD', exact: true }).click()
   await expect(valueTrigger).toContainText('USD')
+  expect(await page.evaluate(() => localStorage.getItem('fin_currency'))).toBe('USD')
   await expect(valuePanel).toContainText('月均按 30 天折算')
   await page.keyboard.press('Escape')
   await expect(valueTrigger).toHaveAttribute('aria-expanded', 'false')
@@ -690,4 +691,105 @@ test('homepage search matches public_remark while keeping optional remark compat
 
   await search.fill('unmatched-remark-query')
   await expect(page.getByText('暂无节点')).toBeVisible()
+})
+
+test('returning from a direct detail waits for home members and preserves saved group and currency', async ({ page }) => {
+  const id = '00000000-0000-4000-8000-000000000398'
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: id,
+      name: 'direct-detail',
+      group: 'Detail',
+      currency: 'CNY',
+    },
+    {
+      uuid: '00000000-0000-4000-8000-000000000399',
+      name: 'saved-group-node',
+      group: 'Retained',
+      currency: 'USD',
+    },
+  ])
+  await page.addInitScript(() => {
+    localStorage.setItem('nodeSelectedGroup', 'Retained')
+    localStorage.setItem('fin_currency', 'EUR')
+  })
+  let releaseHome: (() => void) | undefined
+  await page.route('**/api/rpc2', async (route) => {
+    const body = route.request().postDataJSON()
+    if (body.method === 'common:getDashboard' && !body.params?.uuid && !releaseHome) {
+      await new Promise<void>((resolve) => {
+        releaseHome = resolve
+      })
+    }
+    await serveNodes(route, body)
+  })
+  await login(page, `/instance/${id}`)
+  await expect(page.getByText('direct-detail', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '返回节点列表' }).click()
+  try {
+    await expect(page.getByText('正在加载节点列表')).toBeVisible()
+    await expect(page.getByTestId('node-card')).toHaveCount(0)
+    await expect(page.getByText('在线节点', { exact: true })).toHaveCount(0)
+    await expect.poll(() => Boolean(releaseHome)).toBe(true)
+  }
+  finally {
+    releaseHome?.()
+  }
+  await expect(page.getByRole('link', { name: '查看 saved-group-node 节点详情' })).toBeVisible()
+  await expect(page.getByRole('link', { name: '查看 direct-detail 节点详情' })).toHaveCount(0)
+  if (await page.evaluate(() => innerWidth <= 640))
+    await page.getByRole('button', { name: /资源与费用/ }).click()
+  await expect(page.getByRole('button', { name: '查看剩余价值详情' })).toContainText('USD')
+  expect(await page.evaluate(() => [
+    localStorage.getItem('nodeSelectedGroup'),
+    localStorage.getItem('fin_currency'),
+  ])).toEqual(['Retained', 'EUR'])
+})
+
+test('an uncached detail shows progress, offers retry on failure and confirms a missing node', async ({ page }) => {
+  const id = '00000000-0000-4000-8000-000000000400'
+  let finish: (() => void) | undefined
+  let attempts = 0
+  await page.route('**/api/rpc2', async (route) => {
+    const body = route.request().postDataJSON()
+    if (body.method !== 'common:getDashboard' || body.params?.uuid !== id) {
+      await route.continue()
+      return
+    }
+    attempts++
+    if (attempts === 1) {
+      await new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      await route.fulfill({ status: 503 })
+      return
+    }
+    await route.fulfill({
+      json: {
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { clients: {}, statuses: {} },
+      },
+    })
+  })
+  await page.route('**/api/public', async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.data.theme_settings = { ...payload.data.theme_settings, dataUpdateInterval: 300 }
+    await route.fulfill({ response, json: payload })
+  })
+  await login(page, `/instance/${id}`)
+  try {
+    await expect(page.getByRole('status').filter({ hasText: '正在加载节点详情' })).toBeVisible()
+    await expect(page.getByText('节点不存在或已被删除')).toHaveCount(0)
+    await expect.poll(() => Boolean(finish)).toBe(true)
+  }
+  finally {
+    finish?.()
+  }
+  await expect(page.getByText('节点详情加载失败')).toBeVisible()
+  await expect(page.getByText('节点不存在或已被删除')).toHaveCount(0)
+  await page.getByRole('button', { name: '重试', exact: true }).click()
+  await expect(page.getByText('节点不存在或已被删除')).toBeVisible()
+  expect(attempts).toBe(2)
 })
