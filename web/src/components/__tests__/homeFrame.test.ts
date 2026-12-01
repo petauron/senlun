@@ -97,7 +97,7 @@ beforeEach(() => {
   appSettings.isDark = false
 })
 
-describe('NodeEarthMaps', () => {
+describe('region traffic and map options', () => {
   it('keeps the chart option within a band while rates and selected rows follow every frame', async () => {
     const store = useNodesStore()
     const other = {
@@ -157,7 +157,7 @@ describe('NodeEarthMaps', () => {
   })
 })
 
-describe('NodeCard provider traffic', () => {
+describe('node card provider traffic', () => {
   beforeEach(() => {
     const store = useNodesStore()
     const external = {
@@ -230,7 +230,7 @@ describe('NodeCard provider traffic', () => {
   })
 })
 
-describe('NodeProbePanel', () => {
+describe('node probe panel peer status', () => {
   it('keeps a live cross-group peer and removes offline and detail-only peers', async () => {
     const store = useNodesStore()
     const client: Client = {
