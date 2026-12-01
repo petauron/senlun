@@ -2249,7 +2249,10 @@ mod tests {
         assert_eq!(replay.node_id, retired.node_id);
         assert_eq!(replay.disabled_at_unix_ms, retired.disabled_at_unix_ms);
         assert_eq!(
-            storage.inspect_enrollment(&unused.id).unwrap().expires_at_unix_ms,
+            storage
+                .inspect_enrollment(&unused.id)
+                .unwrap()
+                .expires_at_unix_ms,
             5_000
         );
         assert!(!storage.inspect_enrollment(&first.id).unwrap().node_active);
