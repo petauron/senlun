@@ -11,7 +11,7 @@ export interface InstanceBillingCard {
   valueClass?: string
 }
 
-export type InstanceBillingNode = Pick<NodeData, 'price' | 'billing_cycle' | 'currency' | 'expired_at'>
+export type InstanceBillingNode = Pick<NodeData, 'price' | 'billing_cycle' | 'currency' | 'expired_at' | 'expiry_estimated'>
 
 const EXPIRES_IN_DAYS = /^(\d+)\s+天$/
 
@@ -112,7 +112,7 @@ export function buildInstanceBillingCards(
       icon: 'tabler:receipt-2',
     },
     {
-      label: '剩余时间',
+      label: node.expiry_estimated ? '剩余时间（推算）' : '剩余时间',
       value: expiryParts?.[1] ?? expiryText,
       unit: expiryParts ? '天' : undefined,
       icon: 'tabler:calendar-dollar',
