@@ -42,6 +42,7 @@ export interface NodeData {
   auto_renewal: boolean
   currency: string
   expired_at: string
+  expiry_estimated?: boolean
   group: string
   tags: string
   hidden: boolean
@@ -200,6 +201,7 @@ const useNodesStore = defineStore('nodes', () => {
       auto_renewal: client.auto_renewal,
       currency: client.currency,
       expired_at: client.expired_at,
+      expiry_estimated: client.expiry_estimated,
       group: client.group,
       tags: client.tags,
       hidden: client.hidden,

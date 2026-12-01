@@ -75,6 +75,15 @@ export function trafficSelectionDetails(selection: SelectedTraffic | undefined):
   return details.join(' · ')
 }
 
+export function formatNodeExpiryDate(node: NodeData): string {
+  if (!node.expired_at || !Number.isFinite(Date.parse(node.expired_at)))
+    return ''
+  const date = formatDateTime(node.expired_at, 'YYYY-MM-DD')
+  return node.expiry_estimated
+    ? `${date}（推算）`
+    : date
+}
+
 export function getPriceTags(node: NodeData, lang: 'zh-CN' | 'en-US', view: 'card' | 'list' = 'card'): PriceTagItem[] {
   const tags: PriceTagItem[] = []
   const priceText = formatPriceWithCycle(node.price, node.billing_cycle, node.currency, lang)

@@ -82,6 +82,16 @@ describe('admin draft comparison and server sync helpers', () => {
     }, snapshot)).toBe(true)
   })
 
+  it('tracks toggling automatic expiry extension as a metadata edit', () => {
+    const snapshot = createNodeDraftSnapshot(nodeFixture())
+    expect(isNodeDraftDirty({
+      draft: { ...snapshot.draft, auto_extend_expiry: true },
+      expires: snapshot.expires,
+      quotaGiB: snapshot.quotaGiB,
+      newTagText: '',
+    }, snapshot)).toBe(true)
+  })
+
   it('formats a complete read-only backup snapshot including billing, expiry, traffic, peer probe, IP, remark, and unadded tag text', () => {
     const snapshot = createNodeDraftSnapshot(nodeFixture({
       ipv4: '203.0.113.10',

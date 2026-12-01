@@ -407,6 +407,209 @@ fn utc_midnight(year: i32, month: time::Month, day: u8) -> u64 {
 }
 
 #[test]
+fn expiry_cycles_use_calendar_months_and_keep_the_original_billing_day() {
+    use time::Month::{April, August, December, February, January, March};
+    let cases = [
+        (30, (2027, January, 1), (2027, February, 1)),
+        (31, (2027, January, 31), (2027, February, 28)),
+        (28, (2028, January, 31), (2028, February, 29)),
+        (90, (2027, January, 31), (2027, April, 30)),
+        (180, (2027, August, 31), (2028, February, 29)),
+        (365, (2028, February, 29), (2029, February, 28)),
+        (30, (2027, December, 1), (2028, January, 1)),
+        (12, (2027, January, 31), (2027, February, 12)),
+    ];
+    for (days, (year, month, day), (next_year, next_month, next_day)) in cases {
+        let expiry = utc_midnight(year, month, day) + 3_600_123;
+        let expected = utc_midnight(next_year, next_month, next_day) + 3_600_123;
+        assert_eq!(
+            crate::control::next_expiry(expiry, expiry, days, 0),
+            Some(expected)
+        );
+    }
+    let baseline = utc_midnight(2028, January, 31);
+    let short_month = utc_midnight(2028, February, 29);
+    assert_eq!(
+        crate::control::next_expiry(baseline, short_month, 30, 0),
+        Some(utc_midnight(2028, March, 31))
+    );
+    assert_eq!(crate::control::next_expiry(baseline, baseline, 0, 0), None);
+
+    // A midnight on the 30th in UTC+08:00 is still the previous day in UTC.
+    let offset_ms = 8 * 3_600_000;
+    let baseline = utc_midnight(2028, January, 30) - offset_ms;
+    let short_month = utc_midnight(2028, February, 29) - offset_ms;
+    assert_eq!(
+        crate::control::next_expiry(baseline, baseline, 30, 480),
+        Some(short_month)
+    );
+    assert_eq!(
+        crate::control::next_expiry(baseline, short_month, 30, 480),
+        Some(utc_midnight(2028, March, 30) - offset_ms)
+    );
+}
+
+#[test]
+fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
+    use time::Month::{February, January, March};
+    let (_dir, storage, node) = fixture();
+    let expiry = utc_midnight(2028, January, 31);
+    let expected = utc_midnight(2028, February, 29);
+    let mut options = NodeOptions {
+        name: "example".into(),
+        currency: "USD".into(),
+        billing_cycle_days: 30,
+        expired_at_unix_ms: Some(expiry),
+        auto_renewal: true,
+        auto_extend_expiry: Some(true),
+        billing_utc_offset_minutes: Some(480),
+        traffic_limit_type: "sum".into(),
+        traffic_reset_day: 1,
+        ..NodeOptions::default()
+    };
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    let mut rule = crate::control::AlertRule {
+        id: String::new(),
+        name: "Expiry reminder".into(),
+        metric: "expiry".into(),
+        threshold: 1.0,
+        duration_seconds: 0,
+        cooldown_seconds: 60,
+        node_ids: vec![node.node_id.clone()],
+        channel_ids: Vec::new(),
+        enabled: true,
+    };
+    storage.save_alert_rule(&mut rule).unwrap();
+    let token = crate::storage::hash_token(&node.agent_token);
+    storage
+        .ingest(&token, &sample(expiry, 0, 0), expiry)
+        .unwrap();
+    storage.evaluate_alerts(expiry, 90_000).unwrap();
+    let state = storage.admin_state().unwrap();
+    assert!(state["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+    assert_eq!(state["incidents"][0]["status"], "firing");
+
+    let now = expiry + 3000;
+    storage.ingest(&token, &sample(now, 0, 0), now).unwrap();
+    storage.evaluate_alerts(now, 90_000).unwrap();
+    storage.evaluate_alerts(now + 1000, 90_000).unwrap();
+    let state = storage.admin_state().unwrap();
+    assert_eq!(state["nodes"][0]["expired_at_unix_ms"], expiry);
+    assert_eq!(state["nodes"][0]["estimated_expiry_unix_ms"], expected);
+    assert_eq!(state["incidents"][0]["status"], "resolved");
+    let dashboard = storage
+        .emerald_dashboard(
+            90,
+            100,
+            &crate::control::DashboardProbeConfig::default(),
+            None,
+            DashboardView::Emerald,
+        )
+        .unwrap();
+    let client = &dashboard.clients[&node.node_id];
+    assert_eq!(
+        client["expired_at"],
+        crate::storage::format_timestamp(expected)
+    );
+    assert_eq!(client["expiry_estimated"], true);
+
+    options.public_remark = "Updated separately".into();
+    options.auto_extend_expiry = None;
+    options.billing_utc_offset_minutes = Some(0);
+    options.estimated_expiry_unix_ms = Some(expiry + 100);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    assert_eq!(options.auto_extend_expiry, Some(true));
+    assert_eq!(options.billing_utc_offset_minutes, Some(480));
+    assert_eq!(options.estimated_expiry_unix_ms, Some(expected));
+    let audits: Vec<_> = storage
+        .audit_events(20)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.action == "node.expiry.estimated")
+        .collect();
+    assert_eq!(audits.len(), 1);
+    assert!(audits[0].subject.contains("2028-01-31"));
+    assert!(audits[0].subject.contains("2028-02-29"));
+
+    options.auto_extend_expiry = Some(false);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    storage.evaluate_alerts(now + 2000, 90_000).unwrap();
+    assert_eq!(options.effective_expiry(), Some(expiry));
+    assert_eq!(
+        storage.admin_state().unwrap()["incidents"][0]["status"],
+        "firing"
+    );
+
+    let manual = utc_midnight(2028, March, 1);
+    options.expired_at_unix_ms = Some(manual);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    assert_eq!(options.effective_expiry(), Some(manual));
+    assert_eq!(options.estimated_expiry_unix_ms, None);
+}
+
+#[test]
+fn expiry_extension_skips_legacy_flags_offline_reports_and_missed_cycles() {
+    use time::Month::{April, February, January, March};
+    let (_dir, storage, node) = fixture();
+    let expiry = utc_midnight(2028, January, 31);
+    let mut options = NodeOptions {
+        name: "example".into(),
+        currency: "USD".into(),
+        billing_cycle_days: 30,
+        expired_at_unix_ms: Some(expiry),
+        auto_renewal: true,
+        traffic_limit_type: "sum".into(),
+        traffic_reset_day: 1,
+        ..NodeOptions::default()
+    };
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    let token = crate::storage::hash_token(&node.agent_token);
+    let first_report = utc_midnight(2028, February, 1);
+    storage
+        .ingest(&token, &sample(first_report, 0, 0), first_report)
+        .unwrap();
+    storage.evaluate_alerts(first_report, 90_000).unwrap();
+    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+
+    options.auto_extend_expiry = Some(true);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    storage
+        .evaluate_alerts(first_report + 120_000, 90_000)
+        .unwrap();
+    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+
+    let late = utc_midnight(2028, March, 1);
+    storage.ingest(&token, &sample(late, 0, 0), late).unwrap();
+    storage.evaluate_alerts(late, 90_000).unwrap();
+    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+
+    // Renewal also runs with no expiry alert rules configured.
+    options.expired_at_unix_ms = Some(late);
+    storage
+        .save_node_options(&node.node_id, &mut options)
+        .unwrap();
+    let fresh = late + 3_000;
+    storage.ingest(&token, &sample(fresh, 0, 0), fresh).unwrap();
+    storage.evaluate_alerts(fresh, 90_000).unwrap();
+    assert_eq!(
+        storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"],
+        utc_midnight(2028, April, 1)
+    );
+}
+
+#[test]
 fn traffic_period_utc_boundaries_cover_short_months_leap_year_and_new_year() {
     use time::Month::{April, December, February, January, March, May};
     let cases = [

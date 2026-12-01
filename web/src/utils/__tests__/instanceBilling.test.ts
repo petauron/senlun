@@ -6,6 +6,23 @@ const now = Date.parse('2026-10-01T00:00:00Z')
 const halfMonthRemaining = '2026-10-16T00:00:00Z'
 
 describe('buildInstanceBillingCards', () => {
+  it('labels the remaining time for an estimated expiry', () => {
+    const cards = buildInstanceBillingCards(
+      {
+        price: 10,
+        billing_cycle: 30,
+        currency: 'USD',
+        expired_at: halfMonthRemaining,
+        expiry_estimated: true,
+      },
+      {},
+      'USD',
+      now,
+    )
+
+    expect(cards[2]?.label).toBe('剩余时间（推算）')
+  })
+
   it('keeps original currency across price, monthly average, and remaining value when exchange rate is missing', () => {
     const cards = buildInstanceBillingCards(
       {
