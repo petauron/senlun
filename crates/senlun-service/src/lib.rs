@@ -45,11 +45,14 @@ mod notifications;
 mod peer_latency;
 mod return_routes;
 mod session_gate;
+mod snapshot_validation;
 mod storage;
 mod themes;
 mod traffic_correction;
 
 pub use auth::{AuthConfig, GithubOAuthConfig};
+use ingest::IngestOutcome;
+use snapshot_validation::SnapshotMetrics;
 pub use storage::{AuditEvent, EnrollmentRecord, EnrollmentSecret, NodeReportingRecord};
 use storage::{
     DashboardView, HistorySeries, HistoryView, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError,
@@ -197,7 +200,7 @@ impl AppState {
             .map_err(|error| error.message)
     }
 
-    async fn submit_ingest(&self, input: ingest::Input) -> Result<(), ApiError> {
+    async fn submit_ingest(&self, input: ingest::Input) -> Result<IngestOutcome, ApiError> {
         self.ingest
             .get_or_init(|| async {
                 ingest::Ingestor::start(
@@ -687,7 +690,7 @@ async fn ingest_snapshot(
     let token_hash = hash_token(bearer_token(&headers)?);
     let received_at = current_time()?;
     let clock_skew_ms = signed_difference(received_at, snapshot.collected_at_unix_ms);
-    state
+    let outcome = state
         .submit_ingest(ingest::Input::Snapshot {
             token_hash,
             snapshot: Box::new(snapshot),
@@ -698,7 +701,7 @@ async fn ingest_snapshot(
         accepted: true,
         server_time_unix_ms: received_at,
         clock_skew_ms,
-        host_profile_hash,
+        host_profile_hash: host_profile_hash.filter(|_| outcome == IngestOutcome::Inserted),
     }))
 }
 
@@ -708,6 +711,17 @@ async fn ingest_compact_snapshot(
     Json(snapshot): Json<senlun_protocol::CompactSystemSnapshot>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
     ensure_protocol(snapshot.protocol_version)?;
+    let metrics = SnapshotMetrics::from(&snapshot);
+    metrics.validate_sample()?;
+    metrics.validate_values()?;
+    if snapshot.host_profile_hash.len() != 64
+        || !snapshot
+            .host_profile_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(ApiError::bad_request("invalid host_profile_hash"));
+    }
     let host_profile_hash = Some(snapshot.host_profile_hash.clone());
     let token_hash = hash_token(bearer_token(&headers)?);
     let received_at = current_time()?;
@@ -1260,12 +1274,13 @@ fn validate_enrollment(request: &EnrollmentRequest) -> Result<(), ApiError> {
 }
 
 fn validate_snapshot(snapshot: &SystemSnapshot) -> Result<(), ApiError> {
-    if Uuid::parse_str(&snapshot.sample_id).is_err() {
-        return Err(ApiError::bad_request("sample_id must be a UUID"));
-    }
-    if let Err(error) = storage::validate_snapshot_integers(snapshot) {
-        return Err(map_storage_error(error));
-    }
+    let metrics = SnapshotMetrics::from(snapshot);
+    metrics.validate_sample()?;
+    validate_snapshot_profile(snapshot)?;
+    metrics.validate_values()
+}
+
+fn validate_snapshot_profile(snapshot: &SystemSnapshot) -> Result<(), ApiError> {
     validate_text("agent_version", &snapshot.agent_version, 1, 64)?;
     validate_text("operating_system", &snapshot.operating_system, 1, 128)?;
     validate_text("kernel_version", &snapshot.kernel_version, 0, 128)?;
@@ -1279,61 +1294,6 @@ fn validate_snapshot(snapshot: &SystemSnapshot) -> Result<(), ApiError> {
     }
     if snapshot.cpu_cores == 0 || snapshot.cpu_cores > 65_536 {
         return Err(ApiError::bad_request("cpu_cores is out of range"));
-    }
-    if snapshot
-        .process_count
-        .is_some_and(|count| count > 10_000_000)
-    {
-        return Err(ApiError::bad_request("process_count is out of range"));
-    }
-    if [snapshot.tcp_connection_count, snapshot.udp_connection_count]
-        .into_iter()
-        .flatten()
-        .any(|count| count > 10_000_000)
-    {
-        return Err(ApiError::bad_request("connection count is out of range"));
-    }
-    if let Some(gpus) = &snapshot.gpus {
-        if gpus.len() > 16 {
-            return Err(ApiError::bad_request("too many GPUs"));
-        }
-        for gpu in gpus {
-            validate_text("GPU name", &gpu.name, 1, 256)?;
-            if gpu
-                .usage_percent
-                .is_some_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v))
-                || gpu
-                    .temperature_celsius
-                    .is_some_and(|v| !v.is_finite() || !(-100.0..=250.0).contains(&v))
-                || gpu
-                    .memory_used_bytes
-                    .zip(gpu.memory_total_bytes)
-                    .is_some_and(|(used, total)| used > total)
-            {
-                return Err(ApiError::bad_request("invalid GPU metrics"));
-            }
-        }
-    }
-    if !snapshot.cpu_usage_percent.is_finite()
-        || !(0.0..=100.0).contains(&snapshot.cpu_usage_percent)
-        || !snapshot.load_one.is_finite()
-        || !snapshot.load_five.is_finite()
-        || !snapshot.load_fifteen.is_finite()
-        || snapshot.load_one < 0.0
-        || snapshot.load_five < 0.0
-        || snapshot.load_fifteen < 0.0
-    {
-        return Err(ApiError::bad_request(
-            "snapshot contains invalid load values",
-        ));
-    }
-    if snapshot.memory_used_bytes > snapshot.memory_total_bytes
-        || snapshot.swap_used_bytes > snapshot.swap_total_bytes
-        || snapshot.disk_used_bytes > snapshot.disk_total_bytes
-    {
-        return Err(ApiError::bad_request(
-            "used capacity exceeds total capacity",
-        ));
     }
     Ok(())
 }
@@ -1977,36 +1937,153 @@ mod tests {
             .unwrap()
     }
 
+    const FULL_PATH: &str = "/api/v1/agents/snapshots";
+    const COMPACT_PATH: &str = "/api/v1/agents/snapshots/compact";
+    const UNKNOWN_TOKEN: &str = "unregistered-agent-token";
+
+    #[tokio::test]
+    async fn full_and_compact_reject_invalid_metrics_before_queueing() {
+        let (_directory, state) = test_state();
+        let app = router(state.clone());
+        let sample = snapshot();
+        let full = json!(sample);
+        let compact = json!(sample.into_compact("a".repeat(64)));
+        let excessive_vram = json!([{"name":"GPU","memory_total_bytes":1,"memory_used_bytes":2}]);
+        let overflow = json!([{"name":"GPU","memory_total_bytes":u64::MAX}]);
+        for (field, invalid) in [
+            ("protocol_version", json!(0)),
+            ("sample_id", json!("invalid")),
+            ("collected_at_unix_ms", json!(u64::MAX)),
+            ("uptime_seconds", json!(u64::MAX)),
+            ("cpu_usage_percent", json!(100.1)),
+            ("load_one", json!(-1.0)),
+            ("load_five", json!(-1.0)),
+            ("load_fifteen", json!(-1.0)),
+            ("memory_used_bytes", json!(1025)),
+            ("swap_used_bytes", json!(1025)),
+            ("disk_used_bytes", json!(4097)),
+            ("network_receive_bytes_per_second", json!(u64::MAX)),
+            ("network_transmit_bytes_per_second", json!(u64::MAX)),
+            ("network_total_received_bytes", json!(u64::MAX)),
+            ("network_total_transmitted_bytes", json!(u64::MAX)),
+            ("process_count", json!(10_000_001)),
+            ("tcp_connection_count", json!(10_000_001)),
+            ("udp_connection_count", json!(10_000_001)),
+            ("gpus", json!(vec![json!({"name":"GPU"}); 17])),
+            ("gpus", json!([{"name":"bad\nname"}])),
+            ("gpus", json!([{"name":"GPU","usage_percent":101}])),
+            ("gpus", json!([{"name":"GPU","temperature_celsius":251}])),
+            ("gpus", overflow),
+            ("gpus", excessive_vram),
+        ] {
+            for (path, template) in [(FULL_PATH, &full), (COMPACT_PATH, &compact)] {
+                let mut body = template.clone();
+                body[field].clone_from(&invalid);
+                let request = json_request(path, &body, Some(UNKNOWN_TOKEN));
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {field}");
+            }
+        }
+        assert!(state.ingest.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn compact_rejects_malformed_profile_hash_before_queueing() {
+        let (_directory, state) = test_state();
+        let mut compact = snapshot().into_compact(String::new());
+        for hash in [
+            "a".repeat(63),
+            "b".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            "é".repeat(32),
+        ] {
+            compact.host_profile_hash = hash;
+            let response = agent_post(&state, COMPACT_PATH, UNKNOWN_TOKEN, &json!(compact)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(state.ingest.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn replayed_full_snapshot_does_not_confirm_or_restore_an_old_profile() {
+        let (_directory, state) = test_state();
+        let node = control_tests::enroll_node(&state.storage);
+        let token = &node.agent_token;
+        let first = snapshot();
+        let mut current = first.clone();
+        current.sample_id = Uuid::new_v4().to_string();
+        current.kernel_version = "updated".into();
+        current.network_total_transmitted_bytes += 42;
+        current.network_total_received_bytes += 67;
+
+        for sample in [&first, &current] {
+            let response = agent_post(&state, FULL_PATH, token, &json!(sample)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            assert_eq!(body["accepted"], true);
+            let hash = sample.host_profile().unwrap().hash();
+            assert_eq!(body["host_profile_hash"], hash);
+        }
+        let replay = agent_post(&state, FULL_PATH, token, &json!(first)).await;
+        assert_eq!(replay.status(), StatusCode::OK);
+        let body = response_json(replay).await;
+        assert_eq!(body["accepted"], true);
+        assert!(body.get("host_profile_hash").is_none());
+
+        let db = state.storage.connection().unwrap();
+        let (kernel, latest, count): (String, String, i64) = db
+            .query_row(
+                "SELECT kernel_version,last_sample_id,(SELECT count(*) FROM snapshots)
+                 FROM nodes JOIN node_state ON node_state.node_id=nodes.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kernel, current.kernel_version);
+        assert_eq!(latest, current.sample_id);
+        assert_eq!(count, 2);
+        let ledger: (i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT used_up,used_down,raw_up,raw_down FROM traffic_periods",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(ledger, (42, 67, 142, 267));
+    }
+
     #[tokio::test]
     async fn compact_upload_checks_persisted_profile_before_deduplication() {
         let (_directory, state) = test_state();
         let node = control_tests::enroll_node(&state.storage);
         let token = &node.agent_token;
-        let full_path = "/api/v1/agents/snapshots";
-        let compact_path = "/api/v1/agents/snapshots/compact";
         let mut full = snapshot();
         let hash = full.host_profile().unwrap().hash();
-        let accepted = agent_post(&state, full_path, token, &json!(full)).await;
+        let accepted = agent_post(&state, FULL_PATH, token, &json!(full)).await;
         assert_eq!(accepted.status(), StatusCode::OK);
         assert_eq!(response_json(accepted).await["host_profile_hash"], hash);
 
         full.sample_id = Uuid::new_v4().to_string();
         full.network_total_transmitted_bytes += 42;
-        let compact = full.clone().into_compact(hash.clone());
-        for _ in 0..2 {
-            let accepted = agent_post(&state, compact_path, token, &json!(compact)).await;
+        let mut compact = full.clone().into_compact(hash.clone());
+        let first = json!(compact);
+        compact.sample_id = Uuid::new_v4().to_string();
+        let next = json!(compact);
+        for body in [&first, &next, &first] {
+            let accepted = agent_post(&state, COMPACT_PATH, token, body).await;
             assert_eq!(accepted.status(), StatusCode::OK);
             assert_eq!(response_json(accepted).await["host_profile_hash"], hash);
         }
         full.region = "HK".into();
         full.sample_id = Uuid::new_v4().to_string();
-        let updated = agent_post(&state, full_path, token, &json!(full)).await;
+        let updated = agent_post(&state, FULL_PATH, token, &json!(full)).await;
         assert_eq!(updated.status(), StatusCode::OK);
         assert_eq!(
             response_json(updated).await["host_profile_hash"],
             full.host_profile().unwrap().hash()
         );
-        let rejected = agent_post(&state, compact_path, token, &json!(compact)).await;
+        let rejected = agent_post(&state, COMPACT_PATH, token, &json!(compact)).await;
         assert_eq!(rejected.status(), StatusCode::CONFLICT);
         let db = state.storage.connection().unwrap();
         let latest: String = db
@@ -2023,7 +2100,7 @@ mod tests {
         let db = state.storage.connection().unwrap();
         let sql = "SELECT sum(samples) FROM snapshot_minutes";
         let points: i64 = db.query_row(sql, [], |r| r.get(0)).unwrap();
-        assert_eq!(points, 3);
+        assert_eq!(points, 4);
     }
 
     fn queue_check(storage: &Storage, node: &str, table: &str, id: &str, running: bool) {

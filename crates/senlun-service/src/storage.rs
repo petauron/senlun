@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::ingest::IngestOutcome;
+use crate::snapshot_validation::SnapshotMetrics;
+
 mod metrics;
 #[cfg(test)]
 pub(crate) use metrics::tests::version_six_store;
@@ -550,8 +553,8 @@ impl Storage {
         snapshot: &SystemSnapshot,
         received_at_ms: u64,
         options: Option<&mut HashMap<String, Option<crate::control::NodeOptions>>>,
-    ) -> Result<(), StorageError> {
-        validate_snapshot_integers(snapshot)?;
+    ) -> Result<IngestOutcome, StorageError> {
+        SnapshotMetrics::from(snapshot).validate_integers()?;
 
         let received_at = to_i64(received_at_ms)?;
         let sample_key = params![node_id, snapshot.sample_id, received_at];
@@ -559,7 +562,7 @@ impl Storage {
             .prepare_cached(SNAPSHOT_DUPLICATE_SQL)?
             .query_row(sample_key, |r| r.get(0))?;
         if duplicate {
-            return Ok(());
+            return Ok(IngestOutcome::Deduplicated);
         }
         let previous_received_at: Option<i64> = transaction
             .prepare_cached("SELECT last_seen_at_ms FROM node_state WHERE node_id = ?1")?
@@ -581,13 +584,14 @@ impl Storage {
         update_node_from_snapshot(transaction, &node_id, snapshot, received_at)?;
         insert_snapshot(transaction, &node_id, snapshot, received_at)?;
         if let Some(cached) = options.as_ref().and_then(|cache| cache.get(&node_id)) {
-            return crate::control::update_traffic(
+            crate::control::update_traffic(
                 transaction,
                 &node_id,
                 snapshot,
                 received_at_ms,
                 cached.as_ref(),
-            );
+            )?;
+            return Ok(IngestOutcome::Inserted);
         }
         let loaded = crate::control::options_or_none(transaction, &node_id)?;
         crate::control::update_traffic(
@@ -600,7 +604,7 @@ impl Storage {
         if let Some(cache) = options {
             cache.insert(node_id, loaded);
         }
-        Ok(())
+        Ok(IngestOutcome::Inserted)
     }
 
     pub(crate) fn native_nodes(
@@ -1552,45 +1556,6 @@ pub(crate) fn unix_time_ms() -> Result<u64, StorageError> {
         .as_millis()
         .try_into()
         .map_err(|_| StorageError::Database(rusqlite::Error::InvalidQuery))
-}
-
-pub(crate) fn validate_snapshot_integers(snapshot: &SystemSnapshot) -> Result<(), StorageError> {
-    let required = [
-        snapshot.collected_at_unix_ms,
-        snapshot.uptime_seconds,
-        snapshot.memory_total_bytes,
-        snapshot.memory_used_bytes,
-        snapshot.swap_total_bytes,
-        snapshot.swap_used_bytes,
-        snapshot.disk_total_bytes,
-        snapshot.disk_used_bytes,
-        snapshot.network_receive_bytes_per_second,
-        snapshot.network_transmit_bytes_per_second,
-        snapshot.network_total_received_bytes,
-        snapshot.network_total_transmitted_bytes,
-    ];
-    let out_of_range = |value: u64| i64::try_from(value).is_err();
-    if required.into_iter().any(out_of_range)
-        || [
-            snapshot.process_count,
-            snapshot.tcp_connection_count,
-            snapshot.udp_connection_count,
-        ]
-        .into_iter()
-        .flatten()
-        .any(out_of_range)
-        || snapshot.gpus.iter().flatten().any(|gpu| {
-            [gpu.memory_total_bytes, gpu.memory_used_bytes]
-                .into_iter()
-                .flatten()
-                .any(out_of_range)
-        })
-    {
-        return Err(StorageError::InvalidInput(
-            "snapshot integer field is out of range",
-        ));
-    }
-    Ok(())
 }
 
 fn to_i64(value: u64) -> Result<i64, StorageError> {

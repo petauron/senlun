@@ -31,7 +31,8 @@ fn batch_preserves_every_sample_and_exact_deltas_across_duplicates_and_counter_r
     let results = storage
         .ingest_batch(&[&first, &first, &bad, &too_fast, &next, &reset, &last])
         .unwrap();
-    assert!(results[0].is_ok() && results[1].is_ok());
+    assert!(matches!(results[0], Ok(IngestOutcome::Inserted)));
+    assert!(matches!(results[1], Ok(IngestOutcome::Deduplicated)));
     assert!(matches!(results[2], Err(StorageError::Unauthorized)));
     assert!(matches!(results[3], Err(StorageError::RateLimited)));
     assert!(results[4..].iter().all(Result::is_ok));
@@ -133,10 +134,16 @@ fn rejected_probe_batch_does_not_remove_other_requests_or_leave_partial_results(
     let results = storage
         .ingest_batch(&[&snapshot, &probes, &denied, &valid, &cross_task])
         .unwrap();
-    assert!(results[0].is_ok());
-    assert!(matches!(results[1], Err(StorageError::InvalidInput(_))));
-    assert!(matches!(results[2], Err(StorageError::Unauthorized)));
-    assert!(results[3..].iter().all(Result::is_ok));
+    assert!(matches!(
+        results.as_slice(),
+        [
+            Ok(IngestOutcome::Inserted),
+            Err(StorageError::InvalidInput(_)),
+            Err(StorageError::Unauthorized),
+            Ok(IngestOutcome::ProbesAccepted),
+            Ok(IngestOutcome::ProbesAccepted),
+        ]
+    ));
     assert_eq!(count(&storage), 1);
     storage.flush_monitoring(now, true).unwrap();
     let db = storage.connection().unwrap();
@@ -248,7 +255,7 @@ fn commit_failure_rolls_back_all_samples_and_usage_before_any_success() {
     let a = input(&node.agent_token, now, 100, 200);
     let b = input(&node.agent_token, now + 3000, 150, 250);
     assert!(matches!(
-        storage.ingest_batch(&[&a, &b]),
+        storage.ingest_batch(&[&a, &a, &b]),
         Err(StorageError::Database(_))
     ));
     assert_eq!(count(&storage), 0);
@@ -277,7 +284,7 @@ async fn acknowledgement_waits_for_database_commit() {
     assert!(!waiting.is_finished());
     assert_eq!(count(&storage), 0);
     drop(held);
-    waiting.await.unwrap().unwrap();
+    assert_eq!(waiting.await.unwrap().unwrap(), IngestOutcome::Inserted);
     assert_eq!(count(&storage), 1);
 }
 
@@ -308,7 +315,7 @@ async fn cancelled_caller_is_committed_and_retry_is_not_counted_twice() {
         .ok()
         .unwrap();
     drop(cancelled);
-    writer
+    let retry = writer
         .submit(Input::Snapshot {
             token_hash: hash_token(&node.agent_token),
             snapshot: Box::new(first),
@@ -316,6 +323,7 @@ async fn cancelled_caller_is_committed_and_retry_is_not_counted_twice() {
         })
         .await
         .unwrap();
+    assert_eq!(retry, IngestOutcome::Deduplicated);
     assert_eq!(count(&storage), 1);
 }
 
@@ -402,16 +410,49 @@ fn out_of_range_snapshot_is_isolated_from_valid_samples_in_same_batch() {
     };
     let second = input(&node.agent_token, now + 3000, 1100, 2250);
     let results = storage
-        .ingest_batch(&[&first, &bad_counter, &bad_time, &second])
+        .ingest_batch(&[&first, &bad_counter, &first, &bad_time, &second])
         .unwrap();
-    assert!(results[0].is_ok());
-    assert!(matches!(results[1], Err(StorageError::InvalidInput(_))));
-    assert!(matches!(results[2], Err(StorageError::InvalidInput(_))));
-    assert!(results[3].is_ok());
+    assert!(matches!(
+        results.as_slice(),
+        [
+            Ok(IngestOutcome::Inserted),
+            Err(StorageError::InvalidInput(_)),
+            Ok(IngestOutcome::Deduplicated),
+            Err(StorageError::InvalidInput(_)),
+            Ok(IngestOutcome::Inserted),
+        ]
+    ));
     assert_eq!(count(&storage), 2);
     let state = storage.admin_state().unwrap();
     assert_eq!(state["nodes"][0]["traffic_used_up"], 100);
     assert_eq!(state["nodes"][0]["traffic_used_down"], 250);
+}
+
+#[test]
+fn compact_replay_checks_static_bounds_even_if_the_stored_hash_matches() {
+    let (_dir, storage, node) = fixture();
+    let now = unix_time_ms().unwrap();
+    let token_hash = hash_token(&node.agent_token);
+    let mut full = sample(now, 100, 200);
+    storage.ingest(&token_hash, &full, now).unwrap();
+    storage
+        .connection()
+        .unwrap()
+        .execute("UPDATE nodes SET cpu_cores=0 WHERE id=?1", [&node.node_id])
+        .unwrap();
+    full.cpu_cores = 0;
+    let hash = full.host_profile().unwrap().hash();
+    let replay = Input::Compact {
+        token_hash,
+        snapshot: Box::new(full.into_compact(hash)),
+        received_at: now,
+    };
+    let results = storage.ingest_batch(&[&replay]).unwrap();
+    assert!(matches!(
+        results[0],
+        Err(StorageError::InvalidInput("invalid snapshot"))
+    ));
+    assert_eq!(count(&storage), 1);
 }
 
 #[test]
