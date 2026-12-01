@@ -2257,14 +2257,16 @@ mod tests {
         );
         assert!(!storage.inspect_enrollment(&first.id).unwrap().node_active);
         assert!(storage.inspect_enrollment(&second.id).unwrap().node_active);
-        assert_eq!(
-            storage
-                .history(&retired.node_id, 1, 10, 7_000, HistoryView::Full)
-                .unwrap()
-                .records
-                .len(),
-            1
-        );
+        let samples: i64 = storage
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM snapshots WHERE node_id=?1",
+                [&retired.node_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 1);
     }
 
     #[test]
