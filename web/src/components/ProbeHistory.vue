@@ -21,6 +21,7 @@ import {
 import { isIPv6Probe } from '@/utils/nodeHelpers'
 import { probeChartSeries, probeFailureSeries } from '@/utils/probeChart'
 import { failureRateLabel, failureRateLabelForKinds } from '@/utils/probeLabels'
+import { historyResolutionLabel } from '@/utils/recordHelper'
 import '@/utils/echarts'
 
 const props = withDefaults(defineProps<{
@@ -1086,7 +1087,7 @@ function exportPng(): void {
                   <Icon icon="lucide:file-down" :width="13" :height="13" aria-hidden="true" />CSV
                 </Button>
               </div>
-              <p v-if="data.history_resolution_ms" class="mt-3 text-xs text-muted-foreground">较早历史按分钟汇总，峰值、失败次数和延迟分位数保留。</p>
+              <p v-if="data.history_resolution_ms" class="mt-3 text-xs text-muted-foreground">较早历史最粗按{{ historyResolutionLabel(data.history_resolution_ms) }}汇总，峰值、失败次数和延迟分位数保留。</p>
             </details>
             <p v-if="exportError" role="alert" class="px-4 pb-3 text-sm text-destructive">{{ exportError }}</p>
           </section>
@@ -1188,7 +1189,7 @@ function exportPng(): void {
                     {{ names.get(record.task_id) ?? record.task_id }}
                   </td><td class="p-2" :class="record.success ? '' : 'text-destructive'">
                     <template v-if="record.aggregated">
-                      <span class="block">分钟汇总 · {{ record.samples }} 次，失败 {{ record.failed_samples }} 次</span>
+                      <span class="block">{{ historyResolutionLabel(record.resolution_ms) }}汇总 · {{ record.samples }} 次，失败 {{ record.failed_samples }} 次</span>
                       <span class="text-xs text-muted-foreground">平均延迟 {{ latency(record.latency_ms) }}</span>
                     </template>
                     <template v-else>

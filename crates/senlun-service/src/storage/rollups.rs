@@ -1,4 +1,4 @@
-//! Ten-minute exact hot window and sealed UTC-minute history.
+//! Ten-minute exact hot window and sealed UTC history.
 //!
 //! Hot tables use SQLite's bounded in-memory database, so savepoints and failed
 //! commits roll back hot samples together with the durable traffic ledger.
@@ -12,6 +12,7 @@ mod migration;
 mod queries;
 #[cfg(test)]
 mod tests;
+pub(super) mod tiers;
 pub(crate) use queries::{
     ProbeWindow, dashboard_probe_windows, history, probe_history, probe_overview,
 };
@@ -347,14 +348,35 @@ impl ProbeMinute {
         for (error, count) in &other.errors {
             *self.errors.entry(error.clone()).or_default() += count;
         }
-        for &(value, count) in &other.latencies {
-            match self
-                .latencies
-                .binary_search_by(|(v, _)| v.total_cmp(&value))
-            {
-                Ok(i) => self.latencies[i].1 += count,
-                Err(i) => self.latencies.insert(i, (value, count)),
+        if self.latencies.len() <= 32 && other.latencies.len() <= 32 {
+            // Keep the minute merge in place on the ingestion path.
+            for &(value, count) in &other.latencies {
+                match self
+                    .latencies
+                    .binary_search_by(|(v, _)| v.total_cmp(&value))
+                {
+                    Ok(i) => self.latencies[i].1 += count,
+                    Err(i) => self.latencies.insert(i, (value, count)),
+                }
             }
+        } else {
+            let prior = std::mem::take(&mut self.latencies);
+            let mut left = prior.into_iter().peekable();
+            let mut right = other.latencies.iter().copied().peekable();
+            self.latencies.reserve(left.len() + right.len());
+            while let (Some(&(a, n)), Some(&(b, m))) = (left.peek(), right.peek()) {
+                match a.total_cmp(&b) {
+                    std::cmp::Ordering::Less => self.latencies.extend(left.next()),
+                    std::cmp::Ordering::Greater => self.latencies.extend(right.next()),
+                    std::cmp::Ordering::Equal => {
+                        let _ = left.next();
+                        let _ = right.next();
+                        self.latencies.push((a, n + m));
+                    }
+                }
+            }
+            self.latencies.extend(left);
+            self.latencies.extend(right);
         }
         if other.last_received >= self.last_received {
             self.last_received = other.last_received;
@@ -409,11 +431,14 @@ pub(crate) fn latest_extensions(
     }
     let minute: Option<String> = db
         .prepare_cached(
-            "SELECT data FROM snapshot_minutes WHERE node_id=?1
-             ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1",
+            "SELECT coalesce(
+                (SELECT data FROM metrics.snapshot_minutes WHERE node_id=?1
+                 ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1),
+                (SELECT data FROM metrics.snapshot_rollups WHERE node_id=?1
+                 ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1)
+             )",
         )?
-        .query_row([node], |r| r.get(0))
-        .optional()?;
+        .query_row([node], |r| r.get(0))?;
     minute
         .map(|data| {
             let summary: SnapshotMinute = decode(&data)?;
@@ -426,19 +451,24 @@ pub(crate) fn latest_minutes(
     db: &Connection,
     ids: &str,
 ) -> Result<Vec<(SnapshotMinute, Option<u64>)>, StorageError> {
-    let mut statement=db.prepare_cached("SELECT m.data,ns.last_seen_at_ms FROM nodes n
-        JOIN metrics.snapshot_minutes m ON m.id=(SELECT id FROM metrics.snapshot_minutes x WHERE x.node_id=n.id ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1)
-        LEFT JOIN node_state ns ON ns.node_id=m.node_id
+    let mut statement=db.prepare_cached("SELECT coalesce(
+        (SELECT data FROM metrics.snapshot_minutes x WHERE x.node_id=n.id ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1),
+        (SELECT data FROM metrics.snapshot_rollups x WHERE x.node_id=n.id ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1)
+        ),ns.last_seen_at_ms FROM nodes n
+        LEFT JOIN node_state ns ON ns.node_id=n.id
         WHERE n.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS(SELECT 1 FROM hot.snapshots h WHERE h.node_id=n.id)")?;
     let mut rows = statement.query([ids])?;
     let mut records = Vec::new();
     while let Some(row) = rows.next()? {
+        let Some(data) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
         let seen = row
             .get::<_, Option<i64>>(1)?
             .map(u64::try_from)
             .transpose()
             .map_err(|_| StorageError::InvalidInput("negative last-seen timestamp"))?;
-        records.push((decode(&row.get::<_, String>(0)?)?, seen));
+        records.push((decode(&data)?, seen));
     }
     Ok(records)
 }

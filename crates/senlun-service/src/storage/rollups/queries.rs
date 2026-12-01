@@ -35,6 +35,14 @@ const PROBE_COVERED: &str = "CASE WHEN EXISTS(
  WHERE h.node_id=m.node_id AND h.task_id=m.task_id AND h.persisted=1
  AND h.received_at_ms>=m.bucket_ms AND h.received_at_ms<m.bucket_ms+60000) ELSE 0 END";
 
+const ARCHIVE_TIERS: &str = "tiers(ms) AS (VALUES (300000),(3600000),(86400000))";
+
+// The leading tier is fixed on each seek. Like minute history, a partially
+// requested persisted bucket is included whole and carries its resolution.
+fn archive_range(start: usize, end: usize) -> String {
+    format!("m.resolution_ms=t.ms AND m.bucket_ms BETWEEN (?{start}/t.ms)*t.ms AND ?{end}")
+}
+
 fn probe_hot_bucket(db: &Connection) -> rusqlite::Result<Option<i64>> {
     db.prepare_cached(
         "SELECT (min(received_at_ms)/60000)*60000 FROM hot.probe_results WHERE persisted=1",
@@ -69,7 +77,9 @@ pub(super) fn snapshot_sql() -> (String, String) {
     (hot, cold)
 }
 
-fn decode_minute<T: DeserializeOwned>(row: &rusqlite::Row<'_>) -> Result<T, StorageError> {
+pub(super) fn decode_minute<T: DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+) -> Result<T, StorageError> {
     let data = row
         .get_ref(0)?
         .as_str()
@@ -82,7 +92,7 @@ fn snapshots(
     hot_args: &[&dyn rusqlite::ToSql],
     cold_args: &[&dyn rusqlite::ToSql],
     view: HistoryView,
-    mut visit: impl FnMut(ReadSnapshotMinute),
+    visit: &mut impl FnMut(ReadSnapshotMinute),
 ) -> Result<(), StorageError> {
     let (hot, cold) = snapshot_sql();
     let mut statement = db.prepare_cached(&hot)?;
@@ -94,16 +104,23 @@ fn snapshots(
     let mut statement = db.prepare_cached(&cold)?;
     let mut rows = statement.query(cold_args)?;
     while let Some(row) = rows.next()? {
-        let mut minute: ReadSnapshotMinute = decode_minute(row)?;
-        if view == HistoryView::Chart {
-            minute.metrics.retain(|key, _| chart_field(key));
-            if let Some(last) = minute.last.as_object_mut() {
-                last.retain(|key, _| chart_field(key));
-            }
-        }
-        visit(minute);
+        visit(snapshot_summary(row, view)?);
     }
     Ok(())
+}
+
+fn snapshot_summary(
+    row: &rusqlite::Row<'_>,
+    view: HistoryView,
+) -> Result<ReadSnapshotMinute, StorageError> {
+    let mut summary: ReadSnapshotMinute = decode_minute(row)?;
+    if view == HistoryView::Chart {
+        summary.metrics.retain(|key, _| chart_field(key));
+        if let Some(last) = summary.last.as_object_mut() {
+            last.retain(|key, _| chart_field(key));
+        }
+    }
+    Ok(summary)
 }
 
 fn chart_field(key: &str) -> bool {
@@ -158,7 +175,20 @@ pub(crate) fn history(
         let samples = read_u64(r, 0)?;
         Ok((samples, read_u64(r, 1)?))
     })?;
-    let source = hot_count.saturating_add(cold_samples);
+    let archive = format!(
+        "FROM tiers t CROSS JOIN metrics.snapshot_rollups m
+         WHERE m.node_id=?1 AND {}",
+        archive_range(2, 3)
+    );
+    let archive_args = params![node, to_i64(start)?, to_i64(end)?];
+    let (archived_samples, archive_resolution) = db
+        .prepare_cached(&format!(
+            "WITH {ARCHIVE_TIERS} SELECT coalesce(sum(m.samples),0),coalesce(max(t.ms),0) {archive}"
+        ))?
+        .query_row(archive_args, |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)))?;
+    let source = hot_count
+        .saturating_add(cold_samples)
+        .saturating_add(archived_samples);
     let mut coverage = HistoryCoverage {
         requested_start_unix_ms: start,
         requested_end_unix_ms: end,
@@ -167,6 +197,7 @@ pub(crate) fn history(
         source_points: source,
         returned_points: 0,
         bucket_ms: 0,
+        source_resolution_ms: (archive_resolution > 0).then_some(archive_resolution),
         downsampled: false,
     };
     if source == 0 {
@@ -175,20 +206,10 @@ pub(crate) fn history(
             records: Vec::new(),
         });
     }
-    let resolution = if cold_rows > 0 { MINUTE } else { 0 };
-    let width = if resolution > 0 || source > u64::from(limit) {
-        let span = end.saturating_sub(start).saturating_add(1);
-        let w = span.div_ceil(u64::from(limit.saturating_sub(1).max(1)));
-        if resolution > 0 {
-            w.div_ceil(MINUTE) * MINUTE
-        } else {
-            w.max(1)
-        }
-    } else {
-        1
-    };
+    let resolution = archive_resolution.max(if cold_rows > 0 { MINUTE } else { 0 });
+    let width = snapshot_bucket_width(start, end, limit, source, resolution);
     let mut groups = BTreeMap::<u64, ReadSnapshotMinute>::new();
-    snapshots(db, hot_args, cold_args, view, |summary| {
+    let mut visit = |summary: ReadSnapshotMinute| {
         let first = summary.first_received;
         let last = summary.last_received;
         coverage.actual_start_unix_ms = Some(
@@ -201,7 +222,7 @@ pub(crate) fn history(
         let key = if limit == 1 {
             0
         } else {
-            summary.last_received / width * width
+            summary.last_received.min(end) / width * width
         };
         match groups.entry(key) {
             Entry::Vacant(entry) => {
@@ -211,8 +232,28 @@ pub(crate) fn history(
                 entry.get_mut().merge_owned(summary);
             }
         }
-    })?;
+    };
+    snapshots(db, hot_args, cold_args, view, &mut visit)?;
+    if archived_samples > 0 {
+        let mut stmt = db.prepare_cached(&format!(
+            "WITH {ARCHIVE_TIERS} SELECT m.data {archive} ORDER BY m.bucket_ms"
+        ))?;
+        let mut rows = stmt.query(archive_args)?;
+        while let Some(row) = rows.next()? {
+            visit(snapshot_summary(row, view)?);
+        }
+    }
     Ok(history_series(groups, coverage, resolution, width, view))
+}
+
+fn snapshot_bucket_width(start: u64, end: u64, limit: u32, source: u64, resolution: u64) -> u64 {
+    if resolution == 0 && source <= u64::from(limit) {
+        return 1;
+    }
+    let span = end.saturating_sub(start).saturating_add(1);
+    let width = span.div_ceil(u64::from(limit.saturating_sub(1).max(1)));
+    let resolution = resolution.max(1);
+    width.div_ceil(resolution) * resolution
 }
 
 fn history_series(
@@ -286,6 +327,26 @@ where
     while let Some(row) = rows.next()? {
         visit(decode_minute(row)?, MINUTE)?;
     }
+    let node_filter = if node.is_some() {
+        "AND m.node_id=?1"
+    } else {
+        ""
+    };
+    let task_filter = if task.is_some() {
+        "AND m.task_id=?2"
+    } else {
+        ""
+    };
+    let mut statement = db.prepare_cached(&format!(
+        "WITH {ARCHIVE_TIERS}
+         SELECT m.data,t.ms FROM tiers t CROSS JOIN metrics.probe_rollups m
+         WHERE {} {node_filter} {task_filter} ORDER BY m.bucket_ms,m.id",
+        archive_range(3, 4)
+    ))?;
+    let mut rows = statement.query(params![node, task, to_i64(start)?, to_i64(end)?])?;
+    while let Some(row) = rows.next()? {
+        visit(decode_minute(row)?, read_u64(row, 1)?)?;
+    }
     Ok(())
 }
 
@@ -349,7 +410,12 @@ pub(crate) fn dashboard_probe_windows(
             if contribution.last > now.saturating_sub(3_600_000) {
                 window.hour.merge(&contribution);
             }
-            let bucket = contribution.last.saturating_sub(start).saturating_sub(1) / width;
+            let bucket = contribution
+                .last
+                .min(now)
+                .saturating_sub(start)
+                .saturating_sub(1)
+                / width;
             if let Some(target) = usize::try_from(bucket)
                 .ok()
                 .and_then(|i| window.buckets.get_mut(i))
@@ -370,6 +436,28 @@ pub(crate) fn dashboard_probe_windows(
             .prepare_cached(&hot)?
             .query(params![keys, to_i64(first)?, to_i64(now)?])?,
     )?;
+    let bounds = archive_range(1, 2);
+    let overlap: bool = db
+        .prepare_cached(&format!(
+            "WITH {ARCHIVE_TIERS} SELECT EXISTS(
+                SELECT 1 FROM tiers t CROSS JOIN metrics.probe_rollups m WHERE {bounds})"
+        ))?
+        .query_row(params![to_i64(first)?, to_i64(now)?], |row| row.get(0))?;
+    if overlap {
+        visit(
+            &mut db
+                .prepare_cached(&format!(
+                    "WITH {ARCHIVE_TIERS}
+             SELECT k.key,m.samples,json_extract(m.data,'$.successful'),
+                    json_extract(m.data,'$.latency_sum'),json_extract(m.data,'$.last_received')
+             FROM json_each(?1) k CROSS JOIN tiers t CROSS JOIN metrics.probe_rollups m
+             WHERE m.node_id=json_extract(k.value,'$[0]') AND m.task_id=json_extract(k.value,'$[1]')
+               AND {}",
+                    archive_range(2, 3)
+                ))?
+                .query(params![keys, to_i64(first)?, to_i64(now)?])?,
+        )?;
+    }
     Ok(windows)
 }
 
@@ -460,7 +548,7 @@ impl ProbeStatistics {
 
 pub(super) fn quantiles_sql() -> String {
     format!(
-        "WITH samples(value,weight) AS (
+        "WITH {ARCHIVE_TIERS}, samples(value,weight) AS (
         SELECT latency_ms,1 FROM hot.probe_results s WHERE node_id=?1 AND task_id=?2
           AND received_at_ms BETWEEN ?3 AND ?4 AND success=1 AND latency_ms IS NOT NULL
           AND (persisted=0 OR NOT EXISTS(SELECT 1 FROM metrics.probe_minutes m
@@ -471,7 +559,12 @@ pub(super) fn quantiles_sql() -> String {
         FROM metrics.probe_minutes m,json_each(m.data,'$.latencies') j
         WHERE node_id=?1 AND task_id=?2 AND bucket_ms BETWEEN ?5 AND ?6
           AND CASE WHEN ?7 IS NULL OR m.bucket_ms<?7 THEN 1 ELSE NOT ({PROBE_COVERED}) END
-        ) SELECT value,sum(weight) FROM samples GROUP BY value ORDER BY value"
+        UNION ALL
+        SELECT json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')
+        FROM tiers t CROSS JOIN metrics.probe_rollups m CROSS JOIN json_each(m.data,'$.latencies') j
+        WHERE m.node_id=?1 AND m.task_id=?2 AND {}
+        ) SELECT value,sum(weight) FROM samples GROUP BY value ORDER BY value",
+        archive_range(3, 4)
     )
 }
 
@@ -536,10 +629,14 @@ pub(super) fn quantiles(
 
 pub(super) fn persisted_probe_sql() -> String {
     format!(
-        "SELECT EXISTS(SELECT 1 FROM metrics.probe_minutes m
+        "WITH {ARCHIVE_TIERS}
+         SELECT EXISTS(SELECT 1 FROM metrics.probe_minutes m
          WHERE node_id=?1 AND bucket_ms BETWEEN ?2 AND ?3
          AND task_id IN(SELECT value FROM json_each(?4))
-         AND CASE WHEN ?5 IS NULL OR m.bucket_ms<?5 THEN 1 ELSE NOT ({PROBE_COVERED}) END)"
+         AND CASE WHEN ?5 IS NULL OR m.bucket_ms<?5 THEN 1 ELSE NOT ({PROBE_COVERED}) END
+         UNION ALL SELECT 1 FROM tiers t CROSS JOIN metrics.probe_rollups m
+         WHERE m.node_id=?1 AND m.task_id IN(SELECT value FROM json_each(?4)) AND {})",
+        archive_range(2, 3)
     )
 }
 
@@ -550,18 +647,33 @@ fn chart_resolution(
     start: u64,
     end: u64,
     min_bucket: Option<i64>,
-) -> Result<(u64, bool), StorageError> {
+) -> Result<u64, StorageError> {
+    let tasks = json!(ids).to_string();
     let persisted: bool = db.prepare_cached(&persisted_probe_sql())?.query_row(
         params![
             node,
             to_i64(start / MINUTE * MINUTE)?,
             to_i64(end / MINUTE * MINUTE)?,
-            json!(ids).to_string(),
+            tasks,
             min_bucket
         ],
         |r| r.get(0),
     )?;
-    Ok((chart_bucket_ms(ids.len(), start, end, persisted), persisted))
+    let width = chart_bucket_ms(ids.len(), start, end, persisted);
+    if !persisted {
+        return Ok(width);
+    }
+    let resolution = db
+        .prepare_cached(&format!(
+            "WITH {ARCHIVE_TIERS} SELECT coalesce(max(t.ms),60000) FROM tiers t WHERE EXISTS(
+            SELECT 1 FROM metrics.probe_rollups m WHERE m.node_id=?1
+            AND m.task_id IN(SELECT value FROM json_each(?2)) AND {})",
+            archive_range(3, 4)
+        ))?
+        .query_row(params![node, tasks, to_i64(start)?, to_i64(end)?], |row| {
+            read_u64(row, 0)
+        })?;
+    Ok(width.div_ceil(resolution) * resolution)
 }
 
 fn chart_bucket_ms(tasks: usize, start: u64, end: u64, persisted: bool) -> u64 {
@@ -606,6 +718,7 @@ pub(crate) fn probe_history(
     let mut chart = BTreeMap::<(String, u64), ProbeTotals>::new();
     let mut records = BTreeMap::new();
     let mut ordinal = 0_u64;
+    let mut history_resolution = 0;
     // A single-task detail view can use the existing node/task/time index.
     // Multiple tasks still share one scan so their existing ordering is kept.
     let selected_task = match tasks {
@@ -623,8 +736,9 @@ pub(crate) fn probe_history(
             if !ids.contains(p.task.as_str()) {
                 return Ok(());
             }
-            if let Some((width, _)) = resolution_for_chart {
-                let bucket = p.last_received / width * width;
+            history_resolution = history_resolution.max(resolution);
+            if let Some(width) = resolution_for_chart {
+                let bucket = p.last_received.min(end) / width * width;
                 chart.entry((p.task.clone(), bucket)).or_default().add(&p);
             }
             summaries.entry(p.task.clone()).or_default().add(&p);
@@ -657,7 +771,7 @@ pub(crate) fn probe_history(
         .rev()
         .map(|((received, task, _), record)| record.json(&task, received))
         .collect();
-    let Some((width, persisted)) = resolution_for_chart else {
+    let Some(width) = resolution_for_chart else {
         return Ok(json!({"records":records,"summary":summary}));
     };
     let source: u64 = summaries.values().map(|v| v.total.samples).sum();
@@ -672,7 +786,7 @@ pub(crate) fn probe_history(
     Ok(json!({
         "tasks":tasks,"records":records,"chart":chart,"summary":summary,
         "chart_source_points":source,"chart_bucket_ms":width,
-        "history_resolution_ms":if persisted {MINUTE} else {0},
+        "history_resolution_ms":history_resolution,
         "range_start_unix_ms":start,"range_end_unix_ms":end
     }))
 }

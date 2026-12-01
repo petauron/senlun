@@ -345,16 +345,19 @@ fn load_nodes(
     let mut targets = Vec::new();
     let mut statement = db.prepare(
         "SELECT n.id,n.name,n.created_at_ms,ns.last_seen_at_ms,o.data,
-                coalesce(s.cpu_usage_percent,json_extract(m.data,'$.last.cpu')),
-                coalesce(s.memory_used_bytes,json_extract(m.data,'$.last.ram')),
-                coalesce(s.memory_total_bytes,json_extract(m.data,'$.last.ram_total')),
-                coalesce(s.disk_used_bytes,json_extract(m.data,'$.last.disk')),
-                coalesce(s.disk_total_bytes,json_extract(m.data,'$.last.disk_total'))
+                coalesce(s.cpu_usage_percent,json_extract(coalesce(m.data,a.data),'$.last.cpu')),
+                coalesce(s.memory_used_bytes,json_extract(coalesce(m.data,a.data),'$.last.ram')),
+                coalesce(s.memory_total_bytes,json_extract(coalesce(m.data,a.data),'$.last.ram_total')),
+                coalesce(s.disk_used_bytes,json_extract(coalesce(m.data,a.data),'$.last.disk')),
+                coalesce(s.disk_total_bytes,json_extract(coalesce(m.data,a.data),'$.last.disk_total'))
          FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
          LEFT JOIN node_state ns ON ns.node_id=n.id
          LEFT JOIN snapshots s ON s.id=(SELECT latest.id FROM snapshots latest
              WHERE latest.node_id=n.id ORDER BY latest.received_at_ms DESC,latest.id DESC LIMIT 1)
-         LEFT JOIN snapshot_minutes m ON m.id=(SELECT id FROM snapshot_minutes WHERE node_id=n.id
+         LEFT JOIN snapshot_minutes m ON s.id IS NULL AND m.id=(SELECT id FROM snapshot_minutes WHERE node_id=n.id
+             ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1)
+         LEFT JOIN snapshot_rollups a ON s.id IS NULL AND m.id IS NULL AND a.id=(
+             SELECT id FROM snapshot_rollups WHERE node_id=n.id
              ORDER BY bucket_ms DESC,json_extract(data,'$.last_received') DESC,id DESC LIMIT 1)
          WHERE n.disabled_at_ms IS NULL ORDER BY n.id LIMIT ?1",
     )?;

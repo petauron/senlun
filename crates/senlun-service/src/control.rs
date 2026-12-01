@@ -834,6 +834,7 @@ impl Storage {
         // Startup also removes results whose task no longer exists.
         if kind == "probes" {
             db.execute("DELETE FROM metrics.probe_minutes WHERE task_id=?1", [id])?;
+            db.execute("DELETE FROM metrics.probe_rollups WHERE task_id=?1", [id])?;
             db.execute("DELETE FROM hot.probe_results WHERE task_id=?1", [id])?;
         }
         Ok(())
