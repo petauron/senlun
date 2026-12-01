@@ -1692,12 +1692,15 @@ impl DashboardStatus {
             "cpu": self.cpu_usage_percent,
             "gpu": Value::Null,
             "ram": self.memory_used_bytes,
+            "ram_total": self.memory_total_bytes,
             "swap": self.swap_used_bytes,
+            "swap_total": self.swap_total_bytes,
             "load": self.load_one,
             "load5": self.load_five,
             "load15": self.load_fifteen,
             "temp": Value::Null,
             "disk": self.disk_used_bytes,
+            "disk_total": self.disk_total_bytes,
             "net_in": self.network_receive_bytes_per_second,
             "net_out": self.network_transmit_bytes_per_second,
             "net_total_up": self.network_total_transmitted_bytes,
@@ -1713,9 +1716,6 @@ impl DashboardStatus {
             value["collected_time"] = json!(format_timestamp(self.collected_at_ms));
             let skew = signed_difference(self.received_at_ms, self.collected_at_ms);
             value["clock_skew_ms"] = json!(skew);
-            value["ram_total"] = json!(self.memory_total_bytes);
-            value["swap_total"] = json!(self.swap_total_bytes);
-            value["disk_total"] = json!(self.disk_total_bytes);
         }
         value
     }

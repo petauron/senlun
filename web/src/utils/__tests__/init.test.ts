@@ -157,6 +157,65 @@ describe('dashboard polling', () => {
     expect(store.nodesByUuid.get('a')?.external_traffic?.snapshot?.used_bytes).toBe(10)
   })
 
+  it('updates capacities with fast samples and retains the last total only when absent', async () => {
+    mocks.getDashboard.mockResolvedValue({
+      clients: {
+        a: {
+          uuid: 'a',
+          mem_total: 16,
+          swap_total: 4,
+          disk_total: 64,
+        },
+      },
+      statuses: {
+        a: { ram: 8, swap: 1, disk: 32 },
+      },
+    })
+    const store = useNodesStore()
+    await initApp()
+    const node = () => store.homeNodesByUuid.get('a')
+    expect(node()).toMatchObject({ mem_total: 16, swap_total: 4, disk_total: 64 })
+
+    mocks.getNodesLatestStatus.mockResolvedValueOnce({
+      a: {
+        ram: 10,
+        ram_total: 32,
+        swap: 0,
+        swap_total: 0,
+        disk: 12,
+        disk_total: 24,
+      },
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(node()).toMatchObject({
+      ram: 10,
+      mem_total: 32,
+      swap: 0,
+      swap_total: 0,
+      disk: 12,
+      disk_total: 24,
+    })
+
+    mocks.getNodesLatestStatus.mockResolvedValueOnce({
+      a: {
+        ram: 9,
+        ram_total: null,
+        swap: 0,
+        disk: 11,
+      },
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(node()).toMatchObject({
+      ram: 9,
+      mem_total: 32,
+      swap: 0,
+      swap_total: 0,
+      disk: 11,
+      disk_total: 24,
+    })
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
+  })
+
   it('compares against dashboard status keys even when a client has no snapshot', async () => {
     mocks.getDashboard.mockResolvedValue({
       clients: {
@@ -389,7 +448,7 @@ describe('dashboard polling', () => {
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
     expect(store.detailState?.status).toBe('missing')
     expect(store.nodes).toEqual([])
-    expect(store.earthNodes).toEqual([])
+    expect(store.homeNodesByUuid.size).toBe(0)
   })
 
   it('aborts detail status on logout before accepting a guest response for the same UUID', async () => {
@@ -585,7 +644,7 @@ describe('dashboard polling', () => {
     auth.loggedIn = false
     auth.epoch += 1
     expect(store.nodes).toHaveLength(0)
-    expect(store.earthNodes).toHaveLength(0)
+    expect(store.homeNodesByUuid.size).toBe(0)
     pending.resolve(kind === 'status'
       ? privateDashboard.statuses
       : privateDashboard)

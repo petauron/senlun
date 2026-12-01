@@ -9,6 +9,7 @@ import NodeProbeSummary from '@/components/NodeProbeSummary.vue'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
+import { useNodesStore } from '@/stores/nodes'
 import { failureRateLabelForKinds } from '@/utils/probeLabels'
 
 const props = defineProps<{ node: NodeData, compact?: boolean }>()
@@ -17,12 +18,16 @@ const usePeerClock = createSharedComposable(() => useTimestamp({ interval: 1000 
 
 const open = ref(false)
 const now = usePeerClock()
+const nodesStore = useNodesStore()
 const bestPeer = computed(() => {
   const sample = props.node.peer_latency
-  return props.node.online && sample?.status === 'ready' && sample.latency_ms !== null
-    && sample.expires_at_unix_ms !== null && sample.expires_at_unix_ms > now.value
-    ? sample
-    : null
+  if (props.node.online && sample?.status === 'ready' && sample.latency_ms !== null
+    && sample.expires_at_unix_ms !== null && sample.expires_at_unix_ms > now.value) {
+    if (nodesStore.dashboardReady && nodesStore.homeNodesByUuid.get(sample.node_id)?.online !== true)
+      return null
+    return sample
+  }
+  return null
 })
 const { version: probeIPVersion } = useNodeIpVersion(() => props.node)
 const ProbeHistory = defineAsyncComponent(() => import('@/components/ProbeHistory.vue'))

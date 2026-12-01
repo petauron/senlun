@@ -996,6 +996,53 @@ fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
 }
 
 #[test]
+fn emerald_capacity_follows_the_last_sample_in_hot_and_minute_storage() {
+    let (directory, storage, node) = fixture();
+    let start = minute();
+    storage
+        .ingest(&hash_token(&node.agent_token), &sample(start, 1, 2), start)
+        .unwrap();
+    let now = start + 3000;
+    let latest = senlun_protocol::SystemSnapshot {
+        memory_used_bytes: 768,
+        memory_total_bytes: 2048,
+        swap_used_bytes: 32,
+        swap_total_bytes: 128,
+        disk_used_bytes: 1536,
+        disk_total_bytes: 4096,
+        ..sample(now, 3, 4)
+    };
+    // Keep the client's stored capacities at the first sample's values.
+    crate::storage::insert_snapshot(
+        &storage.connection().unwrap(),
+        &node.node_id,
+        &latest,
+        to_i64(now).unwrap(),
+    )
+    .unwrap();
+    let check = |storage: &Storage| {
+        let statuses = storage
+            .emerald_statuses(90, 100, None, DashboardView::Emerald)
+            .unwrap();
+        let status = &statuses[&node.node_id];
+        assert_eq!(status["ram"], latest.memory_used_bytes);
+        assert_eq!(status["ram_total"], latest.memory_total_bytes);
+        assert_eq!(status["swap"], latest.swap_used_bytes);
+        assert_eq!(status["swap_total"], latest.swap_total_bytes);
+        assert_eq!(status["disk"], latest.disk_used_bytes);
+        assert_eq!(status["disk_total"], latest.disk_total_bytes);
+        for key in ["client", "collected_time", "clock_skew_ms"] {
+            assert!(status.get(key).is_none(), "unexpected compact field {key}");
+        }
+    };
+    check(&storage);
+    storage.flush_monitoring(now, true).unwrap();
+    drop(storage);
+    let reopened = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    check(&reopened);
+}
+
+#[test]
 fn dashboard_status_and_extensions_survive_minute_only_restart() {
     let (directory, storage, node) = fixture();
     let now = minute() + 1000;

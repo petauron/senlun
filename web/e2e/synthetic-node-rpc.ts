@@ -10,10 +10,11 @@ interface RpcRequest {
 export function createSyntheticNodeRpc(
   overrides: (Partial<WireClient> & { uuid: string })[],
   prepareTemplate?: (client: WireClient) => void,
+  projectStatus?: (uuid: string, status: NodeStatus, latest: boolean) => NodeStatus,
 ) {
   let templateUuid: string | undefined
 
-  function projectStatuses(original: Record<string, NodeStatus>, uuid?: string) {
+  function projectStatuses(original: Record<string, NodeStatus>, uuid?: string, latest = false) {
     const source = templateUuid
       ? original[templateUuid]
       : Object.values(original)[0]
@@ -23,9 +24,10 @@ export function createSyntheticNodeRpc(
     if (source) {
       for (const node of overrides) {
         if (!uuid || uuid === node.uuid) {
-          statuses[node.uuid] = source.client
+          const status = source.client
             ? { ...source, client: node.uuid }
             : source
+          statuses[node.uuid] = projectStatus?.(node.uuid, status, latest) ?? status
         }
       }
     }
@@ -62,7 +64,7 @@ export function createSyntheticNodeRpc(
         await route.fulfill({ response })
         return
       }
-      const statuses = projectStatuses(payload.result, uuid)
+      const statuses = projectStatuses(payload.result, uuid, true)
       const result = uuid
         ? statuses[uuid] ?? null
         : statuses

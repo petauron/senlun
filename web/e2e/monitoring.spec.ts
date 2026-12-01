@@ -172,6 +172,178 @@ test('Emerald maps mode renders the bundled world map with node counts', async (
   expect(asset.ok()).toBe(true)
 })
 
+test('home rates, capacity, provider usage and peer availability follow the same fast poll', async ({ page }) => {
+  const source = '00000000-0000-4000-8000-000000000401'
+  const neighbor = '00000000-0000-4000-8000-000000000402'
+  const peer = '00000000-0000-4000-8000-000000000403'
+  const now = Date.now()
+  let frame = 0
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: source,
+      name: 'frame-source',
+      region: 'SG',
+      group: 'Frame',
+      peer_latency: {
+        node_id: peer,
+        name: 'frame-peer',
+        kind: 'tcp',
+        family: 4,
+        status: 'ready',
+        latency_ms: 17,
+        expires_at_unix_ms: now + 600_000,
+      },
+      external_traffic: {
+        name: 'Provider A',
+        status: 'ok',
+        last_success_unix_ms: now,
+        snapshot: {
+          used_bytes: 2,
+          limit_bytes: 16,
+          up_bytes: 1,
+          down_bytes: 1,
+          fetched_at_unix_ms: now,
+          reset_at: null,
+        },
+      },
+    },
+    {
+      uuid: neighbor,
+      name: 'frame-neighbor',
+      region: 'SG',
+      group: 'Frame',
+    },
+    {
+      uuid: peer,
+      name: 'frame-peer',
+      region: 'JP',
+      group: 'Other',
+    },
+  ], undefined, (uuid, status, latest) => {
+    const version = latest ? frame : 0
+    if (uuid === peer)
+      return { ...status, online: version === 0 }
+    if (uuid === neighbor) {
+      return {
+        ...status,
+        online: true,
+        net_out: 30,
+        net_in: 40,
+      }
+    }
+    const used = version ? 12 : 8
+    return {
+      ...status,
+      online: true,
+      net_out: 10 + version * 40,
+      net_in: 20 + version * 40,
+      ram: version ? 96 : 32,
+      ram_total: version ? 256 : 128,
+      swap: 0,
+      swap_total: version ? 0 : 16,
+      disk: version ? 16 : 64,
+      disk_total: version ? 128 : 256,
+      selected_traffic: {
+        source: 'provider',
+        status: version === 2
+          ? 'disabled'
+          : 'ready',
+        used_bytes: used,
+        limit_bytes: 32,
+        up_bytes: null,
+        down_bytes: null,
+        percentage: version === 2
+          ? null
+          : used / 32 * 100,
+        last_success_unix_ms: now,
+        reset_at: null,
+      },
+    }
+  })
+  await page.clock.install()
+  await page.addInitScript(() => localStorage.setItem('nodeSelectedGroup', 'Frame'))
+  await page.route('**/api/public', async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.data.theme_settings = { ...payload.data.theme_settings, earthViewMode: 'maps', dataUpdateInterval: 3 }
+    await route.fulfill({ response, json: payload })
+  })
+  await page.route('**/api/rpc2', route => serveNodes(route, route.request().postDataJSON()))
+  await login(page)
+  if (await page.evaluate(() => innerWidth <= 640))
+    await page.getByRole('button', { name: /地区流量/ }).click()
+
+  const region = page.getByTestId('earth-map').locator('button[data-code="SG"]')
+  await region.click()
+  await region.focus()
+  const link = page.getByRole('link', { name: '查看 frame-source 节点详情' })
+  const card = page.getByTestId('node-card').filter({ has: link })
+  const usage = card.getByRole('group', { name: /^服务商流量，/ })
+  const provider = card.getByRole('group', { name: '服务商记录流量' })
+  await expect(usage).toContainText('8 B / 32B')
+  await expect(provider).toContainText('8 B / 32B')
+  await expect(card).toContainText('32 B / 128 B')
+  await expect(card).toContainText('17 ms')
+  await expect(page.getByRole('link', { name: '查看 frame-peer 节点详情' })).toHaveCount(0)
+
+  // Capture the other readouts on the first animation frame with the new headline.
+  async function readFrame(up: number, down: number) {
+    const handle = await page.waitForFunction((expected) => {
+      const headline = document.querySelector('.headline > div:last-child strong')
+      if (headline?.textContent?.replace(/\s/g, '') !== expected)
+        return null
+      const button = document.querySelector('button[data-code="SG"]')
+      const rows = document.querySelectorAll<HTMLTableRowElement>('[aria-label="地区节点速率"] tbody tr')
+      return {
+        up: button?.querySelector('.up')?.textContent,
+        down: button?.querySelector('.down')?.textContent,
+        expanded: button?.getAttribute('aria-expanded'),
+        focused: document.activeElement === button,
+        rows: Array.from(rows, row => Array.from(row.cells, cell => cell.textContent?.trim())),
+      }
+    }, `↑${up}↓${down}B/s`)
+    return handle.jsonValue()
+  }
+
+  expect(await readFrame(40, 60)).toMatchObject({
+    rows: [
+      ['frame-neighbor', '30 B/s', '40 B/s'],
+      ['frame-source', '10 B/s', '20 B/s'],
+    ],
+  })
+  for (const version of [1, 2]) {
+    frame = version
+    const up = 10 + version * 40
+    const down = 20 + version * 40
+    const [visible] = await Promise.all([
+      readFrame(up + 30, down + 40),
+      page.clock.fastForward(3000),
+    ])
+    expect(visible).toEqual({
+      up: `${up + 30} B/s`,
+      down: `${down + 40} B/s`,
+      expanded: 'true',
+      focused: true,
+      rows: [
+        ['frame-source', `${up} B/s`, `${down} B/s`],
+        ['frame-neighbor', '30 B/s', '40 B/s'],
+      ],
+    })
+    await expect(card).toContainText('96 B / 256 B')
+    await expect(card).toContainText('16 B / 128 B')
+    await expect(card).toContainText('暂无有效结果')
+    await expect(card.getByText('17 ms', { exact: true })).toHaveCount(0)
+    if (version === 1) {
+      await expect(usage).toContainText('12 B / 32B')
+      await expect(provider).toContainText('12 B / 32B')
+    }
+    else {
+      await expect(card.getByRole('status').filter({ hasText: '服务商同步已停用' })).toBeVisible()
+      await expect(provider).toHaveCount(0)
+    }
+  }
+})
+
 test('the retired network quality URL redirects to the dashboard', async ({ page }) => {
   await login(page)
   await page.goto('/network-quality')
