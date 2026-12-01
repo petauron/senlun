@@ -4,6 +4,13 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.9.0](https://github.com/petauron/senlun/compare/v0.8.4...v0.9.0) (2026-12-01)
+
+
+### Features
+
+* **service:** compact persisted monitoring history into resolution tiers ([#406](https://github.com/petauron/senlun/issues/406)) ([0ad1ba2](https://github.com/petauron/senlun/commit/0ad1ba23d67a8b422d3bd04edc47d21ae151daac)), closes [#405](https://github.com/petauron/senlun/issues/405)
+
 ## [0.8.4](https://github.com/petauron/senlun/compare/v0.8.3...v0.8.4) (2026-12-01)
 
 
