@@ -719,6 +719,7 @@ fn hidden_metadata_applies_to_all_public_read_models() {
                 90,
                 100,
                 &crate::control::DashboardProbeConfig::default(),
+                None,
                 DashboardView::Full,
             )
             .unwrap()
@@ -1620,7 +1621,7 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
     seed_collector_checks(&storage, &first.node_id, &second.node_id);
     let config = crate::control::DashboardProbeConfig::default();
     let projection = storage
-        .emerald_dashboard(60, 100, &config, DashboardView::Full)
+        .emerald_dashboard(60, 100, &config, None, DashboardView::Full)
         .unwrap();
     assert_eq!(projection.clients.len(), 2);
     assert!(!projection.clients.contains_key(&hidden.node_id));

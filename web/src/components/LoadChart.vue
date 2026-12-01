@@ -242,7 +242,7 @@ async function fetchData(polling = false) {
 
   const realtime = isRealtime.value
   const hours = selectedHours.value || 4
-  const scopeKey = `${uuid}:${selectedView.value}`
+  const scopeKey = currentScopeKey.value
   if (polling && activeRequest && activeScopeKey === scopeKey)
     return
 
@@ -275,9 +275,11 @@ async function fetchData(polling = false) {
     error.value = err instanceof Error
       ? err.message
       : '获取数据失败'
-    remoteData.value = []
-    coverage.value = null
-    loadedScopeKey.value = null
+    if (loadedScopeKey.value !== scopeKey || realtime) {
+      remoteData.value = []
+      coverage.value = null
+      loadedScopeKey.value = null
+    }
   }
   finally {
     if (generation === requestGeneration) {
@@ -364,7 +366,7 @@ const tableRows = computed(() => remoteData.value.slice(-100))
 const statusDisplay = computed(() => getLoadChartStatusDisplay({
   isRealtime: isRealtime.value,
   loading: loading.value,
-  error: error.value,
+  error: remoteData.value.length ? null : error.value,
   hasRecords: remoteData.value.length > 0,
   coverage: coverage.value,
   coverageMatchesSelection: coverageMatchesSelection.value,
@@ -975,9 +977,11 @@ watch([
     pauseRealtimeUpdate()
 
   if (state === 'visible') {
-    void fetchData()
+    if (isRealtime.value || !coverageMatchesSelection.value || !remoteData.value.length)
+      void fetchData()
   }
   else {
+    loading.value = false
     activeRequest?.abort()
     requestGeneration++
     activeRequest = null
@@ -1059,12 +1063,12 @@ onBeforeUnmount(() => {
       <div v-if="error" class="text-red-500 py-8 text-center">
         {{ error }}
       </div>
-      <div v-else-if="remoteData.length === 0 && !loading" class="py-8">
+      <div v-if="!error && remoteData.length === 0 && !loading" class="py-8">
         <Empty description="暂无负载数据" />
       </div>
 
       <!-- 图表网格 -->
-      <div v-else class="gap-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
+      <div v-else-if="remoteData.length || loading" class="gap-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
         <!-- CPU 卡片 -->
         <CardX
           size="small"

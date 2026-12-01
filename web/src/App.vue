@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { START_LOCATION, useRoute, useRouter } from 'vue-router'
 import { Toaster } from '@/components/ui/sonner'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -29,15 +29,11 @@ function onAuthRequired(): void {
   }
 }
 
-onMounted(async () => {
-  window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
-  await router.isReady()
-  await syncDashboardRoute(route.name, undefined, route.params.id)
-})
-watch([
-  () => route.name,
-  () => route.params.id,
-], ([name, id], [previous]) => void syncDashboardRoute(name, previous, id))
+onMounted(() => window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired))
+watch(router.currentRoute, (current) => {
+  if (current !== START_LOCATION)
+    void syncDashboardRoute(current.name, current.params.id)
+}, { immediate: true })
 
 onUnmounted(() => {
   window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)

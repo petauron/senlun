@@ -1004,7 +1004,7 @@ fn dashboard_status_and_extensions_survive_minute_only_restart() {
         .unwrap();
     let config = crate::control::DashboardProbeConfig::default();
     let before = storage
-        .emerald_dashboard(90, 100, &config, DashboardView::Full)
+        .emerald_dashboard(90, 100, &config, None, DashboardView::Full)
         .unwrap()
         .dashboard();
     storage.flush_monitoring(now, true).unwrap();

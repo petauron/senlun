@@ -93,6 +93,26 @@ const currentSectionDraft = computed(() => {
   return registered
 })
 
+// Either request may finish first on a direct visit to the management page.
+watch([
+  () => state.value?.settings,
+  () => Boolean(app.publicSettings),
+], ([admin]) => {
+  if (admin && app.publicSettings) {
+    app.publicSettings = {
+      ...app.publicSettings,
+      sitename: admin.site_name,
+      private_site: admin.private_site,
+      theme_settings: {
+        ...app.publicSettings.theme_settings,
+        dataUpdateInterval: admin.agent_interval_seconds,
+        dailyExchangeRates: admin.daily_exchange_rates,
+        earthViewMode: normalizeSiteSettings(admin).earth_view_mode,
+      },
+    }
+  }
+})
+
 const stateRefresher = createSerializedRefresh<void, { forceResetSite: boolean, surfaceLoadError: boolean }>(
   async (options, isLatest) => {
     if (disposed)
@@ -114,19 +134,6 @@ const stateRefresher = createSerializedRefresh<void, { forceResetSite: boolean, 
         }
         else if (!isSiteSettingsDirty(settings.value, normalized)) {
           savedSettings.value = { ...normalized }
-        }
-        if (app.publicSettings) {
-          app.publicSettings = {
-            ...app.publicSettings,
-            sitename: response.settings.site_name,
-            private_site: response.settings.private_site,
-            theme_settings: {
-              ...app.publicSettings.theme_settings,
-              dataUpdateInterval: response.settings.agent_interval_seconds,
-              dailyExchangeRates: response.settings.daily_exchange_rates,
-              earthViewMode: normalized.earth_view_mode,
-            },
-          }
         }
         await nextTick()
       }

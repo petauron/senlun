@@ -33,6 +33,44 @@ test('private monitoring, setup lockout, administrator CSRF, and logout enforce 
   await expect(page.getByText('e2e-node', { exact: true })).toHaveCount(0)
 })
 
+test('direct admin navigation keeps its settings when public settings arrive late', async ({ page }) => {
+  const monitoring: string[] = []
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/rpc2'))
+      monitoring.push(request.postDataJSON()?.method)
+  })
+  const siteName = 'Admin snapshot'
+  await page.route('**/api/admin/state', async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.settings.site_name = siteName
+    await route.fulfill({ response, json: payload })
+  })
+  let releasePublic: (() => void) | undefined
+  await page.route('**/api/public', async (route) => {
+    const response = await route.fetch()
+    const payload = await response.json()
+    payload.data.sitename = 'Superseded public name'
+    await new Promise<void>((resolve) => {
+      releasePublic = resolve
+    })
+    await route.fulfill({ response, json: payload })
+  })
+  try {
+    await login(page, '/admin?section=site')
+    await expect(page.getByRole('button', { name: '保存设置' })).toBeVisible()
+    await expect.poll(() => Boolean(releasePublic)).toBe(true)
+    const loaded = page.waitForResponse(response => response.url().endsWith('/api/public'))
+    releasePublic?.()
+    await loaded
+    await expect(page.getByRole('banner').getByRole('link', { name: `返回 ${siteName} 首页` })).toBeVisible()
+    expect(monitoring).toEqual([])
+  }
+  finally {
+    releasePublic?.()
+  }
+})
+
 test('public mode still hides hidden nodes and never exposes administrator writes', async ({ page, request }) => {
   await login(page, '/admin?section=site')
   const id = await waitForNode(page.request)

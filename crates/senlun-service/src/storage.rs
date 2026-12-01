@@ -716,9 +716,10 @@ impl Storage {
         offline_after_seconds: u64,
         max_nodes: u32,
         config: &crate::control::DashboardProbeConfig,
+        ids: Option<&[String]>,
         view: DashboardView,
     ) -> Result<ClientProjection, StorageError> {
-        self.client_projection(offline_after_seconds, max_nodes, config, None, Some(view))
+        self.client_projection(offline_after_seconds, max_nodes, config, ids, Some(view))
     }
 
     pub(crate) fn emerald_clients(
@@ -1914,6 +1915,7 @@ mod tests {
                     90,
                     10,
                     &crate::control::DashboardProbeConfig::default(),
+                    None,
                     DashboardView::Full,
                 )
                 .unwrap()

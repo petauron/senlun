@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Empty } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
+import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
@@ -56,8 +57,8 @@ const groups = computed(() => [
   ...nodesStore.groups.map(group => ({ tab: group, name: group })),
 ])
 
-watch(groups, (items) => {
-  if (nodesStore.nodes.length && !items.some(item => item.name === appStore.nodeSelectedGroup))
+watch(() => nodesStore.homeNodeIds, () => {
+  if (nodesStore.dashboardReady && !groups.value.some(item => item.name === appStore.nodeSelectedGroup))
     appStore.nodeSelectedGroup = 'all'
 }, { immediate: true })
 
@@ -87,11 +88,12 @@ function isNodeMatchSearch(node: typeof nodesStore.nodes[number], search: string
 }
 
 const groupNodeList = computed(() => {
-  return nodesStore.nodes.filter(matchesSelection)
+  return nodesStore.homeNodes.filter(matchesSelection)
 })
 
 const sampledGroupNodeList = computed(() => {
-  return nodesStore.earthNodes.filter(matchesSelection)
+  const members = new Set(nodesStore.homeNodeIds)
+  return nodesStore.earthNodes.filter(node => members.has(node.uuid) && matchesSelection(node))
 })
 
 const nodeList = computed(() => {
@@ -143,14 +145,15 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
       </Alert>
     </div>
 
+    <Spinner v-if="!nodesStore.dashboardReady" class="min-h-32" description="正在加载节点列表" role="status" />
     <NodeGeneralCards
-      v-if="appStore.earthViewMode !== 'hide'"
+      v-else-if="appStore.earthViewMode !== 'hide'"
       :nodes="groupNodeList"
       :globe-nodes="sampledGroupNodeList"
       :transition-key="appStore.nodeSelectedGroup"
     />
 
-    <div class="node-info p-4 pt-0 flex flex-col gap-4 relative z-1 md:pointer-events-none" :class="appStore.earthViewMode === 'hide' && 'pt-4'">
+    <div v-if="nodesStore.dashboardReady" class="node-info p-4 pt-0 flex flex-col gap-4 relative z-1 md:pointer-events-none" :class="appStore.earthViewMode === 'hide' && 'pt-4'">
       <div class="nodes">
         <Tabs v-model="appStore.nodeSelectedGroup" class="w-full flex-col gap-4">
           <div class="flex gap-2 items-start flex-nowrap">

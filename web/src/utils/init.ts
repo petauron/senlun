@@ -1,5 +1,5 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
-import type { DashboardResponse, KomariRpc } from '@/utils/rpc'
+import type { DashboardResponse } from '@/utils/rpc'
 import { watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -7,53 +7,73 @@ import { useNodesStore } from '@/stores/nodes'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { getSharedRpc, RpcError } from '@/utils/rpc'
 
-const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+export const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+type DashboardTarget = { kind: 'home' } | { kind: 'detail', uuid: string } | { kind: 'paused' }
 
 class InitManager {
-  private readonly rpc: KomariRpc
-  private readonly appStore: ReturnType<typeof useAppStore>
-  private readonly nodesStore: ReturnType<typeof useNodesStore>
+  private readonly rpc = getSharedRpc()
+  private readonly appStore = useAppStore()
+  private readonly nodesStore = useNodesStore()
+  private target: DashboardTarget = { kind: 'paused' }
   private pollTimer: ReturnType<typeof setTimeout> | null = null
-  private isPolling = false
-  private isInitialized = false
+  private controller: AbortController | null = null
+  private inFlight: Promise<void> | null = null
+  private requestVersion = 0
   private isDestroyed = false
-  private fullRefreshPending = false
-  private refreshAfterPoll = false
-  private targetUuid: string | null = null
+  private fullRefreshPending = true
+  private detailHasSample = false
   private lastSnapshotAt = 0
   private lastDashboardStatusKeys = new Set<string>()
-  private authEpoch = 0
   private readonly stopAuthWatch: () => void
 
   private readonly onVisibilityChange = (): void => {
+    this.invalidate()
     if (document.visibilityState === 'visible')
-      this.requestFullRefresh()
-    else
-      this.stopPolling()
+      void this.poll()
   }
 
   constructor() {
-    this.rpc = getSharedRpc()
-    this.appStore = useAppStore()
-    this.nodesStore = useNodesStore()
     const auth = useAuthStore()
     this.stopAuthWatch = watch([
       () => auth.loggedIn,
       () => auth.epoch,
     ], () => {
-      if (this.isDestroyed)
-        return
-      this.authEpoch += 1
+      this.invalidate()
       this.nodesStore.clearNodes()
       this.lastDashboardStatusKeys.clear()
-      this.fullRefreshPending = true
-      this.stopPolling()
-      if (this.isPolling)
-        this.refreshAfterPoll = true
-      else if (document.visibilityState === 'visible')
+      this.markDetailLoading()
+      // Allow synchronous auth changes and logout teardown to settle together.
+      if (document.visibilityState === 'visible')
         this.schedulePoll(0)
     }, { flush: 'sync' })
     document.addEventListener('visibilitychange', this.onVisibilityChange)
+  }
+
+  private invalidate(): void {
+    this.requestVersion++
+    this.stopPolling()
+    this.controller?.abort()
+    this.controller = null
+    this.inFlight = null
+    this.fullRefreshPending = true
+    this.detailHasSample = false
+  }
+
+  private isCurrent(version: number): boolean {
+    return version === this.requestVersion && !this.isDestroyed
+  }
+
+  private markDetailLoading(): void {
+    if (this.target.kind === 'detail') {
+      const uuid = this.target.uuid
+      this.nodesStore.setDetailState({
+        uuid,
+        status: this.nodesStore.nodesByUuid.has(uuid)
+          ? 'ready'
+          : 'loading',
+      })
+    }
   }
 
   private getPollInterval(): number {
@@ -63,145 +83,158 @@ class InitManager {
       : 3000
   }
 
-  async init(): Promise<void> {
-    if (this.isInitialized)
-      return
-    await this.poll()
-  }
-
-  async syncTarget(uuid: string | null, force: boolean): Promise<void> {
-    if (this.targetUuid === uuid && !force) {
-      await this.init()
-      return
+  async syncTarget(target: DashboardTarget): Promise<void> {
+    const changedNode = target.kind === 'detail' && this.target.kind === 'detail' && target.uuid !== this.target.uuid
+    if (target.kind !== this.target.kind || changedNode) {
+      this.invalidate()
+      this.target = target
+      this.nodesStore.setDetailState(null)
+      this.markDetailLoading()
+      this.appStore.connectionError = false
     }
-    this.targetUuid = uuid
-    await this.requestFullRefresh()
+    if (target.kind !== 'home')
+      this.appStore.loading = false
+    if (this.pollTimer === null && this.fullRefreshPending)
+      await this.poll()
+    else
+      await this.inFlight
   }
 
   async requestFullRefresh(): Promise<void> {
     if (this.isDestroyed)
       return
-    this.fullRefreshPending = true
     this.stopPolling()
-    if (this.isPolling)
-      this.refreshAfterPoll = true
-    else
-      await this.poll()
+    if (!this.inFlight || !this.fullRefreshPending) {
+      this.fullRefreshPending = true
+      this.markDetailLoading()
+    }
+    await this.poll()
   }
 
-  private async poll(): Promise<void> {
-    if (this.isPolling || this.isDestroyed || document.visibilityState !== 'visible')
+  private poll(): Promise<void> {
+    if (this.isDestroyed || document.visibilityState !== 'visible')
+      return Promise.resolve()
+    if (this.inFlight)
+      return this.inFlight
+    const { target, requestVersion: version } = this
+    const controller = new AbortController()
+    this.controller = controller
+    this.inFlight = this.read(target, version, controller.signal).catch((error: unknown) => {
+      if (!this.isCurrent(version) || controller.signal.aborted)
+        return
+      if ((error instanceof RpcError && error.code === 401) || (error instanceof ApiError && error.statusCode === 401)) {
+        this.appStore.loading = false
+        destroyInitManager()
+        return
+      }
+      if (target.kind === 'detail' && !this.nodesStore.nodesByUuid.has(target.uuid))
+        this.nodesStore.setDetailState({ uuid: target.uuid, status: 'error' })
+      this.appStore.connectionError = true
+      const message = error instanceof Error
+        ? error.message
+        : String(error)
+      console.warn('[Senlun] Connection failed:', message)
+    }).finally(() => {
+      if (this.isCurrent(version)) {
+        this.inFlight = null
+        this.controller = null
+        this.appStore.loading = false
+        if (target.kind !== 'paused' && document.visibilityState === 'visible') {
+          const refreshNow = this.fullRefreshPending && !this.appStore.connectionError
+          const delay = refreshNow
+            ? 0
+            : this.getPollInterval()
+          this.schedulePoll(delay)
+        }
+      }
+    })
+    return this.inFlight
+  }
+
+  private async read(target: DashboardTarget, version: number, signal: AbortSignal): Promise<void> {
+    if (target.kind === 'paused') {
+      if (!this.appStore.publicSettings) {
+        const settings = await getSharedApi().getPublicSettings(signal)
+        if (!this.isCurrent(version))
+          return
+        this.appStore.publicSettings ??= settings
+      }
+      this.fullRefreshPending = false
+      this.appStore.connectionError = false
       return
-    this.isPolling = true
-    const epoch = this.authEpoch
-    const uuid = this.targetUuid
-    const stale = () => this.isDestroyed || epoch !== this.authEpoch || uuid !== this.targetUuid
-    const full = !this.isInitialized || this.fullRefreshPending
-      || Date.now() - this.lastSnapshotAt >= Math.max(30_000, this.getPollInterval())
-    this.fullRefreshPending = false
-    this.refreshAfterPoll = false
-    try {
-      if (full) {
-        // Join even failed requests before retrying so pending reads stay bounded.
-        const [settings, snapshot] = await Promise.allSettled([
-          this.isInitialized
-            ? undefined
-            : getSharedApi().getPublicSettings(),
-          uuid
-            ? this.readNode(uuid)
-            : this.rpc.getDashboard(),
-        ])
-        if (stale())
-          return
-        if (settings.status === 'rejected')
-          throw settings.reason
-        if (snapshot.status === 'rejected')
-          throw snapshot.reason
-        if (settings.value)
-          this.appStore.publicSettings = settings.value
-        if ('client' in snapshot.value) {
-          const { client, status } = snapshot.value
-          const visibleClient = client?.hidden && !useAuthStore().loggedIn
-            ? null
-            : client
-          this.nodesStore.upsertNode(snapshot.value.uuid, visibleClient, status)
-        }
-        else {
-          this.applyDashboard(snapshot.value)
-        }
-        this.lastSnapshotAt = Date.now()
-        this.isInitialized = true
-      }
-      else if (uuid) {
-        const status = await this.rpc.getNodesLatestStatus({ uuid })
-        if (stale())
-          return
-        if (status)
-          this.nodesStore.updateNodeStatuses({ [uuid]: status })
-      }
-      else {
-        const statuses = await this.rpc.getNodesLatestStatus()
-        if (stale())
+    }
+
+    const due = Date.now() - this.lastSnapshotAt >= Math.max(30_000, this.getPollInterval())
+    if (!this.fullRefreshPending && !due) {
+      if (target.kind === 'home') {
+        const statuses = await this.rpc.getNodesLatestStatus(undefined, signal)
+        if (!this.isCurrent(version))
           return
         this.nodesStore.updateNodeStatuses(statuses)
         const keys = Object.keys(statuses)
         if (keys.length !== this.lastDashboardStatusKeys.size || keys.some(key => !this.lastDashboardStatusKeys.has(key)))
-          this.requestFullRefresh()
+          this.fullRefreshPending = true
       }
-      this.appStore.connectionError = false
-    }
-    catch (error) {
-      if (stale())
-        return
-      if (full)
-        this.fullRefreshPending = true
-      if ((error instanceof RpcError && error.code === 401) || (error instanceof ApiError && error.statusCode === 401)) {
-        this.destroy()
-        this.appStore.loading = false
-        return
-      }
-      const message = error instanceof RpcError
-        ? error.message
-        : String(error)
-      console.warn('[Senlun] Connection failed; retrying:', message)
-      this.appStore.connectionError = true
-    }
-    finally {
-      this.isPolling = false
-      if (!this.isDestroyed) {
-        this.appStore.loading = false
-        this.stopPolling()
-        if (document.visibilityState === 'visible') {
-          if (epoch !== this.authEpoch) {
-            // Logout teardown can still be queued behind this response's microtask.
-            this.schedulePoll(0)
-          }
-          else if (this.refreshAfterPoll) {
-            void this.poll()
-          }
-          else {
-            this.schedulePoll(this.getPollInterval())
-          }
+      else if (this.detailHasSample) {
+        const { uuid } = target
+        const status = await this.rpc.getNodesLatestStatus({ uuid }, signal)
+        if (!this.isCurrent(version))
+          return
+        if (status) {
+          this.nodesStore.updateNodeStatuses({ [uuid]: status })
+        }
+        else {
+          this.nodesStore.clearNodeStatus(uuid)
+          this.detailHasSample = false
         }
       }
     }
+    if (this.fullRefreshPending || due || (target.kind === 'detail' && !this.detailHasSample)) {
+      this.fullRefreshPending = true
+      const params = target.kind === 'detail'
+        ? { uuid: target.uuid }
+        : undefined
+      const [settings, snapshot] = await Promise.allSettled([
+        this.appStore.publicSettings
+          ? undefined
+          : getSharedApi().getPublicSettings(signal),
+        this.rpc.getDashboard(params, signal),
+      ])
+      if (!this.isCurrent(version))
+        return
+      if (settings.status === 'rejected')
+        throw settings.reason
+      if (settings.value)
+        this.appStore.publicSettings ??= settings.value
+      if (snapshot.status === 'rejected')
+        throw snapshot.reason
+      this.applyDashboard(target, snapshot.value)
+      this.lastSnapshotAt = Date.now()
+      this.fullRefreshPending = false
+    }
+    this.appStore.connectionError = false
   }
 
-  private async readNode(uuid: string) {
-    const [client, status] = await Promise.allSettled([
-      this.rpc.getNodes({ uuid }),
-      this.rpc.getNodesLatestStatus({ uuid }),
-    ])
-    if (client.status === 'rejected')
-      throw client.reason
-    if (status.status === 'rejected')
-      throw status.reason
-    return { uuid, client: client.value, status: status.value }
-  }
-
-  private applyDashboard(dashboard: DashboardResponse): void {
-    // The Service enforces visibility; also discard hidden data from guest UI state.
-    const clients = useAuthStore().loggedIn
+  private applyDashboard(target: Exclude<DashboardTarget, { kind: 'paused' }>, dashboard: DashboardResponse): void {
+    const loggedIn = useAuthStore().loggedIn
+    if (target.kind === 'detail') {
+      const { uuid } = target
+      const client = dashboard.clients[uuid]
+      const visible = client && (loggedIn || !client.hidden)
+        ? client
+        : null
+      const status = visible
+        ? dashboard.statuses[uuid] ?? null
+        : null
+      this.nodesStore.upsertNode(uuid, visible, status)
+      this.detailHasSample = Boolean(status)
+      this.nodesStore.setDetailState({
+        uuid,
+        status: visible ? 'ready' : 'missing',
+      })
+      return
+    }
+    const clients = loggedIn
       ? dashboard.clients
       : Object.fromEntries(Object.entries(dashboard.clients).filter(([, client]) => !client.hidden))
     this.nodesStore.initNodes(clients, dashboard.statuses)
@@ -209,11 +242,14 @@ class InitManager {
   }
 
   private schedulePoll(delay: number): void {
-    this.pollTimer = setTimeout(() => void this.poll(), delay)
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null
+      void this.poll()
+    }, delay)
   }
 
-  stopPolling(): void {
-    if (this.pollTimer) {
+  private stopPolling(): void {
+    if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
@@ -221,21 +257,15 @@ class InitManager {
 
   destroy(): void {
     this.isDestroyed = true
+    this.invalidate()
     this.stopAuthWatch()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
-    this.stopPolling()
     this.rpc.close()
     this.nodesStore.clearNodes()
-    this.isInitialized = false
   }
 }
 
 let initManager: InitManager | null = null
-
-export async function initApp(): Promise<void> {
-  initManager ??= new InitManager()
-  await initManager.init()
-}
 
 export function getInitManager(): InitManager | null {
   return initManager
@@ -248,7 +278,6 @@ export function destroyInitManager(): void {
 
 export async function syncDashboardRoute(
   name: RouteLocationNormalizedLoaded['name'],
-  previous?: RouteLocationNormalizedLoaded['name'],
   id?: string | string[],
 ): Promise<void> {
   if (name === 'login') {
@@ -256,9 +285,23 @@ export async function syncDashboardRoute(
     useAppStore().loading = false
     return
   }
-  const uuid = name === 'instance-detail' && typeof id === 'string' && UUID_PATTERN.test(id)
-    ? id
-    : null
   initManager ??= new InitManager()
-  await initManager.syncTarget(uuid, previous === 'admin' && (name === 'home' || name === 'instance-detail'))
+  if (name === 'home') {
+    await initManager.syncTarget({ kind: 'home' })
+  }
+  else if (name === 'instance-detail' && typeof id === 'string' && UUID_PATTERN.test(id)) {
+    await initManager.syncTarget({ kind: 'detail', uuid: id })
+  }
+  else {
+    const settings = initManager.syncTarget({ kind: 'paused' })
+    const uuid = String(id ?? '')
+    useNodesStore().setDetailState(name === 'instance-detail'
+      ? { uuid, status: 'missing' }
+      : null)
+    await settings
+  }
+}
+
+export function initApp(): Promise<void> {
+  return syncDashboardRoute('home')
 }

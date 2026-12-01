@@ -2,7 +2,7 @@
 import type { NodeData } from '@/stores/nodes'
 import type { CurrencyCode } from '@/utils/financeHelper'
 import { useMediaQuery, useNow } from '@vueuse/core'
-import { computed, nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId } from 'vue'
 
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import SelectControl from '@/components/ui/SelectControl.vue'
@@ -61,21 +61,21 @@ function closeFinanceCard(): void {
   document.getElementById(`${financeId}-trigger`)?.focus()
 }
 
-const financeCurrency = ref<CurrencyCode>(getStoredFinanceCurrency())
-watch(financeCurrency, setStoredFinanceCurrency)
+const savedFinanceCurrency = ref<CurrencyCode>(getStoredFinanceCurrency())
 const { rates, date: rateDate, live: dailyRates, loading, feedback, refresh } = useExchangeRates()
 const usedCurrencies = computed(() => {
   const used = new Set(props.nodes.filter(node => node.currency?.trim()).map(node => normalizeCurrency(node.currency)))
   return FINANCE_CURRENCIES.filter(code => used.has(code) && rates.value[code])
 })
-watch(
-  usedCurrencies,
-  (codes) => {
-    if (codes.length && !codes.includes(financeCurrency.value))
-      financeCurrency.value = codes[0] ?? 'CNY'
-  },
-  { immediate: true },
-)
+const financeCurrency = computed(() => usedCurrencies.value.includes(savedFinanceCurrency.value)
+  ? savedFinanceCurrency.value
+  : usedCurrencies.value[0] ?? savedFinanceCurrency.value)
+
+function selectFinanceCurrency(currency: CurrencyCode): void {
+  savedFinanceCurrency.value = currency
+  setStoredFinanceCurrency(currency)
+}
+
 const now = useNow({ interval: 60000 })
 const finance = computed(() => summarizeNodeValue(props.nodes, now.value.getTime(), rates.value))
 function formatValue(value: number) {
@@ -212,9 +212,10 @@ const financeDisclosure = computed(() =>
             </button>
           </div>
           <SelectControl
-            v-model="financeCurrency"
+            :model-value="financeCurrency"
             aria-label="切换金额显示币种"
             :options="usedCurrencies.map((code) => ({ value: code, label: code }))"
+            @update:model-value="selectFinanceCurrency"
           />
         </div>
         <small aria-live="polite">{{ feedback }}</small>

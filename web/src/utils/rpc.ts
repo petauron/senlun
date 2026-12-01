@@ -221,7 +221,7 @@ export interface DashboardResponse {
 
 type ProbeTuple = [latency: number | null, loss: number, samples: number]
 type WireProbe = Omit<NodeProbe, 'points'> & { points: (ProbeTuple | NodeProbe['points'][number])[] }
-type WireClient = Omit<Client, 'probes'> & { probes?: WireProbe[] }
+export type WireClient = Omit<Client, 'probes'> & { probes?: WireProbe[] }
 
 interface CompactDashboard {
   probe_window: { start: number, width: number }
@@ -229,7 +229,7 @@ interface CompactDashboard {
   statuses: Record<string, NodeStatus>
 }
 
-type WireDashboard = CompactDashboard | (DashboardResponse & { probe_window?: undefined })
+export type WireDashboard = CompactDashboard | (DashboardResponse & { probe_window?: undefined })
 
 export interface PublicInfo {
   allow_cors: boolean
@@ -300,7 +300,7 @@ export class RpcClient {
         signal: controller.signal,
       })
       if (!response.ok) {
-        if (response.status === 401)
+        if (response.status === 401 && !signal?.aborted)
           requireLogin(generation)
         throw new RpcError(response.status, `RPC request failed with HTTP ${response.status}`)
       }
@@ -365,8 +365,13 @@ export class KomariRpc {
     return this.client
   }
 
-  async getDashboard(): Promise<DashboardResponse> {
-    const result = await this.client.call<WireDashboard>('common:getDashboard', { view: 'emerald' })
+  async getDashboard(params?: { uuid?: string }, signal?: AbortSignal): Promise<DashboardResponse> {
+    const result = await this.client.call<WireDashboard>('common:getDashboard', {
+      ...(params?.uuid
+        ? { uuid: params.uuid }
+        : {}),
+      view: 'emerald',
+    }, signal)
     if (!result.probe_window)
       return result
 
@@ -385,7 +390,6 @@ export class KomariRpc {
             latency,
             loss,
             samples,
-            successful_samples: 0,
           }
         }),
       }))
@@ -394,14 +398,14 @@ export class KomariRpc {
     return { clients, statuses: result.statuses }
   }
 
-  getNodes(params: { uuid: string }): Promise<Client | null> {
-    return this.client.call('common:getNodes', params)
+  getNodes(params: { uuid: string }, signal?: AbortSignal): Promise<Client | null> {
+    return this.client.call('common:getNodes', params, signal)
   }
 
-  getNodesLatestStatus(): Promise<Record<string, NodeStatus>>
-  getNodesLatestStatus(params: { uuid: string }): Promise<NodeStatus | null>
-  getNodesLatestStatus(params?: { uuid: string }): Promise<Record<string, NodeStatus> | NodeStatus | null> {
-    return this.client.call('common:getNodesLatestStatus', { ...params, view: 'emerald' })
+  getNodesLatestStatus(params?: undefined, signal?: AbortSignal): Promise<Record<string, NodeStatus>>
+  getNodesLatestStatus(params: { uuid: string }, signal?: AbortSignal): Promise<NodeStatus | null>
+  getNodesLatestStatus(params?: { uuid: string }, signal?: AbortSignal): Promise<Record<string, NodeStatus> | NodeStatus | null> {
+    return this.client.call('common:getNodesLatestStatus', { ...params, view: 'emerald' }, signal)
   }
 
   getNodeRecentStatus(

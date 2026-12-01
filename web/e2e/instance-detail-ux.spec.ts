@@ -186,6 +186,7 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
 test('load chart shows response-driven coverage window and refresh status without stale leaks', async ({ page }) => {
   const windowStart = Date.UTC(2026, 4, 10, 8, 0, 0)
   const windowEnd = Date.UTC(2026, 4, 10, 12, 0, 0)
+  let fourHourRequests = 0
   let releaseFourHourResponse: (() => void) | undefined
 
   await page.route('**/api/rpc2', async (route) => {
@@ -226,6 +227,7 @@ test('load chart shows response-driven coverage window and refresh status withou
       const uuid = body.params?.uuid ?? 'e2e-node'
       const hours = body.params?.hours ?? 4
       if (hours === 4) {
+        fourHourRequests++
         await new Promise<void>((resolve) => {
           releaseFourHourResponse = resolve
         })
@@ -335,6 +337,23 @@ test('load chart shows response-driven coverage window and refresh status withou
   releaseFourHourResponse?.()
   await expect(modeBadge).toHaveText('历史快照')
   await expect(coverageText).toHaveText(`覆盖时段 ${expectedRange}`)
+
+  // A visibility round trip refreshes the detail snapshot, but retains this historical range.
+  const resumed = page.waitForResponse((response) => {
+    if (!response.url().endsWith('/api/rpc2'))
+      return false
+    const body = response.request().postDataJSON()
+    return body?.method === 'common:getDashboard' && Boolean(body.params?.uuid)
+  })
+  for (const visibility of ['hidden', 'visible']) {
+    await page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
+    }, visibility)
+  }
+  await resumed
+  await expect(coverageText).toHaveText(`覆盖时段 ${expectedRange}`)
+  expect(fourHourRequests).toBe(1)
 
   await rangeList.getByRole('tab', { name: '1 天', exact: true }).click()
   await expect(modeBadge).toHaveText('历史快照')
