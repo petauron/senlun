@@ -4,6 +4,16 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.8.4](https://github.com/petauron/senlun/compare/v0.8.3...v0.8.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* add single-node dashboard projection and harden route polling state ([#401](https://github.com/petauron/senlun/issues/401)) ([e9071c1](https://github.com/petauron/senlun/commit/e9071c171ace24514128abf1fc5c96f1549d1582))
+* harden dashboard fast-poll transitions, public settings refresh, and provider card semantics ([#403](https://github.com/petauron/senlun/issues/403)) ([a48315c](https://github.com/petauron/senlun/commit/a48315cb4eb1bfaf566b52233bd3cba146455693))
+* **service:** validate compact snapshots before queueing and omit stale dedup profile hashes ([#399](https://github.com/petauron/senlun/issues/399)) ([429d7af](https://github.com/petauron/senlun/commit/429d7af147fffb4ed67014891e8091fae1f1dbe3))
+* sync home region traffic, capacities, provider usage, and peer status on fast polls ([#402](https://github.com/petauron/senlun/issues/402)) ([a87cad6](https://github.com/petauron/senlun/commit/a87cad6a711e37e5f46341748abed46ec2a85b4b))
+
 ## [0.8.3](https://github.com/petauron/senlun/compare/v0.8.2...v0.8.3) (2026-11-30)
 
 
