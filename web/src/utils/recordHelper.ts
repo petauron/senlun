@@ -10,7 +10,9 @@ export function historyResolutionLabel(ms = 60_000): string {
     return '日'
   if (ms >= 3_600_000)
     return '小时'
-  return ms >= 300_000 ? '5 分钟' : '分钟'
+  return ms >= 300_000
+    ? '5 分钟'
+    : '分钟'
 }
 
 /** 负载记录格式 */

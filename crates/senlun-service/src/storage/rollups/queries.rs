@@ -265,8 +265,16 @@ fn history_series(
 ) -> HistorySeries {
     let records: Vec<_> = groups
         .into_values()
-        .map(|minute| {
+        .map(|mut minute| {
             let resolution = resolution.max(if minute.samples > 1 { width } else { 0 });
+            if view == HistoryView::Chart && coverage.source_resolution_ms.is_some() {
+                // A whole archive bucket can intersect the requested range even
+                // when its final sample falls outside the chart's time axis.
+                minute.last_received = minute.last_received.clamp(
+                    coverage.requested_start_unix_ms,
+                    coverage.requested_end_unix_ms,
+                );
+            }
             minute.into_record(resolution, view)
         })
         .collect();
@@ -778,7 +786,12 @@ pub(crate) fn probe_history(
     let chart: Vec<_> = chart
         .into_iter()
         .map(|((task, _), v)| {
-            json!({"task_id":task,"received_at_unix_ms":v.last,
+            let at = if history_resolution > MINUTE {
+                v.last.clamp(start, end)
+            } else {
+                v.last
+            };
+            json!({"task_id":task,"received_at_unix_ms":at,
         "latency_ms":v.average(),"failed_samples":v.samples-v.successful,"samples":v.samples})
         })
         .collect();

@@ -1059,7 +1059,9 @@ onBeforeUnmount(() => {
       >
         已将 {{ coverage.source_points.toLocaleString() }} 个采样点按完整时间范围聚合为
         {{ coverage.returned_points.toLocaleString() }} 个点
-        <span v-if="coverage.source_resolution_ms">，较早历史最粗按{{ historyResolutionLabel(coverage.source_resolution_ms) }}汇总</span>
+        <span v-if="coverage.source_resolution_ms">
+          ，较早历史最粗按{{ historyResolutionLabel(coverage.source_resolution_ms) }}汇总
+        </span>
       </p>
       <div v-if="error" class="text-red-500 py-8 text-center">
         {{ error }}

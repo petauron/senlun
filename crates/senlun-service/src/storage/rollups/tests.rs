@@ -906,17 +906,18 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
     let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
     {
         let db = storage.connection().unwrap();
-        let edge = history(
-            &db,
-            node,
-            base + 30 * MINUTE,
-            base + 31 * MINUTE,
-            1000,
-            HistoryView::Full,
-        )
-        .unwrap();
+        let start = base + 30 * MINUTE;
+        let end = start + MINUTE;
+        let edge = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
         assert_eq!(edge.coverage.source_points, 3);
         assert_eq!(edge.coverage.actual_end_unix_ms, Some(at[2]));
+        let chart = history(&db, node, start, end, 1000, HistoryView::Chart).unwrap();
+        assert_eq!(chart.records[0]["time"], format_timestamp(start));
+        assert_eq!(chart.coverage.actual_end_unix_ms, Some(at[2]));
+        let probes =
+            probe_history(&db, node, std::slice::from_ref(&task), start, end, true).unwrap();
+        assert_eq!(probes["chart"][0]["received_at_unix_ms"], start);
+        assert_eq!(probes["records"][0]["received_at_unix_ms"], at[2]);
         assert_eq!(
             latest_minutes(&db, &json!([node]).to_string()).unwrap()[0]
                 .0
