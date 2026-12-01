@@ -17,6 +17,8 @@ class InitManager {
   private readonly nodesStore = useNodesStore()
   private target: DashboardTarget = { kind: 'paused' }
   private pollTimer: ReturnType<typeof setTimeout> | null = null
+  private pollScheduledAt: number | null = null
+  private pollScheduledDelay: number | null = null
   private controller: AbortController | null = null
   private inFlight: Promise<void> | null = null
   private requestVersion = 0
@@ -196,10 +198,8 @@ class InitManager {
       return Promise.resolve()
     if (this.settingsInFlight)
       return this.settingsInFlight
-    if (this.settingsTimer !== null) {
-      clearTimeout(this.settingsTimer)
-      this.settingsTimer = null
-    }
+    if (this.settingsTimer !== null)
+      return Promise.resolve()
     const version = this.settingsVersion
     const controller = new AbortController()
     this.settingsController = controller
@@ -218,11 +218,13 @@ class InitManager {
     this.settingsInFlight = getSharedApi().getPublicSettings(controller.signal).then((settings) => {
       if (this.isDestroyed || version !== this.settingsVersion)
         return
+      const previousInterval = this.getPollInterval()
       this.appStore.publicSettings = settings
       this.settingsLoaded = true
       this.settingsFailed = false
       this.syncConnectionError()
       finish()
+      this.reschedulePollForIntervalChange(previousInterval, this.getPollInterval())
     }, (error: unknown) => {
       if (this.isDestroyed || version !== this.settingsVersion || controller.signal.aborted)
         return
@@ -333,9 +335,31 @@ class InitManager {
     this.lastDashboardStatusKeys = new Set(Object.keys(dashboard.statuses))
   }
 
+  private reschedulePollForIntervalChange(previousInterval: number, nextInterval: number): void {
+    if (
+      nextInterval === previousInterval
+      || this.pollTimer === null
+      || this.pollScheduledAt === null
+      || this.pollScheduledDelay === null
+      || this.pollScheduledDelay <= 0
+      || this.inFlight !== null
+      || this.target.kind === 'paused'
+      || document.visibilityState !== 'visible'
+    ) {
+      return
+    }
+    const elapsed = Math.max(0, Date.now() - this.pollScheduledAt)
+    this.schedulePoll(Math.max(0, nextInterval - elapsed))
+  }
+
   private schedulePoll(delay: number): void {
+    this.stopPolling()
+    this.pollScheduledAt = Date.now()
+    this.pollScheduledDelay = delay
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null
+      this.pollScheduledAt = null
+      this.pollScheduledDelay = null
       void this.poll()
     }, delay)
   }
@@ -345,6 +369,8 @@ class InitManager {
       clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
+    this.pollScheduledAt = null
+    this.pollScheduledDelay = null
   }
 
   destroy(): void {

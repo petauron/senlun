@@ -724,6 +724,9 @@ describe('dashboard polling', () => {
       .mockResolvedValueOnce({
         [firstId]: { online: true, cpu: 35 },
       })
+      .mockResolvedValueOnce({
+        [firstId]: { online: true, cpu: 45 },
+      })
     await initApp()
     await syncDashboardRoute('login')
     await syncDashboardRoute('home')
@@ -745,9 +748,98 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
 
     slowSettings.resolve(updated)
-    await vi.advanceTimersByTimeAsync(0)
+    await Promise.resolve()
     expect(mocks.app.publicSettings).toEqual(updated)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(45)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(3)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([200, 5000])('reschedules a pending long poll when delayed public settings shorten the interval after %ims', async (delayMs) => {
+    const previous = {
+      theme_settings: { dataUpdateInterval: 300 },
+    }
+    const faster = {
+      theme_settings: { dataUpdateInterval: 1 },
+    }
+    const slowSettings = deferred<object>()
+    mocks.getPublicSettings
+      .mockResolvedValueOnce(previous)
+      .mockReturnValueOnce(slowSettings.promise)
+    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
+    mocks.getNodesLatestStatus.mockResolvedValue({
+      [firstId]: { online: true, cpu: 42 },
+    })
+    await initApp()
+    await syncDashboardRoute('login')
+    await syncDashboardRoute('home')
+    expect(mocks.app.publicSettings).toEqual(previous)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(delayMs)
+    slowSettings.resolve(faster)
+    await Promise.resolve()
+    expect(mocks.app.publicSettings).toEqual(faster)
+
+    const remaining = Math.max(0, 1000 - delayMs)
+    if (remaining > 0) {
+      await vi.advanceTimersByTimeAsync(remaining - 1)
+      expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    else {
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(useNodesStore().homeNodesByUuid.get(firstId)?.cpu).toBe(42)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('respects the settings retry interval when persistent 503 retries run ahead of monitoring polls', async () => {
+    const firstDashboard = deferred<object>()
+    const recovered = {
+      theme_settings: { dataUpdateInterval: 3 },
+    }
+    mocks.getPublicSettings
+      .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
+      .mockRejectedValueOnce(new ApiError('settings still unavailable', 503))
+      .mockResolvedValueOnce(recovered)
+    mocks.getDashboard.mockReturnValueOnce(firstDashboard.promise)
+    mocks.getNodesLatestStatus.mockResolvedValue({
+      [firstId]: { online: true, cpu: 18 },
+    })
+    const boot = initApp()
+    await Promise.resolve()
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(50)
+    firstDashboard.resolve(snapshot(firstId))
+    await boot
+
+    await vi.advanceTimersByTimeAsync(2950)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(50)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(2949)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
+    expect(mocks.app.publicSettings).toEqual(recovered)
+    expect(mocks.app.connectionError).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(50)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
   })
 
   it('marks an invalid detail missing locally without a monitoring request', async () => {
