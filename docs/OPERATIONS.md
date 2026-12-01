@@ -183,6 +183,8 @@ To rotate an Agent credential without exposing it in a command-line argument:
 
 Rotation invalidates the previous token immediately. If a node is lost or compromised, use `senlun-service node revoke NODE_ID`; this retains its historical rows but excludes it from active views. `senlun-service node delete NODE_ID` permanently deletes the node and its snapshots. Review up to 1,000 local lifecycle events with `senlun-service audit 1000`. These commands must be run with the Service database environment and account.
 
+For a managed retirement, use `senlun-service enrollment retire ENROLLMENT_ID...` with the original, verified registration IDs. The Service requires all consumed IDs to identify one existing node. It revokes that node and expires all unused IDs in the same transaction, preserving metrics. The JSON receipt contains only the node ID and stored revocation time. Repeating the same operation returns the original revocation time. Missing, ambiguous or unconsumed-only evidence requires review.
+
 If initial enrollment succeeds but the Agent cannot save its credential (or the response is lost), stop the Agent and fix the state directory's ownership, mode, or disk capacity. The single-use enrollment token cannot be reused. When the original enrollment ID is retained, inspect its exact node association on the Service host:
 
 ```bash
