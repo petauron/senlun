@@ -167,7 +167,7 @@ impl AppState {
         })
     }
 
-    /// Removes expired history in bounded transactions until the current retention window is clean.
+    /// Prunes expired history and compacts older buckets in bounded transactions.
     ///
     /// # Errors
     ///
@@ -183,10 +183,24 @@ impl AppState {
                 .map_err(|error| error.message)?;
             total_removed = total_removed.saturating_add(removed);
             if removed < RETENTION_PRUNE_BATCH_SIZE {
-                return Ok(total_removed);
+                break;
             }
             tokio::task::yield_now().await;
         }
+        self.compact_retained_history().await?;
+        Ok(total_removed)
+    }
+
+    async fn compact_retained_history(&self) -> Result<(), String> {
+        let now = unix_time_ms().map_err(|error| error.to_string())?;
+        while self
+            .database(move |storage| storage.compact_history(now))
+            .await
+            .map_err(|error| error.message)?
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     /// Persists sealed minutes, or also the partial minute during clean shutdown.
@@ -2088,6 +2102,227 @@ mod tests {
     const FULL_PATH: &str = "/api/v1/agents/snapshots";
     const COMPACT_PATH: &str = "/api/v1/agents/snapshots/compact";
     const UNKNOWN_TOKEN: &str = "unregistered-agent-token";
+
+    #[tokio::test]
+    async fn startup_compaction_drains_history_while_agents_report() {
+        use std::io::Write;
+
+        let mut interleaved = false;
+        for node_count in [64, 128] {
+            let baseline = startup_snapshot_load(node_count, false).await;
+            let compacting = startup_snapshot_load(node_count, true).await;
+
+            // Keep the measurements visible in the existing CI job on success, too.
+            writeln!(
+                std::io::stderr(),
+                "{node_count} reporting nodes: compacted ACK p99={:?}, HTTP 503={}; \
+                 backlog ACK p99={:?}, HTTP 503={}, before compaction finished: \
+                 submitted={}, acknowledged={}",
+                baseline.ack_p99,
+                baseline.unavailable,
+                compacting.ack_p99,
+                compacting.unavailable,
+                compacting.overlapping,
+                compacting.acked_during_compaction,
+            )
+            .unwrap();
+            assert_eq!(baseline.unavailable, 0, "baseline rejected a report");
+            assert_eq!(compacting.unavailable, 0, "compaction rejected a report");
+            interleaved |= compacting.acked_during_compaction > 0;
+        }
+        assert!(interleaved, "no report was acknowledged during compaction");
+    }
+
+    struct StartupSnapshotLoad {
+        ack_p99: Option<Duration>,
+        unavailable: usize,
+        overlapping: usize,
+        acked_during_compaction: usize,
+    }
+
+    fn seed_startup_history(
+        state: &AppState,
+        node_count: u32,
+    ) -> (Vec<EnrollmentResponse>, u64, i64) {
+        use senlun_protocol::{ProbeBatch, ProbeKind, ProbeResult};
+
+        const MINUTE: u64 = 60_000;
+        const HISTORY_MINUTES: u64 = 60;
+        let now = unix_time_ms().unwrap();
+        let first_minute = now / (5 * MINUTE) * (5 * MINUTE) - 24 * 60 * MINUTE;
+        let enrollment = EnrollmentRequest {
+            protocol_version: PROTOCOL_VERSION,
+            node_name: "retention-load-test".into(),
+            agent_version: "test".into(),
+            region: "SG".into(),
+            group: "tests".into(),
+        };
+        let nodes: Vec<_> = (0..node_count)
+            .map(|_| {
+                let secret = state.storage.create_enrollment(600, now).unwrap();
+                state
+                    .storage
+                    .enroll(&enrollment, &hash_token(&secret.token), node_count, now)
+                    .unwrap()
+            })
+            .collect();
+        let mut probe = control::ProbeDefinition {
+            id: String::new(),
+            name: "retention load".into(),
+            weight: 0,
+            kind: ProbeKind::Tcp,
+            target: "192.0.2.1:443".into(),
+            interval_seconds: 60,
+            timeout_seconds: 1,
+            enabled: true,
+            node_ids: Vec::new(),
+        };
+        state.storage.save_probe(&mut probe).unwrap();
+        let mut db = state.storage.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        let mut cached_tasks = None;
+        for node in &nodes {
+            for minute in 0..HISTORY_MINUTES {
+                let at = first_minute + minute * MINUTE + 1_000;
+                let host = crate::control_tests::sample(at, minute, minute * 2);
+                Storage::ingest_snapshot_with_options(&tx, node.node_id.clone(), &host, at, None)
+                    .unwrap();
+                let probe_batch = ProbeBatch {
+                    schema_version: 1,
+                    results: vec![ProbeResult {
+                        task_id: probe.id.clone(),
+                        sample_id: Uuid::new_v4().to_string(),
+                        collected_at_unix_ms: at,
+                        latency_ms: Some(50.0),
+                        success: true,
+                        error: None,
+                    }],
+                };
+                Storage::ingest_probes_with_tasks(
+                    &tx,
+                    &node.agent_token,
+                    &probe_batch,
+                    at,
+                    &mut cached_tasks,
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let history_end = i64::try_from(first_minute + HISTORY_MINUTES * MINUTE).unwrap();
+        (nodes, u64::from(node_count) * HISTORY_MINUTES, history_end)
+    }
+
+    async fn time_snapshot_report(app: Router, token: String) -> (Instant, Option<Duration>) {
+        let request = json_request(FULL_PATH, &json!(snapshot()), Some(&token));
+        let start = Instant::now();
+        let response = app.oneshot(request).await.unwrap();
+        let elapsed = start.elapsed();
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            return (start, None);
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["accepted"], true);
+        (start, Some(elapsed))
+    }
+
+    async fn startup_snapshot_load(node_count: u32, backlog: bool) -> StartupSnapshotLoad {
+        const REPORTS_PER_GROUP: usize = 64;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = ServiceConfig::with_database(directory.path().join("senlun.db"));
+        config.max_nodes = node_count;
+        config.max_database_bytes = 64 * 1024 * 1024;
+        let state = AppState::open(&config).unwrap();
+        let (nodes, samples, history_end) = seed_startup_history(&state, node_count);
+        state.flush_monitoring(true).await.unwrap();
+        if !backlog {
+            state.maintain_retention().await.unwrap();
+        }
+        drop(state);
+
+        let state = AppState::open(&config).unwrap();
+        let query_count = |sql| {
+            state
+                .storage
+                .connection()
+                .unwrap()
+                .query_row(sql, [history_end], |row| row.get::<_, i64>(0))
+                .map(|count| u64::try_from(count).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            query_count(
+                "SELECT coalesce(sum(samples),0) FROM metrics.snapshot_minutes WHERE bucket_ms<?1",
+            ),
+            if backlog { samples } else { 0 },
+        );
+        assert_eq!(
+            query_count(
+                "SELECT coalesce(sum(samples),0) FROM metrics.probe_minutes WHERE bucket_ms<?1",
+            ),
+            if backlog { samples } else { 0 },
+        );
+
+        let mut nodes = nodes.into_iter();
+        let app = router(state.clone());
+        let reports = async {
+            let mut responses = Vec::with_capacity(nodes.len());
+            while let Some(first) = nodes.next() {
+                // Send full batches without overfilling the bounded queue before
+                // its worker has been scheduled, even on a slow CI runner.
+                let mut requests = tokio::task::JoinSet::new();
+                for node in nodes.by_ref().take(REPORTS_PER_GROUP - 1) {
+                    requests.spawn(time_snapshot_report(app.clone(), node.agent_token));
+                }
+                responses.push(time_snapshot_report(app.clone(), first.agent_token).await);
+                responses.extend(requests.join_all().await);
+            }
+            responses
+        };
+        let compaction = async {
+            state.compact_retained_history().await.unwrap();
+            Instant::now()
+        };
+        // Start the same compaction pass used by retention before sending the first
+        // report, after AppState::open has already performed its startup prune.
+        let (finished, reports) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(biased; compaction, reports)
+        })
+        .await
+        .expect("startup compaction and ingestion should both finish");
+
+        let mut acks: Vec<_> = reports.iter().filter_map(|(_, ack)| *ack).collect();
+        acks.sort_unstable();
+        let count = acks.len();
+        let p99 = (count * 99).div_ceil(100).checked_sub(1);
+        let stored = query_count("SELECT count(*) FROM hot.snapshots WHERE received_at_ms>=?1");
+        assert_eq!(stored, u64::try_from(count).unwrap());
+        for (minutes, rollups) in [
+            (
+                "SELECT count(*) FROM metrics.snapshot_minutes WHERE bucket_ms<?1",
+                "SELECT coalesce(sum(samples),0) FROM metrics.snapshot_rollups WHERE bucket_ms<?1",
+            ),
+            (
+                "SELECT count(*) FROM metrics.probe_minutes WHERE bucket_ms<?1",
+                "SELECT coalesce(sum(samples),0) FROM metrics.probe_rollups WHERE bucket_ms<?1",
+            ),
+        ] {
+            assert_eq!(query_count(minutes), 0);
+            assert_eq!(query_count(rollups), samples);
+        }
+        StartupSnapshotLoad {
+            ack_p99: p99.map(|index| acks[index]),
+            unavailable: reports.len() - count,
+            overlapping: reports
+                .iter()
+                .filter(|(start, _)| *start < finished)
+                .count(),
+            acked_during_compaction: reports
+                .iter()
+                .filter(|(start, ack)| ack.is_some_and(|elapsed| *start + elapsed < finished))
+                .count(),
+        }
+    }
 
     #[tokio::test]
     async fn full_and_compact_reject_invalid_metrics_before_queueing() {

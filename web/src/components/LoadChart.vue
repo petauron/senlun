@@ -22,7 +22,7 @@ import {
 } from '@/utils/detailTabs'
 import { formatBytes, formatBytesSplit } from '@/utils/helper'
 import { getLoadChartStatusDisplay } from '@/utils/loadChartStatus'
-import { alignRecordsToTimeWindow } from '@/utils/recordHelper'
+import { alignRecordsToTimeWindow, historyResolutionLabel } from '@/utils/recordHelper'
 import { getSharedRpc } from '@/utils/rpc'
 import '@/utils/echarts' // 共享 ECharts 配置
 
@@ -1059,6 +1059,9 @@ onBeforeUnmount(() => {
       >
         已将 {{ coverage.source_points.toLocaleString() }} 个采样点按完整时间范围聚合为
         {{ coverage.returned_points.toLocaleString() }} 个点
+        <span v-if="coverage.source_resolution_ms">
+          ，较早历史最粗按{{ historyResolutionLabel(coverage.source_resolution_ms) }}汇总
+        </span>
       </p>
       <div v-if="error" class="text-red-500 py-8 text-center">
         {{ error }}

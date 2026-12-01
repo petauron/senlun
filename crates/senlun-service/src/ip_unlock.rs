@@ -579,6 +579,9 @@ mod tests {
         let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
         drop(storage);
         let db = Connection::open(&path).unwrap();
+        let metrics = directory.join("senlun.metrics.db");
+        db.execute("ATTACH DATABASE ?1 AS metrics", [metrics.to_str().unwrap()])
+            .unwrap();
         db.execute_batch(
             "DROP TABLE ip_unlock_checks;
              DROP TABLE ip_unlock_collectors;
@@ -607,7 +610,10 @@ mod tests {
                  created_at_ms INTEGER NOT NULL,
                  UNIQUE(incident_id,channel_id)
              );
-             PRAGMA user_version=9;",
+             DROP TABLE metrics.snapshot_rollups;
+             DROP TABLE metrics.probe_rollups;
+             PRAGMA metrics.user_version=2;
+             PRAGMA main.user_version=9;",
         )
         .unwrap();
         path
@@ -676,6 +682,7 @@ mod tests {
         let bytes = std::fs::read(backups[0].join("manifest.json")).unwrap();
         let manifest: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["control_schema"], 9);
+        assert_eq!(manifest["metrics_schema"], 2);
 
         let reopened = Storage::open(&ok_path, 64 * 1024 * 1024).unwrap();
         drop(reopened);

@@ -220,9 +220,9 @@ traffic or authorize release of another application's recovery fence.
 The Service uses two paired SQLite files:
 
 - `senlun.db`: accounts, sessions, credentials, node metadata, monitoring configuration, alerts and audit events.
-- `senlun.metrics.db`: persisted minute summaries, last-seen times and traffic counters. Recent exact snapshots and probe results are held in bounded memory.
+- `senlun.metrics.db`: persisted tiered summaries, last-seen times and traffic counters. Recent exact snapshots and probe results are held in bounded memory.
 
-`SENLUN_DATABASE_PATH` selects the control file; the sibling metrics filename is derived by replacing the final `.db` with `.metrics.db` (or appending `.metrics.db` if there is no `.db` suffix). Both files use WAL and `synchronous=FULL` for persisted data. The traffic ledger is committed before reports are acknowledged, while exact samples are kept in a bounded ten-minute memory window. Completed minute summaries are persisted, and a clean shutdown flushes the current partial minute. An abrupt exit can lose its unflushed samples; after a restart, persisted minutes remain available at minute resolution. See [Monitoring storage](METRICS-STORAGE.md) for the bounds and recovery behavior.
+`SENLUN_DATABASE_PATH` selects the control file; the sibling metrics filename is derived by replacing the final `.db` with `.metrics.db` (or appending `.metrics.db` if there is no `.db` suffix). Both files use WAL and `synchronous=FULL` for persisted data. The traffic ledger is committed before reports are acknowledged, while exact samples are kept in a bounded ten-minute memory window. Completed minute summaries are persisted, and a clean shutdown flushes the current partial minute. An abrupt exit can lose its unflushed samples; after a restart, persisted history remains available at its archived resolution. See [Monitoring storage](METRICS-STORAGE.md) for the bounds and recovery behavior.
 
 Run the online backup command as the Service account:
 

@@ -1,18 +1,27 @@
 # Monitoring storage
 
 Senlun follows Komari's short exact window plus sealed-minute storage model.
-The first implementation has two levels: exact samples for ten minutes in a
-bounded in-memory SQLite database, and persisted UTC-minute summaries for the
-configured history retention. `SENLUN_RETENTION_DAYS` is unchanged; this change
-does not silently replace the existing retention with a new default.
+Exact samples remain in a bounded in-memory SQLite database for ten minutes.
+Persisted history starts with UTC-minute summaries and gets coarser as it ages.
+`SENLUN_RETENTION_DAYS` sets the overall retention of all persisted resolutions.
 
 The reference is Komari 1.6.0 at
 [`1b76b7ad`](https://github.com/komari-monitor/komari/tree/1b76b7ad5bc3de6529bb7f0577069b4ac241fec3):
 its [rollup implementation](https://github.com/komari-monitor/komari/blob/1b76b7ad5bc3de6529bb7f0577069b4ac241fec3/pkg/metric/rollup.go)
 and [storage configuration](https://github.com/komari-monitor/komari/blob/1b76b7ad5bc3de6529bb7f0577069b4ac241fec3/internal/metricstore/config.go).
-Senlun implements the hot/minute slice first, retains its existing retention
-policy and durable traffic ledger, and preserves exact latency quantiles using
-bounded counted distributions instead of introducing approximate sketches.
+Senlun uses the tier windows from [Komari 1.6.2's storage configuration](https://github.com/komari-monitor/komari/blob/1.6.2/internal/metricstore/config.go#L164).
+
+| Source resolution | Promote complete parent buckets after | Next resolution |
+| --- | --- | --- |
+| 1 minute | 10 hours | 5 minutes |
+| 5 minutes | 50 hours | 1 hour |
+| 1 hour | 25 days | 1 day |
+
+An hourly maintenance pass promotes bounded batches from the finest eligible
+tier first. A complete parent window must end before the applicable age cutoff.
+The replacement and removal of the source rows commit together. Reads can
+include multiple resolutions while promotion catches up. Cleanup removes
+complete buckets whose end has passed the configured retention cutoff.
 
 ## Sampling, persistence and bounds
 
@@ -58,11 +67,11 @@ displays use their last integer values. The traffic ledger never derives usage
 from these display summaries.
 
 Probe summaries retain successful/failed counts, latency totals, last success,
-error counts, and a sorted counted latency distribution. Each contribution
-holds at most 32 samples, even when every latency differs. This preserves
-the existing exact interpolated p50/p95/p99 without adding a digest dependency
-or reducing latency precision. It is not a serialized list of original probe
-records: individual source timestamps and complete records are not retained.
+error counts, and a sorted counted latency distribution. A minute contribution
+holds at most 32 samples. Coarser buckets merge the exact value frequencies,
+which preserves interpolated p50/p95/p99 for the samples covered by the
+included buckets. Individual source timestamps and full probe records are
+available for the hot window.
 Queries let SQLite merge and sort frequencies; application memory does not
 accumulate all retained values into a per-task vector.
 
@@ -77,22 +86,21 @@ Hot rows keep transactional persisted markers. A read uses exact rows only when
 they cover the entire persisted minute. Otherwise it uses the persisted summary
 plus unpersisted hot rows. This prevents double counting or gaps during partial
 eviction, late arrivals, backup flushes and same-minute restart/continuation.
-Old histories have minute resolution: a query cutting through a historical
-minute includes that complete bucket. Coverage/resolution metadata and the
-probe detail labels distinguish summaries from individual observations.
+A query cutting through a persisted bucket includes the complete bucket.
+Charts align to the coarsest included source resolution, or a larger multiple
+when the point budget requires it. Load coverage reports the coarsest archived
+resolution as `source_resolution_ms` when present. Probe results report the
+per-record resolution and the coarsest source resolution for the chart.
 
 ## Migration, cleanup and recovery
 
-The forward-only control/metrics schema pair is **7 / 2**. Before converting a
+The forward-only control/metrics schema pair is **12 / 3**. Before upgrading a
 released store, startup creates a private, matched backup of both databases and
-their identity/version manifest. Conversion requires exclusive rollback journals
-with FULL durability, aggregates old data in bounded batches, verifies sample
-and failed counts, and commits both schema markers atomically. Source tables are
-removed only within that transaction. Legacy minutes exceeding the new runtime
-limits are split into bounded contributions (64 snapshots or 32 probes each),
-without dropping samples. Reads merge their counts, statistics and frequencies.
-Normal minute continuations coalesce with the last contribution when they fit;
-no complete legacy bucket is loaded into an unbounded in-memory distribution.
+their identity/version manifest. The tier upgrade creates the archive tables
+and commits both schema markers atomically under exclusive rollback journals
+with FULL durability. Existing minutes remain readable immediately and are
+promoted during regular maintenance. Older schema pairs go through the
+existing raw-to-minute conversion before this upgrade.
 Invalid source data, full databases and integrity failures fail closed. There is
 no automatic downgrade.
 

@@ -231,6 +231,20 @@ fn split(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn migration_journals(db: &Connection) -> Result<()> {
+    for schema in ["main", "metrics"] {
+        let mode: String =
+            db.query_row(&format!("PRAGMA {schema}.journal_mode=DELETE"), [], |row| {
+                row.get(0)
+            })?;
+        if mode != "delete" {
+            return Err("tiered history migration requires exclusive rollback journals".into());
+        }
+        db.pragma_update(Some(schema), "synchronous", "FULL")?;
+    }
+    Ok(())
+}
+
 fn validate_pair(db: &Connection) -> Result<()> {
     let control_version: i64 = db.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
     // Version 4 may only reach here while opening/backing up a store for the
@@ -239,7 +253,11 @@ fn validate_pair(db: &Connection) -> Result<()> {
         return Err("unsupported control schema for paired storage".into());
     }
     let version: i64 = db.query_row("PRAGMA metrics.user_version", [], |r| r.get(0))?;
-    let expected = if control_version >= 7 { 2 } else { VERSION };
+    let expected = match control_version {
+        12.. => 3,
+        7.. => 2,
+        _ => VERSION,
+    };
     if version != expected {
         return Err(
             format!("unsupported metrics schema version {version}; expected {expected}").into(),
@@ -263,10 +281,15 @@ pub(super) fn prune_orphans(db: &mut Connection) -> std::result::Result<usize, S
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut removed = 0;
     let version: i64 = tx.query_row("PRAGMA metrics.user_version", [], |r| r.get(0))?;
-    let tables = if version >= 2 {
-        ["snapshot_minutes", "probe_minutes"]
-    } else {
-        ["snapshots", "probe_results"]
+    let tables: &[&str] = match version {
+        3.. => &[
+            "snapshot_minutes",
+            "probe_minutes",
+            "snapshot_rollups",
+            "probe_rollups",
+        ],
+        2 => &["snapshot_minutes", "probe_minutes"],
+        _ => &["snapshots", "probe_results"],
     };
     for table in tables {
         let missing_task = if table.starts_with("probe_") {
@@ -301,6 +324,8 @@ pub(super) fn delete_node(
     for table in [
         "snapshot_minutes",
         "probe_minutes",
+        "snapshot_rollups",
+        "probe_rollups",
         "traffic_periods",
         "node_state",
     ] {

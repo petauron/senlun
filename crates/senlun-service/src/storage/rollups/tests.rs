@@ -793,7 +793,7 @@ fn forward_migration_preserves_counts_peaks_and_ledger_and_keeps_paired_backup()
     assert_eq!(
         db.query_row("PRAGMA metrics.user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let ledger: (i64, i64) = db
         .query_row("SELECT used_up,used_down FROM traffic_periods", [], |r| {
@@ -807,6 +807,158 @@ fn forward_migration_preserves_counts_peaks_and_ledger_and_keeps_paired_backup()
             .file_name()
             .to_string_lossy()
             .contains("backup"))
+    );
+}
+
+fn populate_tier_samples(db: &Connection, node: &str, task: &str, at: [u64; 3]) {
+    for (time, cpu) in at.into_iter().zip([10, 30, 50]) {
+        add_snapshot(db, node, time, cpu);
+    }
+    for (time, latency) in at.into_iter().zip([Some(10.0), None, Some(50.0)]) {
+        let p = probe(task, time, latency);
+        db.execute(
+            "INSERT INTO hot.probe_results
+             (node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success,error)
+             VALUES(?1,?2,?3,?4,?4,?5,?6,?7)",
+            params![
+                node,
+                task,
+                p.sample_id,
+                to_i64(time).unwrap(),
+                p.latency_ms,
+                p.success,
+                p.error
+            ],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn compaction_moves_history_through_each_tier_without_losing_samples() {
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let (dir, storage, node) = fixture();
+    let task = task(&storage, &node.node_id);
+    let base = minute() / DAY * DAY - 30 * DAY;
+    let node = node.node_id.as_str();
+    let at = [base + 1000, base + MINUTE + 1000, base + 5 * MINUTE + 1000];
+    {
+        let db = storage.connection().unwrap();
+        populate_tier_samples(&db, node, &task.id, at);
+        flush(&db, base + 6 * MINUTE, true).unwrap();
+        flush(&db, base + HOUR, false).unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_probe_rollup BEFORE INSERT ON metrics.probe_rollups
+             BEGIN SELECT RAISE(ABORT, 'synthetic rollup failure'); END;",
+        )
+        .unwrap();
+    }
+    let first_cutover = base + 10 * HOUR + 5 * MINUTE;
+    assert!(!storage.compact_history(first_cutover - 1).unwrap());
+    assert!(storage.compact_history(first_cutover).is_err());
+    assert_eq!(total(&storage), 3);
+    storage
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_probe_rollup")
+        .unwrap();
+    for (now, resolution) in [
+        (first_cutover, 5 * MINUTE),
+        (base + 51 * HOUR, HOUR),
+        (base + 26 * DAY, DAY),
+    ] {
+        while storage.compact_history(now).unwrap() {}
+        let db = storage.connection().unwrap();
+        let load = history(&db, node, base, base + DAY - 1, 1000, HistoryView::Full).unwrap();
+        assert_eq!(load.coverage.source_points, 3);
+        assert_eq!(load.coverage.source_resolution_ms, Some(resolution));
+        assert_eq!(load.coverage.bucket_ms % resolution, 0);
+        assert_eq!(load.records.last().unwrap()["resolution_ms"], resolution);
+        let probes = probe_history(
+            &db,
+            node,
+            std::slice::from_ref(&task),
+            base,
+            base + DAY - 1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(probes["summary"][0]["samples"], 3);
+        assert_eq!(probes["summary"][0]["p50_latency_ms"], 30.0);
+        assert_eq!(probes["history_resolution_ms"], resolution);
+        assert_eq!(probes["chart_bucket_ms"], resolution);
+        let overview = probe_overview(&db, Some(&task.id), base, base + DAY - 1).unwrap();
+        assert_eq!(
+            overview
+                .iter()
+                .map(|p| p["samples"].as_u64().unwrap())
+                .sum::<u64>(),
+            3
+        );
+        let dashboard =
+            dashboard_probe_windows(&db, &[(node, &task.id)], base, base + DAY, DAY / 10).unwrap();
+        assert_eq!(dashboard[0].total.samples, 3);
+    }
+    // Restart reads the archive without a warm cache. An intersecting edge
+    // includes the entire coarse bucket, even when only one minute is asked for.
+    drop(storage);
+    let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    {
+        let db = storage.connection().unwrap();
+        let start = base + 30 * MINUTE;
+        let end = start + MINUTE;
+        let edge = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
+        assert_eq!(edge.coverage.source_points, 3);
+        assert_eq!(edge.coverage.actual_end_unix_ms, Some(at[2]));
+        let chart = history(&db, node, start, end, 1000, HistoryView::Chart).unwrap();
+        assert_eq!(chart.records[0]["time"], format_timestamp(start));
+        assert_eq!(chart.coverage.actual_end_unix_ms, Some(at[2]));
+        let probes =
+            probe_history(&db, node, std::slice::from_ref(&task), start, end, true).unwrap();
+        assert_eq!(probes["chart"][0]["received_at_unix_ms"], start);
+        assert_eq!(probes["records"][0]["received_at_unix_ms"], at[2]);
+        assert_eq!(
+            latest_minutes(&db, &json!([node]).to_string()).unwrap()[0]
+                .0
+                .last_received,
+            at[2]
+        );
+    }
+    assert_eq!(storage.prune_expired(base + 31 * DAY - 1, 30).unwrap(), 0);
+    assert_eq!(storage.prune_expired(base + 31 * DAY, 30).unwrap(), 2);
+}
+
+#[test]
+fn tier_upgrade_keeps_existing_minutes_readable_before_compaction() {
+    let (dir, storage, enrolled) = fixture();
+    let node = &enrolled.node_id;
+    let base = minute();
+    {
+        let db = storage.connection().unwrap();
+        add_snapshot(&db, node, base + 1000, 20);
+        flush(&db, base + MINUTE, false).unwrap();
+        db.execute_batch(
+            "DROP TABLE metrics.snapshot_rollups;
+             DROP TABLE metrics.probe_rollups;
+             PRAGMA main.user_version=11;
+             PRAGMA metrics.user_version=2;",
+        )
+        .unwrap();
+    }
+    drop(storage);
+    let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    let db = storage.connection().unwrap();
+    let load = history(&db, node, base, base + MINUTE, 10, HistoryView::Full).unwrap();
+    assert_eq!(load.coverage.source_points, 1);
+    assert_eq!(load.coverage.source_resolution_ms, None);
+    assert_eq!(load.records[0]["cpu"], 20.0);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM metrics.snapshot_rollups", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
     );
 }
 

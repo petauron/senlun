@@ -5,6 +5,16 @@
 
 import dayjs from 'dayjs'
 
+export function historyResolutionLabel(ms = 60_000): string {
+  if (ms >= 86_400_000)
+    return '日'
+  if (ms >= 3_600_000)
+    return '小时'
+  return ms >= 300_000
+    ? '5 分钟'
+    : '分钟'
+}
+
 /** 负载记录格式 */
 export interface RecordFormat {
   client: string

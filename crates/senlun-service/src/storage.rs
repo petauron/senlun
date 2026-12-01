@@ -36,7 +36,7 @@ pub(crate) enum DashboardView {
     Emerald,
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
 const SNAPSHOT_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
@@ -139,6 +139,8 @@ pub(crate) struct HistoryCoverage {
     pub source_points: u64,
     pub returned_points: usize,
     pub bucket_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_resolution_ms: Option<u64>,
     pub downsampled: bool,
 }
 
@@ -212,7 +214,14 @@ impl Storage {
                 transaction.commit()?;
                 rollups::migrate(&mut connection)?;
             }
-            let transaction = connection.transaction()?;
+            metrics::migration_journals(&connection)?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current: i64 =
+                transaction.query_row("PRAGMA main.user_version", [], |row| row.get(0))?;
+            if current != version.max(7) {
+                return Err("database changed during tiered history migration".into());
+            }
             if version < 8 {
                 crate::return_routes::migrate(&transaction)?;
             }
@@ -225,8 +234,10 @@ impl Storage {
             if version < 11 {
                 crate::notifications::migrate(&transaction)?;
             }
+            rollups::tiers::migrate(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
+            metrics::configure_runtime(&connection)?;
         }
         rollups::initialize_hot(&connection)?;
         crate::peer_latency::initialize(&connection)?;
@@ -511,7 +522,8 @@ impl Storage {
     ) -> Result<usize, StorageError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        let cutoff = to_i64(now_ms.saturating_sub(u64::from(retention_days) * 86_400_000))?;
+        let cutoff_ms = now_ms.saturating_sub(u64::from(retention_days) * 86_400_000);
+        let cutoff = to_i64(cutoff_ms)?;
         let hot_snapshots = transaction.execute(
             "DELETE FROM hot.snapshots WHERE received_at_ms<?1",
             [cutoff],
@@ -524,6 +536,7 @@ impl Storage {
             (SELECT id FROM snapshot_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
         let probe_removed=transaction.execute("DELETE FROM probe_minutes WHERE id IN
             (SELECT id FROM probe_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
+        let archived_removed = rollups::tiers::prune(&transaction, cutoff_ms)?;
         rollups::flush(&transaction, now_ms, false)?;
         transaction.commit()?;
         if let Err(error) = crate::peer_latency::prune(&connection, now_ms) {
@@ -531,8 +544,17 @@ impl Storage {
         }
         Ok(removed
             .saturating_add(probe_removed)
+            .saturating_add(archived_removed)
             .saturating_add(hot_snapshots)
             .saturating_add(hot_probes))
+    }
+
+    pub(crate) fn compact_history(&self, now_ms: u64) -> Result<bool, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let moved = rollups::tiers::compact(&transaction, now_ms)?;
+        transaction.commit()?;
+        Ok(moved)
     }
 
     pub(crate) fn flush_monitoring(

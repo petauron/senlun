@@ -198,6 +198,7 @@ export interface HistoryCoverage {
   source_points: number
   returned_points: number
   bucket_ms: number
+  source_resolution_ms?: number
   downsampled: boolean
 }
 
