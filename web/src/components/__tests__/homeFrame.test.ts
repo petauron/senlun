@@ -239,7 +239,12 @@ describe('node card provider traffic', () => {
     expect(switched).not.toContain('Provider A')
     expect(switched.match(/8 B\s*\/\s*32B/g)).toHaveLength(2)
 
-    selectTraffic({ provider_name: undefined, status: 'sync_failed', used_bytes: 8, percentage: null })
+    selectTraffic({
+      provider_name: undefined,
+      status: 'sync_failed',
+      used_bytes: 8,
+      percentage: null,
+    })
     const degraded = await renderSource(NodeCard)
     expect(degraded).toContain('服务商流量 · 服务商')
     expect(degraded).not.toContain('Provider A')
@@ -254,7 +259,12 @@ describe('node card provider traffic', () => {
 
   it('shows the current selection even before provider metadata arrives', async () => {
     useNodesStore().initNodes({ a: source }, {})
-    selectTraffic({ provider_name: undefined, status: 'unlimited', limit_bytes: null, percentage: null })
+    selectTraffic({
+      provider_name: undefined,
+      status: 'unlimited',
+      limit_bytes: null,
+      percentage: null,
+    })
     const html = await renderSource(NodeCard)
     expect(html).toContain('服务商流量 · 服务商')
     expect(html.match(/4 B\s*\/\s*∞/g)).toHaveLength(2)

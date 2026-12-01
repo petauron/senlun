@@ -1759,7 +1759,11 @@ mod tests {
             json!({"uuid":id,"view":"emerald"}),
         )
         .await;
-        assert!(dashboard["result"]["clients"][&id].get("external_traffic").is_none());
+        assert!(
+            dashboard["result"]["clients"][&id]
+                .get("external_traffic")
+                .is_none()
+        );
         let status_selected = &dashboard["result"]["statuses"][&id]["selected_traffic"];
         assert_eq!(status_selected["status"], "disabled");
         assert!(status_selected.get("provider_name").is_none());

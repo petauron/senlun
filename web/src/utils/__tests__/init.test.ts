@@ -657,7 +657,9 @@ describe('dashboard polling', () => {
       .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
       .mockResolvedValueOnce(updated)
     mocks.getDashboard.mockResolvedValue(snapshot(firstId))
-    mocks.getNodesLatestStatus.mockResolvedValue({ [firstId]: { online: true, cpu: 15 } })
+    mocks.getNodesLatestStatus.mockResolvedValue({
+      [firstId]: { online: true, cpu: 15 },
+    })
     await initApp()
     await syncDashboardRoute('login')
     await syncDashboardRoute('home')
