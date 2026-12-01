@@ -71,6 +71,7 @@ function update(uuid: string, fields: Partial<NodeStatus>) {
 function selectTraffic(overrides: Partial<SelectedTraffic> = {}) {
   const selection: SelectedTraffic = {
     source: 'provider',
+    provider_name: 'Provider A',
     status: 'ready',
     used_bytes: 4,
     limit_bytes: 32,
@@ -196,8 +197,6 @@ describe('node card provider traffic', () => {
       expect(stale).toContain('上次值')
       expect(stale.match(/0 B\s*\/\s*32B/g)).toHaveLength(2)
     }
-    selectTraffic({ last_success_unix_ms: Date.now() - 91 * 60_000 })
-    expect(await renderSource(NodeCard)).toContain('上次值')
 
     selectTraffic({
       status: 'no_data',
@@ -215,12 +214,13 @@ describe('node card provider traffic', () => {
     }
   })
 
-  it.each([null, 0])('renders fresh zero usage without progress when the provider quota is %s', async (limit) => {
+  it.each([null, 0])('renders fresh zero usage without progress when the provider quota is %s even with client clock skew', async (limit) => {
     selectTraffic({
       status: 'quota_missing',
       used_bytes: 0,
       limit_bytes: limit,
       percentage: null,
+      last_success_unix_ms: Date.now() - 91 * 60_000,
     })
     const html = await renderSource(NodeCard)
     expect(html.match(/0 B\s*\/\s*额度未知/g)).toHaveLength(2)
@@ -230,19 +230,31 @@ describe('node card provider traffic', () => {
     expect(html).not.toContain('待同步')
   })
 
-  it('takes the provider name and usage from the same fast sample after a source switch', async () => {
+  it('uses a generic label when provider_name is omitted and hides old provider data once absent', async () => {
     selectTraffic({ provider_name: 'Provider A' })
     expect(await renderSource(NodeCard)).toContain('服务商流量 · Provider A')
     selectTraffic({ provider_name: 'Provider B', used_bytes: 8, percentage: 25 })
-    const html = await renderSource(NodeCard)
-    expect(html).toContain('服务商流量 · Provider B')
-    expect(html).not.toContain('Provider A')
-    expect(html.match(/8 B\s*\/\s*32B/g)).toHaveLength(2)
+    const switched = await renderSource(NodeCard)
+    expect(switched).toContain('服务商流量 · Provider B')
+    expect(switched).not.toContain('Provider A')
+    expect(switched.match(/8 B\s*\/\s*32B/g)).toHaveLength(2)
+
+    selectTraffic({ provider_name: undefined, status: 'sync_failed', used_bytes: 8, percentage: null })
+    const degraded = await renderSource(NodeCard)
+    expect(degraded).toContain('服务商流量 · 服务商')
+    expect(degraded).not.toContain('Provider A')
+    expect(degraded).not.toContain('Provider B')
+
+    useNodesStore().clearNodeStatus('a')
+    const absent = await renderSource(NodeCard)
+    expect(absent).not.toContain('aria-label="服务商记录流量"')
+    expect(absent).not.toContain('Provider A')
+    expect(absent).not.toContain('3 B / 16B')
   })
 
   it('shows the current selection even before provider metadata arrives', async () => {
     useNodesStore().initNodes({ a: source }, {})
-    selectTraffic({ status: 'unlimited', limit_bytes: null, percentage: null })
+    selectTraffic({ provider_name: undefined, status: 'unlimited', limit_bytes: null, percentage: null })
     const html = await renderSource(NodeCard)
     expect(html).toContain('服务商流量 · 服务商')
     expect(html.match(/4 B\s*\/\s*∞/g)).toHaveLength(2)

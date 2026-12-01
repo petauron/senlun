@@ -1702,6 +1702,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_provider_source_omits_provider_name_in_public_status_rpc() {
+        let (_directory, state) = test_state();
+        let now = unix_time_ms().unwrap();
+        let id = enroll_dashboard_node(&state.storage, now);
+        let config = serde_json::to_string(&external_traffic::SourceConfig {
+            name: "private-disabled-provider".to_owned(),
+            enabled: false,
+            auth_mode: external_traffic::AuthMode::None,
+            traffic_url: "https://provider.example/traffic".to_owned(),
+            login_url: String::new(),
+            refresh_url: String::new(),
+            username_field: "email".to_owned(),
+            password_field: "password".to_owned(),
+            refresh_token_field: "refresh_token".to_owned(),
+            access_pointer: String::new(),
+            refresh_pointer: String::new(),
+            up_pointer: String::new(),
+            down_pointer: String::new(),
+            used_pointer: "/used".to_owned(),
+            limit_pointer: "/limit".to_owned(),
+            limit_unit: "bytes".to_owned(),
+            reset_pointer: String::new(),
+        })
+        .unwrap();
+        {
+            let db = state.storage.connection().unwrap();
+            db.execute(
+                "INSERT INTO node_options(node_id,data) VALUES(?1,?2)",
+                [id.as_str(), r#"{"traffic_source":"provider"}"#],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO external_traffic_sources(
+                    node_id,config,credential,snapshot,last_attempt_ms,last_success_ms,generation,status
+                 ) VALUES(?1,?2,X'',NULL,0,0,'gen','ok')",
+                [id.as_str(), config.as_str()],
+            )
+            .unwrap();
+        }
+
+        let latest = node_rpc(
+            &state,
+            "common:getNodesLatestStatus",
+            json!({"uuid":id,"view":"emerald"}),
+        )
+        .await;
+        let selected = &latest["result"]["selected_traffic"];
+        assert_eq!(selected["source"], "provider");
+        assert_eq!(selected["status"], "disabled");
+        assert!(selected.get("provider_name").is_none());
+
+        let dashboard = node_rpc(
+            &state,
+            "common:getDashboard",
+            json!({"uuid":id,"view":"emerald"}),
+        )
+        .await;
+        assert!(dashboard["result"]["clients"][&id].get("external_traffic").is_none());
+        let status_selected = &dashboard["result"]["statuses"][&id]["selected_traffic"];
+        assert_eq!(status_selected["status"], "disabled");
+        assert!(status_selected.get("provider_name").is_none());
+    }
+
+    #[tokio::test]
     async fn invalid_projection_params_fail_closed() {
         let (_directory, state) = test_state();
         let uuid = Uuid::new_v4().to_string();

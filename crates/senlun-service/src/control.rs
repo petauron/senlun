@@ -1424,7 +1424,7 @@ fn apply_provider_traffic(
     summary: &crate::external_traffic::StoredTrafficSummary,
     now: u64,
 ) {
-    if !summary.config_corrupt && !summary.name.is_empty() {
+    if !summary.config_corrupt && summary.enabled && !summary.name.is_empty() {
         result.provider_name = Some(summary.name.clone());
     }
     if !summary.snapshot_corrupt {

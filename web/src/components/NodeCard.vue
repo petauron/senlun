@@ -87,17 +87,16 @@ const providerTraffic = computed(() => {
       return null
 
     return {
-      name: selection.provider_name || external?.name || '服务商',
+      name: selection.provider_name || '服务商',
       used: selection.used_bytes,
       quota: selectedQuota.value,
       percentage: selection.percentage,
       stale: selection.used_bytes == null
-        || (selection.status !== 'ready' && selection.status !== 'unlimited' && selection.status !== 'quota_missing')
-        || (selection.last_success_unix_ms != null && Date.now() - selection.last_success_unix_ms > staleAfter),
+        || (selection.status !== 'ready' && selection.status !== 'unlimited' && selection.status !== 'quota_missing'),
     }
   }
 
-  if (!external)
+  if (selection?.source !== 'local' || !external)
     return null
   const snapshot = external.snapshot
   return {

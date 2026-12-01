@@ -645,6 +645,40 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps a succeeded dashboard when public settings fail after login and retries settings on fast ticks', async () => {
+    const previous = {
+      theme_settings: { dataUpdateInterval: 3 },
+    }
+    const updated = {
+      theme_settings: { dataUpdateInterval: 5 },
+    }
+    mocks.getPublicSettings
+      .mockResolvedValueOnce(previous)
+      .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
+      .mockResolvedValueOnce(updated)
+    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
+    mocks.getNodesLatestStatus.mockResolvedValue({ [firstId]: { online: true, cpu: 15 } })
+    await initApp()
+    await syncDashboardRoute('login')
+    await syncDashboardRoute('home')
+    const store = useNodesStore()
+    expect(store.dashboardReady).toBe(true)
+    expect(store.homeNodesByUuid.get(firstId)?.online).toBe(true)
+    expect(mocks.app.connectionError).toBe(false)
+    expect(mocks.app.publicSettings).toEqual(previous)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
+    expect(mocks.app.publicSettings).toEqual(updated)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
+  })
+
   it('marks an invalid detail missing locally without a monitoring request', async () => {
     await syncDashboardRoute('instance-detail', 'invalid')
     await vi.advanceTimersByTimeAsync(30_000)

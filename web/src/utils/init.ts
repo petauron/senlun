@@ -1,4 +1,5 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
+import type { PublicSettings } from '@/utils/api'
 import type { DashboardResponse } from '@/utils/rpc'
 import { watch } from 'vue'
 import { useAppStore } from '@/stores/app'
@@ -124,7 +125,7 @@ class InitManager {
     this.inFlight = this.read(target, version, controller.signal).catch((error: unknown) => {
       if (!this.isCurrent(version) || controller.signal.aborted)
         return
-      if ((error instanceof RpcError && error.code === 401) || (error instanceof ApiError && error.statusCode === 401)) {
+      if (this.isAuthError(error)) {
         this.appStore.loading = false
         destroyInitManager()
         return
@@ -153,6 +154,27 @@ class InitManager {
     return this.inFlight
   }
 
+  private isAuthError(error: unknown): boolean {
+    return (error instanceof RpcError && error.code === 401)
+      || (error instanceof ApiError && error.statusCode === 401)
+  }
+
+  private applySettledPublicSettings(result: PromiseSettledResult<PublicSettings | undefined>): void {
+    if (result.status === 'fulfilled') {
+      if (result.value) {
+        this.appStore.publicSettings = result.value
+        this.settingsLoaded = true
+      }
+      return
+    }
+    if (this.isAuthError(result.reason))
+      throw result.reason
+    const message = result.reason instanceof Error
+      ? result.reason.message
+      : String(result.reason)
+    console.warn('[Senlun] Public settings refresh failed:', message)
+  }
+
   private async read(target: DashboardTarget, version: number, signal: AbortSignal): Promise<void> {
     if (target.kind === 'paused') {
       if (!this.settingsLoaded) {
@@ -167,29 +189,49 @@ class InitManager {
       return
     }
 
+    let settingsAttempted = false
+    const startSettings = () => {
+      if (this.settingsLoaded || settingsAttempted)
+        return undefined
+      settingsAttempted = true
+      return getSharedApi().getPublicSettings(signal)
+    }
+
     const due = Date.now() - this.lastSnapshotAt >= Math.max(30_000, this.getPollInterval())
     if (!this.fullRefreshPending && !due) {
       if (target.kind === 'home') {
-        const statuses = await this.rpc.getNodesLatestStatus(undefined, signal)
+        const [settings, statuses] = await Promise.allSettled([
+          startSettings(),
+          this.rpc.getNodesLatestStatus(undefined, signal),
+        ])
         if (!this.isCurrent(version))
           return
-        this.nodesStore.updateNodeStatuses(statuses)
+        this.applySettledPublicSettings(settings)
+        if (statuses.status === 'rejected')
+          throw statuses.reason
+        this.nodesStore.updateNodeStatuses(statuses.value)
         for (const key of this.lastDashboardStatusKeys) {
-          if (!Object.hasOwn(statuses, key)) {
+          if (!Object.hasOwn(statuses.value, key)) {
             this.nodesStore.clearNodeStatus(key)
             this.fullRefreshPending = true
           }
         }
-        if (Object.keys(statuses).length !== this.lastDashboardStatusKeys.size)
+        if (Object.keys(statuses.value).length !== this.lastDashboardStatusKeys.size)
           this.fullRefreshPending = true
       }
       else {
         const { uuid } = target
-        const status = await this.rpc.getNodesLatestStatus({ uuid }, signal)
+        const [settings, status] = await Promise.allSettled([
+          startSettings(),
+          this.rpc.getNodesLatestStatus({ uuid }, signal),
+        ])
         if (!this.isCurrent(version))
           return
-        if (status) {
-          this.nodesStore.updateNodeStatuses({ [uuid]: status })
+        this.applySettledPublicSettings(settings)
+        if (status.status === 'rejected')
+          throw status.reason
+        if (status.value) {
+          this.nodesStore.updateNodeStatuses({ [uuid]: status.value })
           if (!this.detailHasSample) {
             this.detailHasSample = true
             this.fullRefreshPending = true
@@ -208,19 +250,12 @@ class InitManager {
         ? { uuid: target.uuid }
         : undefined
       const [settings, snapshot] = await Promise.allSettled([
-        this.settingsLoaded
-          ? undefined
-          : getSharedApi().getPublicSettings(signal),
+        startSettings(),
         this.rpc.getDashboard(params, signal),
       ])
       if (!this.isCurrent(version))
         return
-      if (settings.status === 'rejected')
-        throw settings.reason
-      if (settings.value) {
-        this.appStore.publicSettings = settings.value
-        this.settingsLoaded = true
-      }
+      this.applySettledPublicSettings(settings)
       if (snapshot.status === 'rejected')
         throw snapshot.reason
       this.applyDashboard(target, snapshot.value)
