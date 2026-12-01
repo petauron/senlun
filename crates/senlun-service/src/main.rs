@@ -168,6 +168,10 @@ fn run_admin(
             let record = administration.inspect_enrollment(id)?;
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
+        [area, action, ids @ ..] if area == "enrollment" && action == "retire" => {
+            let record = administration.retire_enrollments(ids)?;
+            println!("{}", serde_json::to_string(&record)?);
+        }
         [area, action, id] if area == "enrollment" && action == "revoke" => {
             administration.revoke_enrollment(id)?;
             println!("enrollment token revoked: {id}");
@@ -225,7 +229,7 @@ fn run_admin(
 }
 
 fn usage() -> &'static str {
-    "usage: senlun-service [--version | serve | enrollment create [--ttl-seconds N] | enrollment inspect ID | enrollment revoke ID | node rotate ID | node reporting ID (credential on stdin) | node correct-traffic ID (JSON on stdin) | node revoke ID | node delete ID | audit [LIMIT] | backup]"
+    "usage: senlun-service [--version | serve | enrollment create [--ttl-seconds N] | enrollment inspect ID | enrollment revoke ID | enrollment retire ID... | node rotate ID | node reporting ID (credential on stdin) | node correct-traffic ID (JSON on stdin) | node revoke ID | node delete ID | audit [LIMIT] | backup]"
 }
 
 async fn shutdown_signal() {
