@@ -283,6 +283,25 @@ jobs:
           output-file: release/senlun-${{ needs.prepare.outputs.release_tag }}-linux-${{ matrix.arch }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
+      - name: Stage independent Agent package
+        if: needs.prepare.outputs.agent_created == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          AGENT_TAG: ${{ needs.prepare.outputs.agent_tag }}
+        run: |
+          case "$ARCH" in x86_64) architecture=amd64 ;; aarch64) architecture=arm64 ;; *) exit 1 ;; esac
+          test "$AGENT_TAG" = "senlun-agent-v$(cat crates/senlun-agent/version.txt)"
+          sh crates/senlun-agent/package-native.sh release "$architecture"
+          echo "SENLUN_AGENT_ARCHIVE=$AGENT_TAG-linux-$architecture" >> "$GITHUB_ENV"
+      - name: Generate independent Agent SPDX SBOM
+        if: needs.prepare.outputs.agent_created == 'true'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: release/${{ env.SENLUN_AGENT_ARCHIVE }}
+          format: spdx-json
+          output-file: release/${{ env.SENLUN_AGENT_ARCHIVE }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
       - name: Stage native assets in the release draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -292,6 +311,11 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             "release/senlun-$RELEASE_TAG-linux-$ARCH.tar.gz" \
             "release/senlun-$RELEASE_TAG-linux-$ARCH.spdx.json" --clobber
+          if [ -n "${SENLUN_AGENT_ARCHIVE:-}" ]; then
+            gh release upload "$RELEASE_TAG" \
+              "release/$SENLUN_AGENT_ARCHIVE.tar.gz" \
+              "release/$SENLUN_AGENT_ARCHIVE.spdx.json" --clobber
+          fi
 
   publish:
     env:
@@ -316,12 +340,22 @@ jobs:
       - name: Download release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
+          AGENT_CREATED: ${{ needs.prepare.outputs.agent_created }}
+          AGENT_TAG: ${{ needs.prepare.outputs.agent_tag }}
         run: |
           mkdir -p release
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           gh release download "$RELEASE_TAG" --dir release \
             --pattern "senlun-$RELEASE_TAG-linux-*.tar.gz" \
             --pattern "senlun-$RELEASE_TAG-linux-*.spdx.json"
+          if [ "$AGENT_CREATED" = true ]; then
+            gh release download "$RELEASE_TAG" --dir release \
+              --pattern "$AGENT_TAG-linux-*.tar.gz" --pattern "$AGENT_TAG-linux-*.spdx.json"
+            for architecture in amd64 arm64; do
+              test -s "release/$AGENT_TAG-linux-$architecture.tar.gz"
+              test -s "release/$AGENT_TAG-linux-$architecture.spdx.json"
+            done
+          fi
       - name: Prepare both native image contents
         run: |
           mkdir -p image/amd64 image/arm64
