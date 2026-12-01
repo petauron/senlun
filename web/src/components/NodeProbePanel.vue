@@ -45,7 +45,7 @@ const rateLabel = computed(() => failureRateLabelForKinds(props.node.probes?.map
       <span class="sr-only">{{ node.name }} 延迟 / {{ rateLabel }}详情</span>
     </div>
     <NodeProbeSummary v-else :probes="node.probes" :node-uuid="node.uuid" :ip-version="probeIPVersion" :node-name="node.name" interactive @open="open = true" />
-    <div v-if="!compact" class="mt-2 grid grid-cols-[minmax(64px,0.75fr)_minmax(0,2fr)] items-center gap-2 text-[11px]">
+    <div v-if="!compact" data-testid="peer-latency" class="mt-2 grid grid-cols-[minmax(64px,0.75fr)_minmax(0,2fr)] items-center gap-2 text-[11px]">
       <span class="font-medium text-foreground/75">节点互测</span>
       <span v-if="bestPeer" class="flex min-w-0 items-center gap-1.5">
         <span class="truncate" :title="bestPeer.name">{{ bestPeer.name }}</span>

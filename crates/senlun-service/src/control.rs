@@ -189,6 +189,8 @@ pub(crate) enum TrafficSource {
 #[derive(Serialize)]
 pub(crate) struct SelectedTraffic {
     pub source: TrafficSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_name: Option<String>,
     pub status: &'static str,
     pub used_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
@@ -1374,6 +1376,7 @@ fn select_traffic(
     let source = options.map_or(TrafficSource::Local, |options| options.traffic_source);
     let mut result = SelectedTraffic {
         source,
+        provider_name: None,
         status: "unconfigured",
         used_bytes: None,
         limit_bytes: None,
@@ -1421,6 +1424,9 @@ fn apply_provider_traffic(
     summary: &crate::external_traffic::StoredTrafficSummary,
     now: u64,
 ) {
+    if !summary.config_corrupt && summary.enabled && !summary.name.is_empty() {
+        result.provider_name = Some(summary.name.clone());
+    }
     if !summary.snapshot_corrupt {
         result.last_success_unix_ms =
             (summary.last_success_ms > 0).then_some(unsigned(summary.last_success_ms));

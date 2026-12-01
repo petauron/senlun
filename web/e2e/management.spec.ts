@@ -33,17 +33,22 @@ test('private monitoring, setup lockout, administrator CSRF, and logout enforce 
   await expect(page.getByText('e2e-node', { exact: true })).toHaveCount(0)
 })
 
-test('direct admin navigation keeps its settings when public settings arrive late', async ({ page }) => {
+test('direct admin navigation and re-login keep admin settings when public settings arrive late', async ({ page }) => {
   const monitoring: string[] = []
   page.on('request', (request) => {
     if (request.url().endsWith('/api/rpc2'))
       monitoring.push(request.postDataJSON()?.method)
   })
-  const siteName = 'Admin snapshot'
+  let session = 1
+  const siteName = () => `Admin snapshot ${session}`
   await page.route('**/api/admin/state', async (route) => {
     const response = await route.fetch()
+    if (!response.ok()) {
+      await route.fulfill({ response })
+      return
+    }
     const payload = await response.json()
-    payload.settings.site_name = siteName
+    payload.settings.site_name = siteName()
     await route.fulfill({ response, json: payload })
   })
   let releasePublic: (() => void) | undefined
@@ -51,19 +56,38 @@ test('direct admin navigation keeps its settings when public settings arrive lat
     const response = await route.fetch()
     const payload = await response.json()
     payload.data.sitename = 'Superseded public name'
+    payload.data.theme_settings = {
+      ...payload.data.theme_settings,
+      icpEnabled: true,
+      icpNumber: `Public snapshot ${session}`,
+    }
     await new Promise<void>((resolve) => {
       releasePublic = resolve
     })
     await route.fulfill({ response, json: payload })
   })
+  async function finishPublicRead() {
+    await expect(page.locator('#site-name')).toHaveValue(siteName())
+    await expect.poll(() => Boolean(releasePublic)).toBe(true)
+    releasePublic?.()
+    // The footer only changes once the public response is applied to the store.
+    await expect(page.getByRole('contentinfo').getByText(`Public snapshot ${session}`)).toBeVisible()
+    await expect(page.getByRole('banner').getByRole('link', { name: `返回 ${siteName()} 首页` })).toBeVisible()
+    releasePublic = undefined
+  }
   try {
     await login(page, '/admin?section=site')
-    await expect(page.getByRole('button', { name: '保存设置' })).toBeVisible()
-    await expect.poll(() => Boolean(releasePublic)).toBe(true)
-    const loaded = page.waitForResponse(response => response.url().endsWith('/api/public'))
-    releasePublic?.()
-    await loaded
-    await expect(page.getByRole('banner').getByRole('link', { name: `返回 ${siteName} 首页` })).toBeVisible()
+    await finishPublicRead()
+    await page.context().clearCookies()
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await expect(page).toHaveURL(/\/login\?redirect=/)
+    session++
+    // Submit in the same document so Pinia still contains the previous public settings.
+    await page.getByLabel('用户名', { exact: true }).fill(testUsername)
+    await page.getByLabel('密码', { exact: true }).fill(testPassword)
+    await page.getByRole('button', { name: '登录', exact: true }).click()
+    await expect(page).toHaveURL('/admin?section=site')
+    await finishPublicRead()
     expect(monitoring).toEqual([])
   }
   finally {

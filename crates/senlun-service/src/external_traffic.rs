@@ -1398,15 +1398,16 @@ mod tests {
             .dashboard();
         let clients = dashboard["clients"].as_object().unwrap();
         assert_eq!(clients.len(), 3);
-        assert_eq!(clients[&healthy]["selected_traffic"]["status"], "ready");
+        let selected = &clients[&healthy]["selected_traffic"];
+        assert_eq!(selected["status"], "ready");
+        assert_eq!(selected["provider_name"], "synthetic-healthy");
         assert_eq!(
             clients[&healthy]["external_traffic"]["snapshot"]["used_bytes"],
             500
         );
-        assert_eq!(
-            clients[&bad_config]["selected_traffic"]["status"],
-            "sync_failed"
-        );
+        let invalid = &clients[&bad_config]["selected_traffic"];
+        assert_eq!(invalid["status"], "sync_failed");
+        assert!(invalid.get("provider_name").is_none());
         assert!(clients[&bad_config].get("external_traffic").is_none());
         assert_eq!(
             clients[&bad_snapshot]["selected_traffic"]["status"],

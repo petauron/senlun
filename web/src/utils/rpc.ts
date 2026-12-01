@@ -29,6 +29,7 @@ export interface NodeProbe {
 
 export interface SelectedTraffic {
   source: 'local' | 'provider'
+  provider_name?: string
   status: 'ready' | 'unlimited' | 'unconfigured' | 'disabled' | 'authentication_required' | 'sync_failed' | 'no_data' | 'stale' | 'quota_missing'
   used_bytes: number | null
   limit_bytes: number | null
