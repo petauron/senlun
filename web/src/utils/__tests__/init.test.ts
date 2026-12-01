@@ -23,7 +23,7 @@ vi.mock('@/stores/app', () => ({
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => auth,
 }))
-vi.mock('@/utils/api', async (importOriginal) => ({
+vi.mock('@/utils/api', async importOriginal => ({
   ...await importOriginal<typeof import('../api')>(),
   getSharedApi: () => ({ getPublicSettings: mocks.getPublicSettings }),
 }))
