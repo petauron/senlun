@@ -1,5 +1,4 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
-import type { PublicSettings } from '@/utils/api'
 import type { DashboardResponse } from '@/utils/rpc'
 import { watch } from 'vue'
 import { useAppStore } from '@/stores/app'
@@ -23,7 +22,13 @@ class InitManager {
   private requestVersion = 0
   private isDestroyed = false
   private fullRefreshPending = true
+  private monitoringFailed = false
   private settingsLoaded = false
+  private settingsFailed = false
+  private settingsVersion = 0
+  private settingsController: AbortController | null = null
+  private settingsInFlight: Promise<void> | null = null
+  private settingsTimer: ReturnType<typeof setTimeout> | null = null
   private detailHasSample = false
   private lastSnapshotAt = 0
   private lastDashboardStatusKeys = new Set<string>()
@@ -31,8 +36,13 @@ class InitManager {
 
   private readonly onVisibilityChange = (): void => {
     this.invalidate()
-    if (document.visibilityState === 'visible')
+    if (document.visibilityState === 'visible') {
+      void this.ensurePublicSettings()
       void this.poll()
+    }
+    else {
+      this.cancelPublicSettings(false)
+    }
   }
 
   constructor() {
@@ -42,7 +52,7 @@ class InitManager {
       () => auth.epoch,
     ], () => {
       this.invalidate()
-      this.settingsLoaded = false
+      this.cancelPublicSettings(true)
       this.nodesStore.clearNodes()
       this.lastDashboardStatusKeys.clear()
       this.markDetailLoading()
@@ -61,6 +71,26 @@ class InitManager {
     this.inFlight = null
     this.fullRefreshPending = true
     this.detailHasSample = false
+  }
+
+  private cancelPublicSettings(resetLoaded: boolean): void {
+    this.settingsVersion++
+    if (this.settingsTimer !== null) {
+      clearTimeout(this.settingsTimer)
+      this.settingsTimer = null
+    }
+    this.settingsController?.abort()
+    this.settingsController = null
+    this.settingsInFlight = null
+    if (resetLoaded) {
+      this.settingsLoaded = false
+      this.settingsFailed = false
+    }
+  }
+
+  private syncConnectionError(): void {
+    this.appStore.connectionError = this.monitoringFailed
+      || (this.settingsFailed && !this.appStore.publicSettings)
   }
 
   private isCurrent(version: number): boolean {
@@ -93,7 +123,8 @@ class InitManager {
       this.target = target
       this.nodesStore.setDetailState(null)
       this.markDetailLoading()
-      this.appStore.connectionError = false
+      this.monitoringFailed = false
+      this.syncConnectionError()
     }
     if (target.kind !== 'home')
       this.appStore.loading = false
@@ -132,7 +163,8 @@ class InitManager {
       }
       if (target.kind === 'detail' && !this.nodesStore.nodesByUuid.has(target.uuid))
         this.nodesStore.setDetailState({ uuid: target.uuid, status: 'error' })
-      this.appStore.connectionError = true
+      this.monitoringFailed = true
+      this.syncConnectionError()
       const message = error instanceof Error
         ? error.message
         : String(error)
@@ -142,8 +174,8 @@ class InitManager {
         this.inFlight = null
         this.controller = null
         this.appStore.loading = false
-        if ((target.kind !== 'paused' || !this.settingsLoaded) && document.visibilityState === 'visible') {
-          const refreshNow = this.fullRefreshPending && !this.appStore.connectionError
+        if (target.kind !== 'paused' && document.visibilityState === 'visible') {
+          const refreshNow = this.fullRefreshPending && !this.monitoringFailed
           const delay = refreshNow
             ? 0
             : this.getPollInterval()
@@ -159,83 +191,94 @@ class InitManager {
       || (error instanceof ApiError && error.statusCode === 401)
   }
 
-  private applySettledPublicSettings(result: PromiseSettledResult<PublicSettings | undefined>): boolean {
-    if (result.status === 'fulfilled') {
-      if (result.value) {
-        this.appStore.publicSettings = result.value
-        this.settingsLoaded = true
-      }
-      return false
+  private ensurePublicSettings(): Promise<void> {
+    if (this.isDestroyed || document.visibilityState !== 'visible' || this.settingsLoaded)
+      return Promise.resolve()
+    if (this.settingsInFlight)
+      return this.settingsInFlight
+    if (this.settingsTimer !== null) {
+      clearTimeout(this.settingsTimer)
+      this.settingsTimer = null
     }
-    if (this.isAuthError(result.reason))
-      throw result.reason
-    const message = result.reason instanceof Error
-      ? result.reason.message
-      : String(result.reason)
-    console.warn('[Senlun] Public settings refresh failed:', message)
-    return true
+    const version = this.settingsVersion
+    const controller = new AbortController()
+    this.settingsController = controller
+    const finish = () => {
+      if (this.isDestroyed || version !== this.settingsVersion)
+        return
+      this.settingsInFlight = null
+      this.settingsController = null
+      if (!this.settingsLoaded && document.visibilityState === 'visible') {
+        this.settingsTimer = setTimeout(() => {
+          this.settingsTimer = null
+          void this.ensurePublicSettings()
+        }, this.getPollInterval())
+      }
+    }
+    this.settingsInFlight = getSharedApi().getPublicSettings(controller.signal).then((settings) => {
+      if (this.isDestroyed || version !== this.settingsVersion)
+        return
+      this.appStore.publicSettings = settings
+      this.settingsLoaded = true
+      this.settingsFailed = false
+      this.syncConnectionError()
+      finish()
+    }, (error: unknown) => {
+      if (this.isDestroyed || version !== this.settingsVersion || controller.signal.aborted)
+        return
+      if (this.isAuthError(error)) {
+        this.appStore.loading = false
+        destroyInitManager()
+        return
+      }
+      this.settingsFailed = true
+      this.syncConnectionError()
+      const message = error instanceof Error
+        ? error.message
+        : String(error)
+      console.warn('[Senlun] Public settings refresh failed:', message)
+      finish()
+    })
+    return this.settingsInFlight
   }
 
   private async read(target: DashboardTarget, version: number, signal: AbortSignal): Promise<void> {
     if (target.kind === 'paused') {
-      if (!this.settingsLoaded) {
-        const settings = await getSharedApi().getPublicSettings(signal)
-        if (!this.isCurrent(version))
-          return
-        this.appStore.publicSettings = settings
-        this.settingsLoaded = true
-      }
+      await this.ensurePublicSettings()
+      if (!this.isCurrent(version))
+        return
       this.fullRefreshPending = false
-      this.appStore.connectionError = false
+      this.monitoringFailed = false
+      this.syncConnectionError()
       return
     }
 
-    let settingsAttempted = false
-    let settingsFailed = false
-    const startSettings = () => {
-      if (this.settingsLoaded || settingsAttempted)
-        return undefined
-      settingsAttempted = true
-      return getSharedApi().getPublicSettings(signal)
-    }
+    // Keep public settings decoupled so slow or failing metadata never blocks live monitoring.
+    void this.ensurePublicSettings()
 
     const due = Date.now() - this.lastSnapshotAt >= Math.max(30_000, this.getPollInterval())
     if (!this.fullRefreshPending && !due) {
       if (target.kind === 'home') {
-        const [settings, statuses] = await Promise.allSettled([
-          startSettings(),
-          this.rpc.getNodesLatestStatus(undefined, signal),
-        ])
+        const statuses = await this.rpc.getNodesLatestStatus(undefined, signal)
         if (!this.isCurrent(version))
           return
-        if (this.applySettledPublicSettings(settings))
-          settingsFailed = true
-        if (statuses.status === 'rejected')
-          throw statuses.reason
-        this.nodesStore.updateNodeStatuses(statuses.value)
+        this.nodesStore.updateNodeStatuses(statuses)
         for (const key of this.lastDashboardStatusKeys) {
-          if (!Object.hasOwn(statuses.value, key)) {
+          if (!Object.hasOwn(statuses, key)) {
             this.nodesStore.clearNodeStatus(key)
             this.fullRefreshPending = true
           }
         }
-        if (Object.keys(statuses.value).length !== this.lastDashboardStatusKeys.size)
+        if (Object.keys(statuses).length !== this.lastDashboardStatusKeys.size)
           this.fullRefreshPending = true
       }
       else {
         const { uuid } = target
-        const [settings, status] = await Promise.allSettled([
-          startSettings(),
-          this.rpc.getNodesLatestStatus({ uuid }, signal),
-        ])
+        const status = await this.rpc.getNodesLatestStatus({ uuid }, signal)
         if (!this.isCurrent(version))
           return
-        if (this.applySettledPublicSettings(settings))
-          settingsFailed = true
-        if (status.status === 'rejected')
-          throw status.reason
-        if (status.value) {
-          this.nodesStore.updateNodeStatuses({ [uuid]: status.value })
+        if (status) {
+          this.nodesStore.updateNodeStatuses({ [uuid]: status })
           if (!this.detailHasSample) {
             this.detailHasSample = true
             this.fullRefreshPending = true
@@ -253,21 +296,15 @@ class InitManager {
       const params = target.kind === 'detail'
         ? { uuid: target.uuid }
         : undefined
-      const [settings, snapshot] = await Promise.allSettled([
-        startSettings(),
-        this.rpc.getDashboard(params, signal),
-      ])
+      const dashboard = await this.rpc.getDashboard(params, signal)
       if (!this.isCurrent(version))
         return
-      if (this.applySettledPublicSettings(settings))
-        settingsFailed = true
-      if (snapshot.status === 'rejected')
-        throw snapshot.reason
-      this.applyDashboard(target, snapshot.value)
+      this.applyDashboard(target, dashboard)
       this.lastSnapshotAt = Date.now()
       this.fullRefreshPending = false
     }
-    this.appStore.connectionError = settingsFailed && !this.appStore.publicSettings
+    this.monitoringFailed = false
+    this.syncConnectionError()
   }
 
   private applyDashboard(target: Exclude<DashboardTarget, { kind: 'paused' }>, dashboard: DashboardResponse): void {
@@ -313,6 +350,7 @@ class InitManager {
   destroy(): void {
     this.isDestroyed = true
     this.invalidate()
+    this.cancelPublicSettings(true)
     this.stopAuthWatch()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     this.rpc.close()

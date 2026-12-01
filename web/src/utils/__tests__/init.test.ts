@@ -705,6 +705,51 @@ describe('dashboard polling', () => {
     expect(mocks.app.connectionError).toBe(false)
   })
 
+  it('does not block dashboard or fast status polls while public settings are still pending', async () => {
+    const previous = {
+      theme_settings: { dataUpdateInterval: 3 },
+    }
+    const updated = {
+      theme_settings: { dataUpdateInterval: 5 },
+    }
+    const slowSettings = deferred<object>()
+    mocks.getPublicSettings
+      .mockResolvedValueOnce(previous)
+      .mockReturnValueOnce(slowSettings.promise)
+    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
+    mocks.getNodesLatestStatus
+      .mockResolvedValueOnce({
+        [firstId]: { online: true, cpu: 25 },
+      })
+      .mockResolvedValueOnce({
+        [firstId]: { online: true, cpu: 35 },
+      })
+    await initApp()
+    await syncDashboardRoute('login')
+    await syncDashboardRoute('home')
+    const store = useNodesStore()
+    expect(store.dashboardReady).toBe(true)
+    expect(mocks.app.loading).toBe(false)
+    expect(mocks.app.connectionError).toBe(false)
+    expect(mocks.app.publicSettings).toEqual(previous)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(25)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(35)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+
+    slowSettings.resolve(updated)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.app.publicSettings).toEqual(updated)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+  })
+
   it('marks an invalid detail missing locally without a monitoring request', async () => {
     await syncDashboardRoute('instance-detail', 'invalid')
     await vi.advanceTimersByTimeAsync(30_000)
