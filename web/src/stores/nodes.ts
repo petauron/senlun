@@ -84,12 +84,15 @@ interface StatusData {
   cpu: number
   gpu: number | null
   ram: number
+  ram_total?: number
   swap: number
+  swap_total?: number
   load: number
   load5: number
   load15: number
   temp: number | null
   disk: number
+  disk_total?: number
   net_in: number
   net_out: number
   net_total_up: number
@@ -105,18 +108,14 @@ interface DetailState {
   status: 'loading' | 'ready' | 'missing' | 'error'
 }
 
-const EARTH_SNAPSHOT_INTERVAL_MS = 60_000
-
 const useNodesStore = defineStore('nodes', () => {
   // ===== 状态 =====
   const nodes = ref<NodeData[]>([])
   const homeNodeIds = ref<string[]>([])
   const dashboardReady = ref(false)
   const detailState = ref<DetailState | null>(null)
-  const earthNodes = ref<NodeData[]>([])
   const wsConnectionState = ref<WsConnectionState>('disconnected')
   const wsReconnectAttempts = ref<number>(0)
-  let lastEarthSnapshotAt = 0
 
   // ===== 计算属性 =====
   /** 在线节点数量 */
@@ -140,6 +139,13 @@ const useNodesStore = defineStore('nodes', () => {
       ? [node]
       : []
   }))
+
+  const homeNodesByUuid = computed(() => {
+    const members = new Map<string, NodeData>()
+    for (const node of homeNodes.value)
+      members.set(node.uuid, node)
+    return members
+  })
 
   /** 所有分组 */
   const groups = computed(() => {
@@ -237,12 +243,15 @@ const useNodesStore = defineStore('nodes', () => {
       cpu: status.cpu,
       gpu: status.gpu,
       ram: status.ram,
+      mem_total: status.ram_total ?? node.mem_total,
       swap: status.swap,
+      swap_total: status.swap_total ?? node.swap_total,
       load: status.load,
       load5: status.load5,
       load15: status.load15,
       temp: status.temp,
       disk: status.disk,
+      disk_total: status.disk_total ?? node.disk_total,
       net_in: status.net_in,
       net_out: status.net_out,
       selected_traffic: status.selected_traffic ?? node.selected_traffic,
@@ -265,12 +274,15 @@ const useNodesStore = defineStore('nodes', () => {
       cpu: status.cpu,
       gpu: status.gpu,
       ram: status.ram,
+      ram_total: status.ram_total,
       swap: status.swap,
+      swap_total: status.swap_total,
       load: status.load,
       load5: status.load5,
       load15: status.load15,
       temp: status.temp,
       disk: status.disk,
+      disk_total: status.disk_total,
       net_in: status.net_in,
       net_out: status.net_out,
       selected_traffic: status.selected_traffic,
@@ -281,18 +293,6 @@ const useNodesStore = defineStore('nodes', () => {
       connections_udp: status.connections_udp,
       uptime: status.uptime,
     }
-  }
-
-  /**
-   * Earth 视图共享采样快照，避免 globe / maps 各自维护定时器。
-   */
-  function refreshEarthNodes(force = false): void {
-    const now = Date.now()
-    if (!force && now - lastEarthSnapshotAt < EARTH_SNAPSHOT_INTERVAL_MS)
-      return
-
-    earthNodes.value = [...nodes.value]
-    lastEarthSnapshotAt = now
   }
 
   function projectedNode(client: Client, status?: NodeStatus | null): NodeData {
@@ -317,7 +317,6 @@ const useNodesStore = defineStore('nodes', () => {
     else if (index !== -1) {
       nodes.value.splice(index, 1)
     }
-    refreshEarthNodes(true)
   }
 
   function clearNodeStatus(uuid: string): void {
@@ -331,7 +330,6 @@ const useNodesStore = defineStore('nodes', () => {
     sortNodesByWeight()
     homeNodeIds.value = nodes.value.map(node => node.uuid)
     dashboardReady.value = true
-    refreshEarthNodes(true)
   }
 
   /**
@@ -345,8 +343,6 @@ const useNodesStore = defineStore('nodes', () => {
    * 更新节点状态（实时更新）
    */
   function updateNodeStatuses(statuses: Record<string, NodeStatus>): void {
-    let hasChanges = false
-
     Object.entries(statuses).forEach(([uuid, status]) => {
       const index = nodes.value.findIndex(n => n.uuid === uuid)
       if (index === -1)
@@ -357,11 +353,7 @@ const useNodesStore = defineStore('nodes', () => {
         return
 
       nodes.value[index] = updateNodeStatus(node, extractStatusData(status))
-      hasChanges = true
     })
-
-    if (hasChanges)
-      refreshEarthNodes()
   }
 
   /**
@@ -420,7 +412,6 @@ const useNodesStore = defineStore('nodes', () => {
 
     // 按 weight 降序排序
     sortNodesByWeight()
-    refreshEarthNodes(true)
   }
 
   /**
@@ -441,7 +432,6 @@ const useNodesStore = defineStore('nodes', () => {
     homeNodeIds.value = []
     detailState.value = null
     nodes.value = []
-    refreshEarthNodes(true)
   }
 
   return {
@@ -449,9 +439,9 @@ const useNodesStore = defineStore('nodes', () => {
     nodes,
     homeNodeIds,
     homeNodes,
+    homeNodesByUuid,
     dashboardReady,
     detailState,
-    earthNodes,
     wsConnectionState,
     wsReconnectAttempts,
     // 计算属性

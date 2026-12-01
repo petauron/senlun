@@ -1580,7 +1580,12 @@ mod tests {
                     let statuses = result["statuses"].as_object().unwrap();
                     assert_eq!(statuses.len(), 1);
                     assert_eq!(statuses[id]["gpu"], 20.0);
-                    assert_eq!(statuses[id].get("ram_total").is_some(), view == "full");
+                    assert_eq!(statuses[id]["ram_total"], 1024);
+                    assert_eq!(statuses[id]["swap_total"], 0);
+                    assert_eq!(statuses[id]["disk_total"], 1024);
+                    for key in ["client", "collected_time", "clock_skew_ms"] {
+                        assert_eq!(statuses[id].get(key).is_some(), view == "full");
+                    }
                 } else {
                     assert_eq!(result["statuses"], json!({}));
                 }
@@ -1668,9 +1673,6 @@ mod tests {
             "client",
             "collected_time",
             "clock_skew_ms",
-            "ram_total",
-            "swap_total",
-            "disk_total",
             "tcp_connection_count",
             "udp_connection_count",
             "gpus",

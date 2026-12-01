@@ -1,25 +1,13 @@
 <script setup lang="ts">
-import type { EChartsOption } from 'echarts/types/dist/shared'
 import type { NodeData } from '@/stores/nodes'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import VChart from 'vue-echarts'
 import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
 import { useRegionTraffic } from '@/composables/useRegionTraffic'
-import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { ensureWorldMapRegistered } from '@/utils/echartsWorldMap'
-import { getCoordByCode, getCountryCodeFromRegion } from '@/utils/geoHelper'
-import { getRegionDisplayName } from '@/utils/regionHelper'
 import '@/utils/echarts'
-
-interface EarthMapPoint {
-  code: string
-  name: string
-  coord: [number, number]
-  online: number
-  total: number
-}
 
 const props = defineProps<{
   desktop: boolean
@@ -27,189 +15,25 @@ const props = defineProps<{
 }>()
 
 const nodesStore = useNodesStore()
-const displayNodes = computed(() => props.nodes ?? nodesStore.earthNodes)
-const { rateFor, formatRate } = useRegionTraffic(displayNodes)
-const selected = ref('')
-function selectRegion(code: string) {
-  if (rateFor(code).nodes.length) {
-    selected.value = selected.value === code
-      ? ''
-      : code
-  }
-}
-const detailNodes = computed(() =>
-  [
-    ...rateFor(selected.value).nodes,
-  ].sort(
-    (a, b) => Number(b.online) - Number(a.online) || b.net_out + b.net_in - (a.net_out + a.net_in),
-  ),
-)
+const displayNodes = computed(() => props.nodes ?? nodesStore.homeNodes)
 const mapName = ref<string>()
 const loading = ref(true)
 const loadError = ref<string | null>(null)
-
-const regionDisplayNames = typeof Intl.DisplayNames === 'function'
-  ? new Intl.DisplayNames(['zh-Hans'], { type: 'region' })
-  : null
-
-function resolveCountryDisplayName(region: string, code: string): string {
-  const regionName = getRegionDisplayName(region)
-  if (regionName !== region)
-    return regionName
-
-  return regionDisplayNames?.of(code) ?? code
-}
-
-const points = computed<EarthMapPoint[]>(() => {
-  const map = new Map<string, EarthMapPoint>()
-  for (const node of displayNodes.value) {
-    const code = getCountryCodeFromRegion(node.region)
-    if (!code)
-      continue
-    const coord = getCoordByCode(code)
-    if (!coord)
-      continue
-    const current = map.get(code)
-    if (!current) {
-      map.set(code, {
-        code,
-        name: resolveCountryDisplayName(node.region, code),
-        coord,
-        online: node.online ? 1 : 0,
-        total: 1,
-      })
-      continue
-    }
-    current.total += 1
-    current.online += node.online ? 1 : 0
-  }
-
-  return Array.from(map.values()).sort((a, b) => b.online - a.online || b.total - a.total)
-})
-
-const detail = computed(() => points.value.find(p => p.code === selected.value))
+const { points, bands, chartOption, selected, selectRegion, detail, detailNodes, rateFor, formatRate } = useRegionTraffic(displayNodes, mapName)
 const totalServers = computed(() => displayNodes.value.length)
 const onlineServers = computed(() => displayNodes.value.filter(node => node.online).length)
 const offlineServers = computed(() => totalServers.value - onlineServers.value)
 
-const app = useAppStore()
-const shade = (light: string, dark: string) => (app.isDark ? dark : light)
-const bands = computed(() => [
-  {
-    min: 0,
-    label: '0',
-    color: shade('#b4c2c6', '#586772'),
-  },
-  {
-    min: 1,
-    label: '<32 KB/s',
-    color: shade('#a6d6ca', '#355e63'),
-  },
-  {
-    min: 32 * 1024,
-    label: '32–256 KB/s',
-    color: shade('#69b9a5', '#338980'),
-  },
-  {
-    min: 256 * 1024,
-    label: '256 KB/s–1 MB/s',
-    color: shade('#318e7b', '#51b89d'),
-  },
-  {
-    min: 1024 * 1024,
-    label: '≥1 MB/s',
-    color: shade('#136554', '#99e4be'),
-  },
-])
-const mapSeriesData = computed(() =>
-  points.value.map((point) => {
-    const { up, down } = rateFor(point.code)
-    const value = up + down
-    const color = bands.value.filter(b => value >= b.min).at(-1)?.color ?? bands.value[0]!.color
-    return {
-      name: point.code,
-      value,
-      coord: [point.coord[1], point.coord[0]] as [number, number],
-      itemStyle: { areaColor: color, color },
-      emphasis: {
-        itemStyle: {
-          areaColor: color,
-          borderColor: shade('#245d50', '#d9f1e8'),
-        },
-      },
-    }
-  }),
-)
-const callouts = {
-  HK: ['香港', 'left'],
-  TW: ['台湾', 'right'],
-  JP: ['日本', 'top'],
-  SG: ['新加坡', 'bottom'],
-} as const
-const chartOption = computed<EChartsOption>(() => ({
-  animationDurationUpdate: 300,
-  animationEasingUpdate: 'cubicOut',
-  series: [
-    {
-      type: 'map',
-      map: mapName.value,
-      roam: false,
-      selectedMode: false,
-      left: 'center',
-      top: 'middle',
-      height: '90%',
-      aspectScale: 1,
-      emphasis: {
-        label: { show: false },
-        itemStyle: {
-          areaColor: shade('#e3eaec', '#394755'),
-          borderColor: shade('#73968d', '#a3c4c2'),
-          borderWidth: 0.5,
-        },
-      },
-      itemStyle: {
-        areaColor: shade('#e3eaec', '#394755'),
-        borderColor: shade('#bdcbd0', '#26313c'),
-        borderWidth: 0.5,
-      },
-      data: mapSeriesData.value,
-      markPoint: {
-        symbol: 'circle',
-        symbolSize: 5,
-        label: { show: false },
-        data: mapSeriesData.value.map((r) => {
-          const callout = callouts[r.name as keyof typeof callouts]
-          return {
-            name: r.name,
-            coord: r.coord,
-            value: r.value,
-            symbolSize: callout ? 7 : 5,
-            itemStyle: {
-              color: r.itemStyle.color,
-              borderColor: shade('#ffffff', '#e0f4ec'),
-              borderWidth: 1,
-            },
-            label: callout
-              ? {
-                  show: true,
-                  formatter: callout[0],
-                  position: callout[1],
-                  distance: 3,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: shade('#23463e', '#f0f7f5'),
-                  backgroundColor: shade('#f3faf7', '#14212a'),
-                  padding: [4, 5] as [number, number],
-                  borderRadius: 3,
-                }
-              : { show: false },
-          }
-        }),
-      },
-      label: { show: false },
-    },
-  ],
-}))
+const regionRows = ref<HTMLElement>()
+watch(points, async () => {
+  const focused = document.activeElement
+  if (!(focused instanceof HTMLButtonElement) || !regionRows.value?.contains(focused))
+    return
+  // Moving a keyed region row when its online count changes can blur the button.
+  await nextTick()
+  if (focused.isConnected && document.activeElement === document.body)
+    focused.focus({ preventScroll: true })
+})
 
 watch(
   () => props.desktop,
@@ -255,7 +79,7 @@ watch(
           <b>收发合计</b><span v-for="band in bands" :key="band.min"><i :style="{ background: band.color }" />{{ band.label }}</span>
         </div>
       </div>
-      <div class="region-counts" aria-label="地区上下行速率">
+      <div ref="regionRows" class="region-counts" aria-label="地区上下行速率">
         <h3 v-if="desktop">
           地区流量
         </h3>
@@ -270,7 +94,7 @@ watch(
           :aria-expanded="selected === p.code"
           @click="selectRegion(p.code)"
         >
-          <span class="place">{{ p.name }}</span><span>{{ p.online }}/{{ p.total }}</span> <span class="up">{{ formatRate(rateFor(p.code).up) }}</span><span class="down">{{ formatRate(rateFor(p.code).down) }}</span>
+          <span class="place">{{ p.name }}</span><span>{{ p.online }}/{{ p.nodes.length }}</span> <span class="up">{{ formatRate(rateFor(p.code).up) }}</span><span class="down">{{ formatRate(rateFor(p.code).down) }}</span>
         </button>
       </div>
       <section v-if="detail" class="traffic-detail" aria-label="地区节点速率">

@@ -91,11 +91,6 @@ const groupNodeList = computed(() => {
   return nodesStore.homeNodes.filter(matchesSelection)
 })
 
-const sampledGroupNodeList = computed(() => {
-  const members = new Set(nodesStore.homeNodeIds)
-  return nodesStore.earthNodes.filter(node => members.has(node.uuid) && matchesSelection(node))
-})
-
 const nodeList = computed(() => {
   let filtered = groupNodeList.value
   if (debouncedSearchText.value.trim()) {
@@ -149,7 +144,6 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
     <NodeGeneralCards
       v-else-if="appStore.earthViewMode !== 'hide'"
       :nodes="groupNodeList"
-      :globe-nodes="sampledGroupNodeList"
       :transition-key="appStore.nodeSelectedGroup"
     />
 

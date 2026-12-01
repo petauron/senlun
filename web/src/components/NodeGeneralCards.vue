@@ -18,9 +18,9 @@ import {
 } from '@/utils/financeHelper'
 import { formatBytesPerSecondSplit, formatBytesSplit } from '@/utils/helper'
 import { summarizeNodeCapacity } from '@/utils/nodeSummary'
-import FlatMap from './NodeEarthMaps.vue'
+import NodeEarthMaps from './NodeEarthMaps.vue'
 
-const props = defineProps<{ nodes: NodeData[], globeNodes: NodeData[], transitionKey?: string }>()
+const props = defineProps<{ nodes: NodeData[], transitionKey?: string }>()
 const app = useAppStore()
 const showRegions = computed(() => app.earthViewMode !== 'cards')
 const desktop = useMediaQuery('(min-width: 641px)')
@@ -148,7 +148,7 @@ const financeDisclosure = computed(() =>
     <button v-if="showRegions && !desktop" type="button" class="disclosure" :aria-expanded="trafficOpen" @click="trafficOpen = !trafficOpen">
       地区流量 <span>{{ trafficOpen ? '−' : '+' }}</span>
     </button>
-    <FlatMap v-if="showRegions && (desktop || trafficOpen)" :desktop="desktop" :nodes="globeNodes" />
+    <NodeEarthMaps v-if="showRegions && (desktop || trafficOpen)" :desktop="desktop" :nodes="props.nodes" />
     <button v-if="!desktop" type="button" class="disclosure" :aria-expanded="resourcesOpen" @click="resourcesOpen = !resourcesOpen">
       资源与费用 <span>{{ resourcesOpen ? '−' : '+' }}</span>
     </button>

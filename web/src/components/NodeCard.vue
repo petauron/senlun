@@ -70,17 +70,46 @@ const trafficMode = computed(() => {
     return '服务商计费方向未知'
   return localTrafficModes[props.node.traffic_limit_type] ?? '本地计数方式未知'
 })
-const externalTraffic = computed(() => props.node.external_traffic)
-const externalTrafficStale = computed(() => {
-  const source = externalTraffic.value
-  return !source?.snapshot || source.status !== 'ok'
-    || Date.now() - source.last_success_unix_ms > 90 * 60 * 1000
+const selectedQuota = computed(() => {
+  const selection = selectedTraffic.value
+  if (selection?.status === 'unlimited')
+    return '∞'
+  return selection?.limit_bytes
+    ? formatTrafficQuota(selection.limit_bytes)
+    : '额度未知'
 })
-const externalTrafficPercentage = computed(() => {
-  const snapshot = externalTraffic.value?.snapshot
-  return snapshot?.limit_bytes
-    ? Math.min((snapshot.used_bytes / snapshot.limit_bytes) * 100, 100)
-    : 0
+const providerTraffic = computed(() => {
+  const selection = selectedTraffic.value
+  const external = props.node.external_traffic
+  const staleAfter = 90 * 60 * 1000
+  if (selection?.source === 'provider') {
+    if (selection.status === 'unconfigured' || selection.status === 'disabled')
+      return null
+
+    return {
+      name: external?.name || '服务商',
+      used: selection.used_bytes,
+      quota: selectedQuota.value,
+      percentage: selection.percentage,
+      stale: selection.used_bytes == null || (selection.status !== 'ready' && selection.status !== 'unlimited')
+        || (selection.last_success_unix_ms != null && Date.now() - selection.last_success_unix_ms > staleAfter),
+    }
+  }
+
+  if (!external)
+    return null
+  const snapshot = external.snapshot
+  return {
+    name: external.name,
+    used: snapshot?.used_bytes,
+    quota: snapshot?.limit_bytes == null
+      ? '未提供额度'
+      : formatTrafficQuota(snapshot.limit_bytes),
+    percentage: snapshot?.limit_bytes
+      ? snapshot.used_bytes / snapshot.limit_bytes * 100
+      : null,
+    stale: !snapshot || external.status !== 'ok' || Date.now() - external.last_success_unix_ms > staleAfter,
+  }
 })
 const customTags = computed(() => getNodeDisplayTags(props.node.tags))
 </script>
@@ -194,7 +223,7 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
             >
               <div class="text-[11px] text-muted-foreground truncate">
                 {{ selectedTraffic?.used_bytes === null || selectedTraffic?.used_bytes === undefined ? '暂无用量' : formatBytes(selectedTraffic.used_bytes) }} /
-                {{ selectedTraffic?.status === 'unlimited' ? '∞' : selectedTraffic?.limit_bytes ? formatTrafficQuota(selectedTraffic.limit_bytes) : '额度未知' }}
+                {{ selectedQuota }}
               </div>
               <template #content>
                 <div class="flex items-center justify-between gap-3 whitespace-nowrap">
@@ -216,20 +245,20 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
             </p>
           </div>
         </div>
-        <div v-if="externalTraffic" role="group" class="border-t border-border/60 pt-2 text-xs" aria-label="服务商记录流量">
+        <div v-if="providerTraffic" role="group" class="border-t border-border/60 pt-2 text-xs" aria-label="服务商记录流量">
           <div class="flex items-center justify-between gap-2">
-            <span class="min-w-0 truncate text-muted-foreground" :title="externalTraffic.name">服务商流量 · {{ externalTraffic.name }}</span>
-            <span v-if="externalTrafficStale" class="shrink-0 font-medium text-foreground">{{ externalTraffic.snapshot ? '上次值' : '待同步' }}</span>
+            <span class="min-w-0 truncate text-muted-foreground" :title="providerTraffic.name">服务商流量 · {{ providerTraffic.name }}</span>
+            <span v-if="providerTraffic.stale" class="shrink-0 font-medium text-foreground">{{ providerTraffic.used == null ? '待同步' : '上次值' }}</span>
           </div>
-          <template v-if="externalTraffic.snapshot">
+          <template v-if="providerTraffic.used != null">
             <div class="mt-1 flex items-center justify-between gap-2">
               <span class="text-muted-foreground">计费已用</span>
-              <span class="font-medium">{{ formatBytes(externalTraffic.snapshot.used_bytes) }} / {{ externalTraffic.snapshot.limit_bytes === null ? '未提供额度' : formatTrafficQuota(externalTraffic.snapshot.limit_bytes) }}</span>
+              <span class="font-medium">{{ formatBytes(providerTraffic.used) }} / {{ providerTraffic.quota }}</span>
             </div>
             <ProgressThin
-              v-if="externalTraffic.snapshot.limit_bytes"
-              class="mt-1" :percentage="externalTrafficPercentage"
-              :status="externalTrafficStale ? 'warning' : 'success'" :height="4"
+              v-if="providerTraffic.percentage != null"
+              class="mt-1" :percentage="Math.min(providerTraffic.percentage, 100)"
+              :status="providerTraffic.stale ? 'warning' : 'success'" :height="4"
             />
           </template>
           <p v-else class="mt-1 text-muted-foreground">
