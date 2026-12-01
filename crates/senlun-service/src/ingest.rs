@@ -15,6 +15,13 @@ const MAX_BATCH_DELAY: Duration = Duration::from_secs(1);
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngestOutcome {
+    Inserted,
+    Deduplicated,
+    ProbesAccepted,
+}
+
 pub(crate) enum Input {
     Snapshot {
         token_hash: String,
@@ -43,7 +50,7 @@ impl Input {
 }
 struct Pending {
     input: Input,
-    reply: oneshot::Sender<Result<(), ApiError>>,
+    reply: oneshot::Sender<Result<IngestOutcome, ApiError>>,
     _lease: Option<Arc<session_gate::SessionLease>>,
 }
 pub(crate) struct Ingestor {
@@ -105,7 +112,7 @@ impl Ingestor {
         Self { sender }
     }
 
-    pub(crate) async fn submit(&self, input: Input) -> Result<(), ApiError> {
+    pub(crate) async fn submit(&self, input: Input) -> Result<IngestOutcome, ApiError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .try_send(Pending {
@@ -127,7 +134,7 @@ impl Storage {
     fn ingest_batch(
         &self,
         inputs: &[&Input],
-    ) -> Result<Vec<Result<(), StorageError>>, StorageError> {
+    ) -> Result<Vec<Result<IngestOutcome, StorageError>>, StorageError> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -161,17 +168,18 @@ impl Storage {
                     batch,
                     received_at,
                 } => {
-                    if inputs.len() == 1 {
+                    let result = if inputs.len() == 1 {
                         Self::ingest_probes_tx(&tx, token, batch, *received_at)
                     } else {
                         Self::ingest_probes_with_tasks(&tx, token, batch, *received_at, &mut tasks)
-                    }
+                    };
+                    result.map(|()| IngestOutcome::ProbesAccepted)
                 }
             };
             match result {
-                Ok(()) => {
+                Ok(outcome) => {
                     tx.execute_batch("RELEASE ingest_item")?;
-                    results.push(Ok(()));
+                    results.push(Ok(outcome));
                 }
                 Err(error @ StorageError::Database(_)) => return Err(error),
                 Err(error) => {
@@ -200,6 +208,7 @@ impl Storage {
             received_at,
         }])?
         .remove(0)
+        .map(|_| ())
     }
     #[cfg(test)]
     pub(crate) fn ingest_probes(
@@ -214,6 +223,7 @@ impl Storage {
             received_at,
         }])?
         .remove(0)
+        .map(|_| ())
     }
 }
 
@@ -250,7 +260,9 @@ fn expand_snapshot(
     if profile.operating_system.is_empty() || profile.hash() != snapshot.host_profile_hash {
         return Err(StorageError::Conflict("host profile mismatch"));
     }
+    // The handler checked the dynamic fields. The stored profile is only known here.
     let full = snapshot.clone().into_full(profile);
-    crate::validate_snapshot(&full).map_err(|_| StorageError::InvalidInput("invalid snapshot"))?;
+    crate::validate_snapshot_profile(&full)
+        .map_err(|_| StorageError::InvalidInput("invalid snapshot"))?;
     Ok((node, full))
 }
