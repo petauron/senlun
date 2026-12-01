@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
-import { getSharedApi } from '@/utils/api'
+import { ApiError, getSharedApi } from '@/utils/api'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices } from '@/utils/ipUnlock'
 import { getIpScoreGrade, nodeBadgeClass } from '@/utils/nodeBadges'
 
@@ -195,9 +195,15 @@ async function detectUnlock() {
       message.value = '已发起轻量解锁探测，探针领取后返回结果（通常 15–30 秒）。'
     }
   }
-  catch {
-    if (!disposed && props.node.uuid === uuid && family.value === selectedFamily)
-      message.value = '暂未发起解锁检测，请确认节点在线及探针已更新，或稍后重试。'
+  catch (error) {
+    if (!disposed && props.node.uuid === uuid && family.value === selectedFamily) {
+      if (error instanceof ApiError && error.statusCode === 429)
+        message.value = '解锁检测请求过于频繁，请稍后重试。'
+      else if (error instanceof ApiError && error.statusCode === 409 && error.message === 'unlock_check_busy')
+        message.value = '解锁检测进行中，请等待完成后再试。'
+      else
+        message.value = '暂未发起解锁检测，请确认节点在线及探针已更新，或稍后重试。'
+    }
   }
   finally {
     submittingUnlock.value = false
