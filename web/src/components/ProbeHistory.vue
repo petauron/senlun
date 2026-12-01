@@ -1088,7 +1088,9 @@ function exportPng(): void {
                 </Button>
               </div>
               <p v-if="data.history_resolution_ms" class="mt-3 text-xs text-muted-foreground">
-                较早历史最粗按{{ historyResolutionLabel(data.history_resolution_ms) }}汇总，峰值、失败次数和延迟分位数保留。
+                较早历史{{ data.history_resolution_ms > 60_000
+                  ? '最粗按'
+                  : '按' }}{{ historyResolutionLabel(data.history_resolution_ms) }}汇总，峰值、失败次数和延迟分位数保留。
               </p>
             </details>
             <p v-if="exportError" role="alert" class="px-4 pb-3 text-sm text-destructive">{{ exportError }}</p>
