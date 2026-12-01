@@ -645,7 +645,7 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps a succeeded dashboard when public settings fail after login and retries settings on fast ticks', async () => {
+  it('keeps a succeeded dashboard when public settings fail after login and reschedules after retry', async () => {
     const previous = {
       theme_settings: { dataUpdateInterval: 3 },
     }
@@ -672,9 +672,14 @@ describe('dashboard polling', () => {
 
     await vi.advanceTimersByTimeAsync(3000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
     expect(mocks.app.publicSettings).toEqual(updated)
+
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
 
     await vi.advanceTimersByTimeAsync(5000)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
