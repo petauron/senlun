@@ -277,8 +277,12 @@ const summaryNode = computed<ManagedNode | undefined>(() => {
   return {
     ...node,
     ...committed.submitted.draft,
+    estimated_expiry_unix_ms: committed.submitted.draft.expired_at_unix_ms === node.expired_at_unix_ms
+      ? node.estimated_expiry_unix_ms
+      : undefined,
   }
 })
+const summaryExpiry = computed(() => summaryNode.value?.estimated_expiry_unix_ms ?? summaryNode.value?.expired_at_unix_ms)
 const hasStaleDerivedTrafficDetails = computed(() => {
   const node = selected.value
   const committed = currentPendingCommittedSave.value
@@ -1346,12 +1350,14 @@ async function save(): Promise<void> {
   }
   const normalizedRemark = normalizePublicRemark(draft.value.public_remark)
   const numericQuota = Number(quotaGiB.value) || 0
+  const baseline = savedBaseline.value
+  const editedExpiry = expires.value ? new Date(expires.value).getTime() : null
   const node: NodeDraftForm = {
     ...cloneNodeDraft(draft.value),
     public_remark: normalizedRemark,
-    expired_at_unix_ms: expires.value
-      ? new Date(expires.value).getTime()
-      : null,
+    expired_at_unix_ms: baseline && expires.value === baseline.expires
+      ? baseline.draft.expired_at_unix_ms
+      : editedExpiry,
     traffic_limit_bytes: Math.round(numericQuota * 1024 ** 3),
   }
   const submittedExpires = expires.value
@@ -1375,6 +1381,7 @@ async function save(): Promise<void> {
       if (!draft.value || draft.value.id !== node.id)
         return
       draft.value.public_remark = normalizedRemark
+      draft.value.expired_at_unix_ms = node.expired_at_unix_ms
       quotaGiB.value = numericQuota
       newTagText.value = ''
       tagError.value = ''
@@ -2096,12 +2103,15 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   </p>
                 </dd>
               </div>
-              <div v-if="summaryNode.price > 0 || summaryNode.expired_at_unix_ms != null" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <div v-if="summaryNode.price > 0 || summaryExpiry != null" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
                   费用与周期
                 </dt>
                 <dd class="font-medium text-foreground">
                   {{ summaryNode.price }} {{ summaryNode.currency }} / {{ summaryNode.billing_cycle_days }} 天{{ summaryNode.auto_renewal ? ' · 自动续费' : '' }}
+                  <p v-if="summaryExpiry != null" class="text-xs text-muted-foreground">
+                    {{ summaryNode.estimated_expiry_unix_ms != null ? '推算到期' : '到期' }}：{{ utcTime(summaryExpiry) }}
+                  </p>
                 </dd>
               </div>
             </dl>
@@ -2326,11 +2336,21 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       <label class="grid gap-1.5 text-sm">每周期价格<Input v-model="draft.price" class="h-11" type="number" min="0" max="1000000000" step="0.01" required /></label>
                       <label class="grid gap-1.5 text-sm">币种（大写三字母）<Input v-model="draft.currency" class="h-11" placeholder="USD" pattern="[A-Z]{3}" minlength="3" maxlength="3" required /></label>
                       <label class="grid gap-1.5 text-sm">计费周期（天）<Input v-model="draft.billing_cycle_days" class="h-11" type="number" min="0" max="36500" step="1" required /></label>
-                      <label class="grid gap-1.5 text-sm">到期时间（本地时间）<Input v-model="expires" class="h-11" type="datetime-local" /></label>
+                      <label class="grid gap-1.5 text-sm">手工登记到期时间（本地时间）<Input v-model="expires" class="h-11" type="datetime-local" /></label>
                       <label class="flex min-h-11 items-center gap-2 text-sm">
                         <input v-model="draft.auto_renewal" type="checkbox" class="size-4 accent-primary">
                         自动续费标记
                       </label>
+                      <label class="flex min-h-11 items-center gap-2 text-sm">
+                        <input v-model="draft.auto_extend_expiry" type="checkbox" class="size-4 accent-primary">
+                        在线后自动顺延到期日
+                      </label>
+                      <p v-if="summaryNode.estimated_expiry_unix_ms != null && expires === savedBaseline?.expires" class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
+                        当前推算到期：{{ utcTime(summaryNode.estimated_expiry_unix_ms) }}。编辑手工登记时间可重新设定账期。
+                      </p>
+                      <p v-if="draft.auto_extend_expiry" class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
+                        填写计费周期和到期时间后，系统会在到期后收到新上报时顺延一期。月付、季付、半年付和年付按 UTC 自然月计算。
+                      </p>
                       <p class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
                         这些信息用于资产记录和提醒，Senlun 不会执行支付或扣款。
                       </p>

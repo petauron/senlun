@@ -137,6 +137,7 @@ export interface Client {
   auto_renewal: boolean
   currency: string
   expired_at: string
+  expiry_estimated?: boolean
   group: string
   tags: string
   hidden: boolean

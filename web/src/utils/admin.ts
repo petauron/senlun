@@ -34,6 +34,8 @@ export interface ManagedNode {
   billing_cycle_days: number
   expired_at_unix_ms: number | null
   auto_renewal: boolean
+  auto_extend_expiry?: boolean
+  estimated_expiry_unix_ms?: number
   traffic_source?: 'local' | 'provider'
   selected_traffic?: SelectedTraffic
   traffic_limit_bytes: number
@@ -201,6 +203,7 @@ export function nodeMetadata(node: ManagedNode): ManagedNode {
     billing_cycle_days,
     expired_at_unix_ms,
     auto_renewal,
+    ...(node.auto_extend_expiry === undefined ? {} : { auto_extend_expiry: node.auto_extend_expiry }),
     traffic_source: traffic_source ?? 'local',
     traffic_limit_bytes,
     traffic_limit_type,

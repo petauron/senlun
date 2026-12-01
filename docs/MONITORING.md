@@ -118,6 +118,25 @@ carrier probes keep their existing format.
 
 ## Alerts and notifications
 
+Administrators can enable **Extend expiry after a new report** per node. This
+setting is independent of the automatic-renewal asset label. The Service
+advances the expiry by one cycle only when an active node is still online and
+the Service received a snapshot strictly after its effective expiry. If one
+cycle would leave the date at or before the current time, the expiry stays due
+for manual correction.
+
+Calendar calculations use UTC and follow the
+[Komari cycle ranges](https://github.com/komari-monitor/komari/blob/1.6.2/utils/renewal/renewal.go#L49-L66).
+The existing cycle values 27–32, 87–95,
+175–185, 360–370, 720–750, 1080–1150, and 1800–1850 days map to 1, 3, 6,
+12, 24, 36, and 60 calendar months, respectively. Other positive values use
+fixed days. Short months use their last day and the next cycle retains the
+original billing day. The estimate is shown separately from the recorded
+date, is used by expiry alerts, and records the previous and new dates in
+the audit log. Editing the recorded date replaces the estimate. Turning off
+automatic extension stops further changes and retains the last estimate
+until the administrator edits the recorded date.
+
 Rules monitor offline state, CPU/memory/disk utilization, traffic-limit percentage
 or days until expiry. Traffic uses the node's selected local/provider source,
 shared with its card/list display; unknown provider usage never falls back to

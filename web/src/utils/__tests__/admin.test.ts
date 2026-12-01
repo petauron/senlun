@@ -20,6 +20,7 @@ describe('node metadata updates', () => {
       billing_cycle_days: 30,
       expired_at_unix_ms: null,
       auto_renewal: false,
+      auto_extend_expiry: true,
       traffic_source: 'local',
       traffic_limit_bytes: 1024,
       traffic_limit_type: 'sum',
@@ -31,9 +32,11 @@ describe('node metadata updates', () => {
       traffic_used_down: 100,
       disabled_at_ms: null,
       traffic_next_reset_unix_ms: 1_800_000_000_000,
+      estimated_expiry_unix_ms: 1_800_000_000_000,
     }
     expect(nodeMetadata(stateNode)).toEqual(metadata)
     expect(nodeMetadata(stateNode)).not.toHaveProperty('traffic_used_up')
+    expect(nodeMetadata(stateNode)).not.toHaveProperty('estimated_expiry_unix_ms')
     expect(nodeMetadata({ ...stateNode, traffic_reset_day: 29 }).traffic_reset_day).toBe(29)
   })
 })
