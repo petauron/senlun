@@ -289,10 +289,16 @@ fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
         .unwrap();
         let channel = r#"{"id":"ch-1","name":"wh","kind":"webhook","url":"https://example.invalid/wh","enabled":true}"#;
         let rule = r#"{"id":"rule-traffic","name":"quota","node_ids":[],"metric":"traffic","threshold":80.0,"duration_seconds":0,"cooldown_seconds":60,"channel_ids":["ch-1"],"enabled":true}"#;
-        db.execute("INSERT INTO alert_channels(id,data) VALUES('ch-1',?1)", [channel])
-            .unwrap();
-        db.execute("INSERT INTO alert_rules(id,data) VALUES('rule-traffic',?1)", [rule])
-            .unwrap();
+        db.execute(
+            "INSERT INTO alert_channels(id,data) VALUES('ch-1',?1)",
+            [channel],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO alert_rules(id,data) VALUES('rule-traffic',?1)",
+            [rule],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO alert_incidents(
                  id,node_id,rule_id,status,message,opened_at_ms,updated_at_ms,last_sent_at_ms,firing_notified,recovery_pending
