@@ -1654,7 +1654,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_compaction_drains_history_while_agents_report() {
-        let compacting = startup_snapshot_load(32).await;
+        let compacting = startup_snapshot_load(128).await;
         assert_eq!(compacting.unavailable, 0, "compaction rejected a report");
         assert!(
             compacting.acked_during_compaction > 0,
