@@ -291,7 +291,7 @@ test('probe CRUD executes on the local Agent and exposes real result history', a
     await expect(page.getByRole('dialog', { name: 'e2e-node 延迟 / 失败率' })).toBeVisible()
     await page.keyboard.press('Escape')
     await page.goto(`/instance/${id}`)
-    await expect(page.getByLabel('探测历史时间范围').getByRole('tab', { name: '1 小时', exact: true })).toHaveAttribute('data-state', 'active')
+    await expect(page.getByRole('tablist', { name: '历史图表时间范围' }).getByRole('tab', { name: '1h', exact: true })).toHaveAttribute('data-state', 'active')
     const overview = page.getByRole('group', { name: `线路 ${name}`, exact: true })
     await expect(overview).toContainText(name)
     await expect(overview).toContainText('ms')

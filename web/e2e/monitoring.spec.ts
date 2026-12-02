@@ -474,8 +474,19 @@ test('the detail history range drives resource, carrier and directional peer cha
   const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
   await ranges.getByRole('tab', { name: '6h', exact: true }).click()
   await Promise.all([peerRequest, carrierRequest, loadRequest])
-  await ranges.getByRole('tab', { name: '1d', exact: true }).click()
-  await expect(page.getByText(/^按15 分钟汇总/)).toBeVisible()
+  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按5 分钟汇总')
+
+  const dayHistory = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.pathname.endsWith('/peer-latency/history') && url.searchParams.get('hours') === '24'
+  })
+  const dayTab = ranges.getByRole('tab', { name: '1d', exact: true })
+  await dayTab.click()
+  await expect(dayTab).toHaveAttribute('data-state', 'active')
+  const response = await dayHistory
+  expect(response.ok()).toBe(true)
+  expect((await response.json()).bucket_ms).toBe(900_000)
+  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按15 分钟汇总')
   await expect(page.getByText(/查看最近.+(条记录|个采样点的数据表)/)).toHaveCount(0)
 })
 

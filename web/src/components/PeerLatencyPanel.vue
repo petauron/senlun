@@ -400,7 +400,7 @@ const charts = computed(() => {
 
       <template v-if="history && trend.length">
         <p class="text-xs text-foreground/75">
-          按{{ historyResolutionLabel(history.bucket_ms) }}汇总。探测不可用和 ICMP 未确认发包的样本不计入比率。
+          <span data-testid="peer-history-resolution">按{{ historyResolutionLabel(history.bucket_ms) }}汇总</span>。探测不可用和 ICMP 未确认发包的样本不计入比率。
         </p>
         <dl class="grid min-w-0 grid-cols-1 gap-2.5 tabular-nums sm:grid-cols-2 xl:grid-cols-4">
           <div v-for="line in trend" :key="line.label" class="min-w-0 rounded-lg border px-3 py-2.5" :class="line.rateClass">

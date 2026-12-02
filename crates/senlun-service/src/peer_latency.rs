@@ -267,8 +267,7 @@ fn legacy_families(ipv6: &str) -> PeerProbeFamilies {
     // no registered IPv4 address, but IPv6 requires an explicit declaration.
     let ipv6 = ipv6
         .parse::<IpAddr>()
-        .ok()
-        .is_some_and(|ip| ip.is_ipv6() && crate::ip_info::public_ip(ip));
+        .is_ok_and(|ip| ip.is_ipv6() && crate::ip_info::public_ip(ip));
     PeerProbeFamilies::from_routes(true, ipv6)
 }
 

@@ -576,7 +576,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            run(Client::new(), Client::new(), url, "test-token".to_owned()),
+            run(Client::new(), url, "test-token".to_owned()),
         )
         .await
         .expect("worker should stop after HTTP 401");
