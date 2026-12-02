@@ -11,7 +11,6 @@ function buildSyntheticNodes(baseNode: Record<string, unknown>, extraCount = 0) 
       group: 'Asia',
       hidden: false,
       disabled: false,
-      traffic_source: 'local',
       public_remark: 'Primary Singapore edge',
     },
     {
@@ -22,7 +21,6 @@ function buildSyntheticNodes(baseNode: Record<string, unknown>, extraCount = 0) 
       group: 'Asia',
       hidden: true,
       disabled: false,
-      traffic_source: 'local',
       public_remark: 'Hidden Tokyo staging',
     },
     {
@@ -33,8 +31,7 @@ function buildSyntheticNodes(baseNode: Record<string, unknown>, extraCount = 0) 
       group: 'Americas',
       hidden: false,
       disabled: true,
-      traffic_source: 'provider',
-      public_remark: 'Provider metered relay',
+      public_remark: 'Disabled edge relay',
     },
   ]
   const extras = Array.from({ length: extraCount }, (_, index) => ({
@@ -43,9 +40,8 @@ function buildSyntheticNodes(baseNode: Record<string, unknown>, extraCount = 0) 
     name: `Scroll Node ${index + 1}`,
     region: 'EU',
     group: 'Europe',
-    hidden: false,
+    hidden: true,
     disabled: false,
-    traffic_source: 'provider',
     public_remark: `Synthetic list item ${index + 1}`,
   }))
   return [
@@ -107,7 +103,6 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.getByRole('option', { name: '全部', exact: true })).toBeVisible()
   await expect(page.getByRole('option', { name: '已隐藏', exact: true })).toBeVisible()
   await expect(page.getByRole('option', { name: '凭据已撤销', exact: true })).toBeVisible()
-  await expect(page.getByRole('option', { name: '服务商流量', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
 
   // Clearing search must return focus to the search input instead of dropping focus to body.
@@ -161,7 +156,7 @@ test('node management supports searchable/filterable workflows, context restorat
 
     // Viewing monitor (/instance/:id) and navigating back restores search, filter, and selected non-first node context.
     await statusFilter.click()
-    await page.getByRole('option', { name: '服务商流量', exact: true }).click()
+    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
     await searchInput.fill('Scroll Node 12')
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
@@ -170,7 +165,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.goBack()
     await expect(page).toHaveURL(/section=nodes&node=dd000021-/)
     await expect(searchInput).toHaveValue('Scroll Node 12')
-    await expect(statusFilter).toContainText('服务商流量')
+    await expect(statusFilter).toContainText('已隐藏')
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '清空', exact: true }).click()
     await list.getByRole('button', { name: /Alpha SG/ }).click()
@@ -183,8 +178,8 @@ test('node management supports searchable/filterable workflows, context restorat
     expect(listOverflow).toBeLessThanOrEqual(0)
 
     await statusFilter.click()
-    await page.getByRole('option', { name: '服务商流量', exact: true }).click()
-    await expect(statusFilter).toContainText('服务商流量')
+    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
+    await expect(statusFilter).toContainText('已隐藏')
     await searchInput.fill('Scroll Node')
     await expect(list.getByRole('button')).toHaveCount(14)
 
@@ -234,7 +229,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await backButton.click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(statusFilter).toContainText('服务商流量')
+    await expect(statusFilter).toContainText('已隐藏')
     await expect(page.getByRole('status').filter({ hasText: '已保存节点「Scroll Node 12」' })).toBeVisible()
     const returnedButton = list.getByRole('button', { name: /Scroll Node 12/ })
     await expect(returnedButton).toBeFocused()
@@ -255,7 +250,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.getByRole('button', { name: '返回节点列表' }).click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(statusFilter).toContainText('服务商流量')
+    await expect(statusFilter).toContainText('已隐藏')
     await expect(list.getByRole('button', { name: /Scroll Node 12/ })).toBeFocused()
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
   }
@@ -630,9 +625,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Asia',
       hidden: index === 0,
       disabled: false,
-      traffic_source: index >= 4
-        ? 'provider'
-        : 'local',
       public_remark: `Synthetic SG node ${index + 1}`,
     })),
     ...Array.from({ length: 5 }, (_, index) => ({
@@ -643,9 +635,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Asia',
       hidden: index === 0,
       disabled: false,
-      traffic_source: index === 0
-        ? 'provider'
-        : 'local',
       public_remark: `Synthetic JP node ${index + 1}`,
     })),
     ...Array.from({ length: 5 }, (_, index) => ({
@@ -658,7 +647,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Asia',
       hidden: false,
       disabled: false,
-      traffic_source: 'local',
       public_remark: `Synthetic HK node ${index + 1}`,
     })),
     ...Array.from({ length: 5 }, (_, index) => ({
@@ -669,9 +657,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Americas',
       hidden: false,
       disabled: index === 0,
-      traffic_source: index === 0
-        ? 'provider'
-        : 'local',
       public_remark: `Synthetic US node ${index + 1}`,
     })),
     ...Array.from({ length: 4 }, (_, index) => ({
@@ -682,7 +667,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Europe',
       hidden: false,
       disabled: false,
-      traffic_source: 'local',
       public_remark: `Synthetic DE node ${index + 1}`,
     })),
     ...Array.from({ length: 3 }, (_, index) => ({
@@ -697,7 +681,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Europe',
       hidden: false,
       disabled: false,
-      traffic_source: 'local',
       public_remark: `Synthetic EU node ${index + 1}`,
     })),
     {
@@ -708,7 +691,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Misc',
       hidden: true,
       disabled: false,
-      traffic_source: 'local',
       public_remark: 'Synthetic unassigned node 1',
     },
     {
@@ -719,7 +701,6 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
       group: 'Misc',
       hidden: false,
       disabled: false,
-      traffic_source: 'local',
       public_remark: 'Synthetic unassigned node 2',
     },
   ]
@@ -795,7 +776,6 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
     await expect(sg2Row.getByText('SG', { exact: true })).toBeVisible()
     await expect(sg2Row).not.toContainText('30000002')
     await expect(sg2Row).not.toContainText('本地流量')
-    await expect(sg2Row).not.toContainText('服务商流量')
     const sg2Box = await sg2Row.boundingBox()
     expect(sg2Box).not.toBeNull()
     expect(sg2Box!.height).toBeGreaterThanOrEqual(44)
@@ -841,26 +821,25 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
     }
 
     await statusFilter.click()
-    await page.getByRole('option', { name: '服务商流量', exact: true }).click()
-    await expect(page.getByRole('status').filter({ hasText: '显示 2 / 30 台' })).toBeVisible()
-    await expect(list.getByRole('button')).toHaveCount(2)
-    await expect(list.getByRole('button', { name: /Fleet SG 5/ })).toBeVisible()
-    await expect(list.getByRole('button', { name: /Fleet SG 6/ })).toBeVisible()
+    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
+    await expect(page.getByRole('status').filter({ hasText: '显示 1 / 30 台' })).toBeVisible()
+    await expect(list.getByRole('button')).toHaveCount(1)
+    await expect(list.getByRole('button', { name: /Fleet SG 1/ })).toBeVisible()
 
     // Faceted region counts update for active status filter; empty intersection explains active criteria and resets cleanly.
     await regionFilter.click()
-    await expect(page.getByRole('option', { name: 'SG · 新加坡（2）', exact: true })).toBeVisible()
+    await expect(page.getByRole('option', { name: 'SG · 新加坡（1）', exact: true })).toBeVisible()
     await expect(page.getByRole('option', { name: 'DE · 德国（0）', exact: true })).toBeVisible()
     await page.getByRole('option', { name: 'DE · 德国（0）', exact: true }).click()
     await expect(page.getByRole('status').filter({ hasText: '显示 0 / 30 台' })).toBeVisible()
     await expect(page.getByText('没有符合当前搜索或筛选条件的节点。')).toBeVisible()
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：服务商流量')).toBeVisible()
+    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏')).toBeVisible()
 
     await searchInput.fill('relay')
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：服务商流量 · 搜索：“relay”')).toBeVisible()
+    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏 · 搜索：“relay”')).toBeVisible()
     await searchInput.press('Escape')
     await expect(searchInput).toHaveValue('')
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：服务商流量')).toBeVisible()
+    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏')).toBeVisible()
 
     await page.getByRole('button', { name: '重置筛选', exact: true }).click()
     await expect(searchInput).toBeFocused()

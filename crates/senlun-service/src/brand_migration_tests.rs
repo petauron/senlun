@@ -37,6 +37,15 @@ fn schema_four_fixture(directory: &Path, title: &str) -> PathBuf {
     path
 }
 
+fn has_external_traffic_table(db: &Connection) -> bool {
+    db.query_row(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='external_traffic_sources'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .is_ok()
+}
+
 fn migration_backups(directory: &Path) -> Vec<PathBuf> {
     directory
         .read_dir()
@@ -66,13 +75,7 @@ fn brand_migration_backs_up_pair_and_preserves_custom_titles_and_identity() {
                 .unwrap(),
             SCHEMA_VERSION
         );
-        assert!(db
-            .query_row(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='external_traffic_sources'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .is_ok());
+        assert!(!has_external_traffic_table(&db));
         assert_eq!(
             db.query_row("SELECT token_hash FROM nodes WHERE id='node-a'", [], |r| {
                 r.get::<_, String>(0)
@@ -152,14 +155,7 @@ fn external_traffic_migration_from_five_preserves_existing_state_and_backs_up_pa
         .unwrap(),
         150
     );
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM external_traffic_sources", [], |r| r
-            .get::<_, i64>(
-            0
-        ))
-        .unwrap(),
-        0
-    );
+    assert!(!has_external_traffic_table(&db));
     drop(db);
     drop(storage);
 
@@ -243,4 +239,77 @@ fn brand_migration_rejects_missing_metrics_without_replacing_it() {
             .unwrap(),
         4
     );
+}
+
+#[test]
+fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("senlun.db");
+    let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
+    let enrolled = crate::control_tests::enroll_node(&storage);
+    {
+        let db = storage.connection().unwrap();
+        db.execute_batch(
+            "CREATE TABLE external_traffic_sources (
+                node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                config TEXT NOT NULL,
+                credential BLOB NOT NULL,
+                snapshot TEXT,
+                last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+                last_success_ms INTEGER NOT NULL DEFAULT 0,
+                generation TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+             );
+             PRAGMA main.user_version=12;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO external_traffic_sources(
+                 node_id,config,credential,snapshot,last_attempt_ms,last_success_ms,generation,status
+             ) VALUES(?1,'{}',X'',NULL,0,0,'gen','ok')",
+            [&enrolled.node_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO node_options(node_id,data) VALUES(?1,?2)",
+            [
+                enrolled.node_id.as_str(),
+                r#"{"name":"Node A","currency":"USD","traffic_source":"provider","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":15}"#,
+            ],
+        )
+        .unwrap();
+    }
+    drop(storage);
+
+    let migrated = Storage::open(&path, 64 * 1024 * 1024).unwrap();
+    {
+        let db = migrated.connection().unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(!has_external_traffic_table(&db));
+        let raw_options: String = db
+            .query_row(
+                "SELECT data FROM node_options WHERE node_id=?1",
+                [&enrolled.node_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let options: Value = serde_json::from_str(&raw_options).unwrap();
+        assert!(options.get("traffic_source").is_none());
+        assert_eq!(options["traffic_limit_bytes"], 500);
+        assert_eq!(options["traffic_reset_day"], 15);
+    }
+    let state = migrated.admin_state().unwrap();
+    assert_eq!(state["nodes"][0]["traffic_limit_bytes"], 500);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["source"], "local");
+    drop(migrated);
+
+    let backups = migration_backups(directory.path());
+    assert_eq!(backups.len(), 1);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(backups[0].join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["control_schema"], 12);
 }

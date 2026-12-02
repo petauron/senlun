@@ -51,7 +51,6 @@ export function createNodeDraftSnapshot(node: ManagedNode): NodeDraftSnapshot {
       ...nodeMetadata(node),
       ipv4: node.ipv4 ?? '',
       ipv6: node.ipv6 ?? '',
-      traffic_source: node.traffic_source ?? 'local',
       peer_probe: {
         ...(node.peer_probe ?? DEFAULT_PEER_PROBE),
       },
@@ -107,7 +106,6 @@ export function isNodeDraftDirty(
     && sameNumericValue(a.billing_cycle_days, b.billing_cycle_days)
     && a.auto_renewal === b.auto_renewal
     && (a.auto_extend_expiry ?? false) === (b.auto_extend_expiry ?? false)
-    && (a.traffic_source ?? 'local') === (b.traffic_source ?? 'local')
     && a.traffic_limit_type === b.traffic_limit_type
     && sameNumericValue(a.traffic_reset_day, b.traffic_reset_day)
     && a.peer_probe.kind === b.peer_probe.kind
@@ -137,9 +135,6 @@ export function formatNodeDraftBackup(
   const peerProbeText = d.peer_probe.disabled
     ? '已停用'
     : `${d.peer_probe.kind.toUpperCase()} / ${d.peer_probe.family}`
-  const trafficSourceText = (d.traffic_source ?? 'local') === 'provider'
-    ? '服务商记录流量'
-    : '本地网卡周期流量'
   const hiddenText = d.hidden
     ? '是'
     : '否'
@@ -168,7 +163,6 @@ export function formatNodeDraftBackup(
     `到期时间（本地时间）：${current.expires || '（空）'}`,
     `自动续费标记：${autoRenewalText}`,
     `在线后自动顺延到期日：${d.auto_extend_expiry ? '是' : '否'}`,
-    `流量数据来源：${trafficSourceText}`,
     `每周期额度（GiB）：${current.quotaGiB}`,
     `流量计数方式：${d.traffic_limit_type}`,
     `每月重置日（UTC）：${d.traffic_reset_day}`,

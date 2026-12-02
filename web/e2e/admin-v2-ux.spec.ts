@@ -30,7 +30,6 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       disabled: false,
       tags: 'SG<gray>;V4<blue>;1G<violet>',
       public_remark: 'Initial SG remark',
-      traffic_source: 'local',
       traffic_limit_bytes: 500 * 1024 ** 3,
       traffic_reset_day: 1,
       traffic_next_reset_unix_ms: Date.UTC(2026, 11, 1, 0, 0, 0),
@@ -46,7 +45,6 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       disabled: true,
       tags: '',
       public_remark: '',
-      traffic_source: 'provider',
       traffic_limit_bytes: 250 * 1024 ** 3,
       traffic_reset_day: 15,
       traffic_next_reset_unix_ms: Date.UTC(2026, 11, 15, 0, 0, 0),
@@ -136,12 +134,6 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       json: { ok: true },
     })
   })
-  await page.route('**/api/admin/traffic-sources', route => route.fulfill({
-    json: {
-      sources: [],
-      credential_key_ready: false,
-    },
-  }))
   await page.route('**/api/admin/theme/list', route => route.fulfill({
     json: {
       data: {
@@ -210,12 +202,10 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       await expect(page.getByRole('button', { name: '保存节点' })).toHaveCount(0)
       await expect(page.getByRole('button', { name: /高级配置/ })).toHaveCount(0)
 
-      // Provider-metered node keeps local quota & reset clearly scoped to local stats in summary.
+      // Revoked node keeps local quota & reset clearly visible in summary.
       await nodeList.getByRole('button', { name: /Core US 01/ }).click()
       await expect(page.getByRole('heading', { name: 'Core US 01', exact: true })).toBeVisible()
-      await expect(page.getByText('服务商记录流量', { exact: true })).toBeVisible()
       await expect(page.getByText('本地周期额度', { exact: true })).toBeVisible()
-      await expect(page.getByText('仅用于本地统计，不代表服务商额度或计费周期')).toBeVisible()
       await expect(page.getByText('本地下次重置：2026-12-15 00:00:00 UTC')).toBeVisible()
       await expectZeroOverflow()
 
@@ -240,8 +230,6 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       // POST 200 + GET 503 (A) -> definite 400 rejection (B) -> discard B -> read-only resync keeps A, hides stale derived traffic details until synced, and never replays POST.
       await page.getByRole('button', { name: '编辑节点' }).click()
       await page.getByLabel('公开备注').fill('Committed remark awaiting refresh')
-      await page.getByRole('combobox', { name: '流量数据来源' }).click()
-      await page.getByRole('option', { name: '服务商记录流量', exact: true }).click()
       await page.getByLabel('每月重置日（1–31，UTC）').fill('20')
       failNextNodeStateRefresh = true
       await page.getByRole('button', { name: '保存节点' }).click()
@@ -253,7 +241,6 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       await page.getByRole('button', { name: '返回摘要' }).click()
       await expect(page.getByRole('button', { name: '编辑节点' })).toBeVisible()
       await expect(page.getByText('Committed remark awaiting refresh')).toBeVisible()
-      await expect(page.getByText('服务商记录流量', { exact: true })).toBeVisible()
       await expect(page.getByText('状态尚未重新同步')).toBeVisible()
       await expect(page.getByText('本地下次重置：待重新同步后由服务端计算')).toBeVisible()
       await expect(page.getByText('本地下次重置：2026-12-01 00:00:00 UTC')).toHaveCount(0)
@@ -312,19 +299,8 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
       await expectZeroOverflow()
     }
 
-    // 2. External traffic: status-first, fail-closed alert, folded read-only config, refresh stays enabled.
-    await page.goto('/admin?section=traffic')
-    await expectZeroOverflow()
-    await expect(page.getByRole('alert')).toContainText('SENLUN_TRAFFIC_KEY_FILE')
-    await expect(page.getByRole('button', { name: '刷新同步状态' })).toBeEnabled()
-    const lockedToggle = page.getByRole('button', { name: /查看流量源配置（只读）/ })
-    await expect(lockedToggle).toHaveAttribute('aria-expanded', 'false')
-    await expect(page.getByLabel('来源名称（必填）')).toBeHidden()
-    await lockedToggle.click()
-    await expect(page.getByLabel('来源名称（必填）')).toBeVisible()
-    await expect(page.getByLabel('来源名称（必填）')).toBeDisabled()
-    await expect(page.getByRole('button', { name: '保存外部流量源' })).toBeDisabled()
-    await expectZeroOverflow()
+    // 2. Retired external traffic nav tab is absent and Probes stays status-first.
+    await expect(page.getByRole('navigation', { name: '管理页面' }).getByRole('link', { name: '外部流量', exact: true })).toHaveCount(0)
 
     // 3. Probes: status-first list, on-demand history panel, display-order guidance, and keyboard focus restoration on close.
     await page.goto('/admin?section=probes')

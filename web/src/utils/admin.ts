@@ -37,7 +37,6 @@ export interface ManagedNode {
   auto_extend_expiry?: boolean
   billing_utc_offset_minutes?: number
   estimated_expiry_unix_ms?: number
-  traffic_source?: 'local' | 'provider'
   selected_traffic?: SelectedTraffic
   traffic_limit_bytes: number
   traffic_limit_type: 'sum' | 'max' | 'min' | 'up' | 'down'
@@ -98,45 +97,6 @@ export interface AdminState {
   notification_failures: { happened_at_unix_ms: number, subject: string }[]
 }
 
-export interface ExternalTrafficSnapshot {
-  up_bytes: number
-  down_bytes: number
-  used_bytes: number
-  limit_bytes: number | null
-  reset_at: string | null
-  fetched_at_unix_ms: number
-}
-
-export interface ExternalTrafficConfig {
-  name: string
-  enabled: boolean
-  auth_mode: 'none' | 'bearer' | 'login_refresh'
-  traffic_url: string
-  login_url: string
-  refresh_url: string
-  username_field: string
-  password_field: string
-  refresh_token_field: string
-  access_pointer: string
-  refresh_pointer: string
-  up_pointer: string
-  down_pointer: string
-  used_pointer: string
-  limit_pointer: string
-  limit_unit: 'bytes' | 'gb' | 'gib'
-  reset_pointer: string
-}
-
-export interface ExternalTrafficSource {
-  node_id: string
-  config: ExternalTrafficConfig
-  has_credential: boolean
-  snapshot: ExternalTrafficSnapshot | null
-  last_attempt_unix_ms: number
-  last_success_unix_ms: number
-  status: string
-}
-
 export interface ProbeRecord {
   task_id: string
   collected_at_unix_ms: number
@@ -182,7 +142,7 @@ export interface ProbeHistory {
 
 /** Do not send read-only counters or newly added admin-state fields as metadata. */
 export function nodeMetadata(node: ManagedNode): ManagedNode {
-  const { id, name, region, group, weight, hidden, tags, public_remark, ipv4, ipv6, peer_probe, price, currency, billing_cycle_days, expired_at_unix_ms, auto_renewal, traffic_source, traffic_limit_bytes, traffic_limit_type, traffic_reset_day } = node
+  const { id, name, region, group, weight, hidden, tags, public_remark, ipv4, ipv6, peer_probe, price, currency, billing_cycle_days, expired_at_unix_ms, auto_renewal, traffic_limit_bytes, traffic_limit_type, traffic_reset_day } = node
   return {
     id,
     name,
@@ -210,7 +170,6 @@ export function nodeMetadata(node: ManagedNode): ManagedNode {
     ...(node.billing_utc_offset_minutes === undefined
       ? {}
       : { billing_utc_offset_minutes: node.billing_utc_offset_minutes }),
-    traffic_source: traffic_source ?? 'local',
     traffic_limit_bytes,
     traffic_limit_type,
     traffic_reset_day,

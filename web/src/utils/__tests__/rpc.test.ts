@@ -17,7 +17,7 @@ afterEach(() => {
 describe('emerald projections', () => {
   it('restores bucket times and preserves offline traffic through a status update', async () => {
     const rpc = new KomariRpc()
-    const selected = { source: 'provider', status: 'ready', used_bytes: 123 }
+    const selected = { source: 'local', status: 'ready', used_bytes: 123 }
     const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({
       probe_window: { start: 100, width: 20 },
       clients: {

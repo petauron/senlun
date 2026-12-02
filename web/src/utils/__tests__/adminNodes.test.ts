@@ -35,7 +35,6 @@ function makeNode(overrides: Partial<ManagedNode> = {}): ManagedNode {
     billing_cycle_days: 30,
     expired_at_unix_ms: null,
     auto_renewal: false,
-    traffic_source: 'local',
     traffic_limit_bytes: 0,
     traffic_limit_type: 'sum',
     traffic_reset_day: 1,
@@ -66,8 +65,7 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
       region: 'US',
       group: 'Americas',
       disabled: true,
-      traffic_source: 'provider',
-      public_remark: 'Provider metered relay',
+      public_remark: 'Disabled edge relay',
     }),
   ]
 
@@ -76,12 +74,10 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
       'all',
       'hidden',
       'disabled',
-      'provider',
     ])
     expect(filterManagedNodes(nodes, '', 'all')).toHaveLength(3)
     expect(filterManagedNodes(nodes, '', 'hidden').map(n => n.id)).toEqual([nodes[1]!.id])
     expect(filterManagedNodes(nodes, '', 'disabled').map(n => n.id)).toEqual([nodes[2]!.id])
-    expect(filterManagedNodes(nodes, '', 'provider').map(n => n.id)).toEqual([nodes[2]!.id])
   })
 
   it('searches across name, group, region, public_remark, and id prefix case-insensitively', () => {
@@ -324,18 +320,12 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
             ? '🇸🇬'
             : 'SG',
         hidden: index === 0,
-        traffic_source: index >= 4
-          ? 'provider'
-          : 'local',
       })),
       ...Array.from({ length: 5 }, (_, index) => makeNode({
         id: `300000${String(index + 7).padStart(2, '0')}-0000-0000-0000-000000000000`,
         name: `Fleet JP ${index + 1}`,
         region: 'JP',
         hidden: index === 0,
-        traffic_source: index === 0
-          ? 'provider'
-          : 'local',
       })),
       ...Array.from({ length: 5 }, (_, index) => makeNode({
         id: `300000${String(index + 12).padStart(2, '0')}-0000-0000-0000-000000000000`,
@@ -349,9 +339,6 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
         name: `Fleet US ${index + 1}`,
         region: 'US',
         disabled: index === 0,
-        traffic_source: index === 0
-          ? 'provider'
-          : 'local',
       })),
       ...Array.from({ length: 4 }, (_, index) => makeNode({
         id: `300000${String(index + 22).padStart(2, '0')}-0000-0000-0000-000000000000`,
@@ -406,9 +393,8 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
       'Fleet SG 5',
       'Fleet SG 6',
     ])
-    expect(filterManagedNodes(fleet, '', 'provider', 'region:SG').map(node => node.name)).toEqual([
-      'Fleet SG 5',
-      'Fleet SG 6',
+    expect(filterManagedNodes(fleet, '', 'hidden', 'region:SG').map(node => node.name)).toEqual([
+      'Fleet SG 1',
     ])
     expect(filterManagedNodes(fleet, '', 'all', NODE_REGION_FILTER_UNASSIGNED).map(node => node.name)).toEqual([
       'Fleet Unassigned 1',

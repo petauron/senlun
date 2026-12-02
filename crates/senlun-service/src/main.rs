@@ -60,7 +60,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     config.max_nodes = parse_env("SENLUN_MAX_NODES", config.max_nodes)?;
     config.max_database_bytes = max_database_bytes;
     config.auth = senlun_service::AuthConfig::from_env()?;
-    config.traffic_key_file = env::var_os("SENLUN_TRAFFIC_KEY_FILE").map(PathBuf::from);
     config.trusted_proxy_ip = env::var("SENLUN_TRUSTED_PROXY_IP")
         .ok()
         .filter(|value| !value.is_empty())
@@ -70,7 +69,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind(listen_address).await?;
     let maintenance = tokio::spawn(retention_maintenance(state.clone()));
     let alerts = tokio::spawn(alert_maintenance(state.clone()));
-    let external_traffic = tokio::spawn(external_traffic_maintenance(state.clone()));
     let minutes = tokio::spawn(minute_maintenance(state.clone()));
 
     tracing::info!(address = %listen_address, "Senlun Service listening");
@@ -82,11 +80,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     .await;
     maintenance.abort();
     alerts.abort();
-    external_traffic.abort();
     minutes.abort();
     let _ = maintenance.await;
     let _ = alerts.await;
-    let _ = external_traffic.await;
     let _ = minutes.await;
     serve_result?;
     state
@@ -104,17 +100,6 @@ async fn minute_maintenance(state: AppState) {
         ticker.tick().await;
         if let Err(error) = state.flush_monitoring(false).await {
             tracing::error!(%error,"monitoring minute flush failed");
-        }
-    }
-}
-
-async fn external_traffic_maintenance(state: AppState) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(60));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        if let Err(error) = state.maintain_external_traffic().await {
-            tracing::error!(%error, "external traffic maintenance failed");
         }
     }
 }

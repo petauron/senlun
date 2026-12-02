@@ -1800,11 +1800,6 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
             name: "collector".into(),
             hidden: node.node_id == hidden.node_id,
             traffic_reset_day: if node.node_id == first.node_id { 1 } else { 15 },
-            traffic_source: if node.node_id == second.node_id {
-                crate::control::TrafficSource::Provider
-            } else {
-                crate::control::TrafficSource::Local
-            },
             traffic_limit_bytes: 100,
             ..NodeOptions::default()
         };
@@ -1833,7 +1828,7 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
     assert_eq!(client["return_route_capability"], "ready");
     assert_eq!(client["ip_unlock_capability"], "upgrade_required");
     let second_client = &projection.clients[&second.node_id];
-    assert_eq!(second_client["selected_traffic"]["status"], "unconfigured");
+    assert_eq!(second_client["selected_traffic"]["used_bytes"], 50);
     for prefix in ["return_route", "ip_unlock"] {
         let key = format!("{prefix}_checks");
         let expected = json!([
@@ -1887,11 +1882,11 @@ fn batched_local_traffic_uses_each_nodes_schedule_at_rollover() {
     let first_options = options(1);
     let second_options = options(15);
     let nodes = [
-        (first.node_id.as_str(), Some(&first_options), false),
-        (second.node_id.as_str(), Some(&second_options), false),
+        (first.node_id.as_str(), Some(&first_options)),
+        (second.node_id.as_str(), Some(&second_options)),
     ];
     let db = storage.connection().unwrap();
-    for (node, opts, _) in nodes {
+    for (node, opts) in nodes {
         let cycle = crate::control::period_start(now - 1, crate::control::reset_day(opts));
         db.execute(
             "INSERT INTO metrics.traffic_periods VALUES(?1,?2,60,30,60,30)",
@@ -1899,8 +1894,9 @@ fn batched_local_traffic_uses_each_nodes_schedule_at_rollover() {
         )
         .unwrap();
     }
-    let mut batch = crate::control::TrafficBatch::load(&db, nodes.into_iter(), false).unwrap();
-    for ((node, opts, _), used) in nodes.into_iter().zip([90, 0]) {
+    let ids = nodes.iter().map(|(id, _)| *id);
+    let mut batch = crate::control::TrafficBatch::load(&db, ids).unwrap();
+    for ((node, opts), used) in nodes.into_iter().zip([90, 0]) {
         let selected = batch.take(node, opts, now).selected;
         assert_eq!(selected.used_bytes, Some(used));
         let scalar = crate::control::selected_traffic(&db, node, opts, now).unwrap();

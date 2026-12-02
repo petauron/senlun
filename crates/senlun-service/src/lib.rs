@@ -34,7 +34,6 @@ mod collector_checks;
 mod control;
 #[cfg(test)]
 mod control_tests;
-mod external_traffic;
 mod ingest;
 mod ip_info;
 mod ip_unlock;
@@ -81,8 +80,6 @@ pub struct ServiceConfig {
     /// Maximum size of each SQLite file; excludes WAL and backup files.
     pub max_database_bytes: u64,
     pub auth: AuthConfig,
-    /// A separate 0600 file containing 32 random bytes for external credentials.
-    pub traffic_key_file: Option<PathBuf>,
     /// Exact network peer allowed to supply an overwritten X-Real-IP header.
     pub trusted_proxy_ip: Option<std::net::IpAddr>,
 }
@@ -97,7 +94,6 @@ impl ServiceConfig {
             max_nodes: DEFAULT_MAX_NODES,
             max_database_bytes: DEFAULT_MAX_DATABASE_BYTES,
             auth: AuthConfig::default(),
-            traffic_key_file: None,
             trusted_proxy_ip: None,
         }
     }
@@ -117,7 +113,6 @@ pub struct AppState {
     session_gate: session_gate::SessionGate,
     themes: Arc<themes::ThemeStore>,
     ip_info: Arc<ip_info::IpInfo>,
-    traffic_key: Option<Arc<external_traffic::CredentialKey>>,
     trusted_proxy_ip: Option<std::net::IpAddr>,
 }
 
@@ -131,15 +126,6 @@ impl AppState {
     pub fn open(config: &ServiceConfig) -> Result<Self, Box<dyn Error + Send + Sync>> {
         validate_config(config)?;
         let storage = Storage::open(&config.database_path, config.max_database_bytes)?;
-        let traffic_key = config
-            .traffic_key_file
-            .as_deref()
-            .map(external_traffic::CredentialKey::from_file)
-            .transpose()?
-            .map(Arc::new);
-        if traffic_key.is_none() && storage.has_traffic_sources()? {
-            return Err("configured traffic sources require SENLUN_TRAFFIC_KEY_FILE".into());
-        }
         storage.prune_expired(unix_time_ms()?, config.retention_days)?;
         let auth = auth::AuthState::new(
             &config.database_path,
@@ -164,7 +150,6 @@ impl AppState {
             session_gate,
             themes,
             ip_info,
-            traffic_key,
             trusted_proxy_ip: config.trusted_proxy_ip,
         })
     }
@@ -480,7 +465,6 @@ pub fn router(state: AppState) -> Router {
             get(management::probe_history),
         )
         .merge(management::routes())
-        .merge(external_traffic::routes())
         .merge(ip_info::routes())
         .merge(ip_unlock::routes())
         .merge(return_routes::routes())
@@ -1727,74 +1711,6 @@ mod tests {
         let selected = &latest["result"]["selected_traffic"];
         assert_eq!(selected["source"], "local");
         assert!(selected.get("provider_name").is_none());
-    }
-
-    #[tokio::test]
-    async fn disabled_provider_source_omits_provider_name_in_public_status_rpc() {
-        let (_directory, state) = test_state();
-        let now = unix_time_ms().unwrap();
-        let id = enroll_dashboard_node(&state.storage, now);
-        let config = serde_json::to_string(&external_traffic::SourceConfig {
-            name: "private-disabled-provider".to_owned(),
-            enabled: false,
-            auth_mode: external_traffic::AuthMode::None,
-            traffic_url: "https://provider.example/traffic".to_owned(),
-            login_url: String::new(),
-            refresh_url: String::new(),
-            username_field: "email".to_owned(),
-            password_field: "password".to_owned(),
-            refresh_token_field: "refresh_token".to_owned(),
-            access_pointer: String::new(),
-            refresh_pointer: String::new(),
-            up_pointer: String::new(),
-            down_pointer: String::new(),
-            used_pointer: "/used".to_owned(),
-            limit_pointer: "/limit".to_owned(),
-            limit_unit: "bytes".to_owned(),
-            reset_pointer: String::new(),
-        })
-        .unwrap();
-        {
-            let db = state.storage.connection().unwrap();
-            db.execute(
-                "INSERT INTO node_options(node_id,data) VALUES(?1,?2)",
-                [id.as_str(), r#"{"traffic_source":"provider"}"#],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO external_traffic_sources(
-                    node_id,config,credential,snapshot,last_attempt_ms,last_success_ms,generation,status
-                 ) VALUES(?1,?2,X'',NULL,0,0,'gen','ok')",
-                [id.as_str(), config.as_str()],
-            )
-            .unwrap();
-        }
-
-        let latest = node_rpc(
-            &state,
-            "common:getNodesLatestStatus",
-            json!({"uuid":id,"view":"emerald"}),
-        )
-        .await;
-        let selected = &latest["result"]["selected_traffic"];
-        assert_eq!(selected["source"], "provider");
-        assert_eq!(selected["status"], "disabled");
-        assert!(selected.get("provider_name").is_none());
-
-        let dashboard = node_rpc(
-            &state,
-            "common:getDashboard",
-            json!({"uuid":id,"view":"emerald"}),
-        )
-        .await;
-        assert!(
-            dashboard["result"]["clients"][&id]
-                .get("external_traffic")
-                .is_none()
-        );
-        let status_selected = &dashboard["result"]["statuses"][&id]["selected_traffic"];
-        assert_eq!(status_selected["status"], "disabled");
-        assert!(status_selected.get("provider_name").is_none());
     }
 
     #[tokio::test]

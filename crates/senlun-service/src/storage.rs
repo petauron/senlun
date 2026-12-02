@@ -36,7 +36,7 @@ pub(crate) enum DashboardView {
     Emerald,
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
 const SNAPSHOT_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
@@ -241,7 +241,17 @@ impl Storage {
             if version < 11 {
                 crate::notifications::migrate(&transaction)?;
             }
-            rollups::tiers::migrate(&transaction)?;
+            if version < 12 {
+                rollups::tiers::migrate(&transaction)?;
+            }
+            if version < 13 {
+                transaction.execute_batch(
+                    "DROP TABLE IF EXISTS external_traffic_sources;
+                     UPDATE node_options
+                     SET data=json_remove(data,'$.traffic_source')
+                     WHERE json_type(data,'$.traffic_source') IS NOT NULL;",
+                )?;
+            }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             metrics::configure_runtime(&connection)?;
@@ -736,14 +746,7 @@ impl Storage {
         let statuses = query_latest_statuses(&db, &ids, &clock)?;
         let mut traffic = crate::control::TrafficBatch::load(
             &db,
-            page.iter().map(|((client, _), options)| {
-                (
-                    client.id.as_str(),
-                    options.as_ref(),
-                    statuses.contains_key(&client.id),
-                )
-            }),
-            true,
+            page.iter().map(|((client, _), _)| client.id.as_str()),
         )?;
         let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
             &db,
@@ -798,8 +801,7 @@ impl Storage {
             &db,
             page.iter()
                 .filter(|(id, _)| statuses.contains_key(id))
-                .map(|(id, options)| (id.as_str(), options.as_ref(), true)),
-            false,
+                .map(|(id, _)| id.as_str()),
         )?;
         let mut values = serde_json::Map::new();
         for (id, options) in page {
@@ -893,14 +895,7 @@ impl Storage {
         )?;
         let mut traffic = crate::control::TrafficBatch::load(
             &db,
-            page.iter().map(|(client, options)| {
-                (
-                    client.id.as_str(),
-                    options.as_ref(),
-                    statuses.contains_key(&client.id),
-                )
-            }),
-            true,
+            page.iter().map(|(client, _)| client.id.as_str()),
         )?;
         for (client, options) in &page {
             let id = &client.id;

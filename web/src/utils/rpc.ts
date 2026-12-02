@@ -28,9 +28,8 @@ export interface NodeProbe {
 }
 
 export interface SelectedTraffic {
-  source: 'local' | 'provider'
-  provider_name?: string
-  status: 'ready' | 'unlimited' | 'unconfigured' | 'disabled' | 'authentication_required' | 'sync_failed' | 'no_data' | 'stale' | 'quota_missing'
+  source: 'local'
+  status: 'ready' | 'unlimited' | 'no_data'
   used_bytes: number | null
   limit_bytes: number | null
   up_bytes: number | null
@@ -155,21 +154,7 @@ export interface Client {
   hidden: boolean
   traffic_limit: number
   traffic_limit_type: string
-  traffic_source?: 'local' | 'provider'
   selected_traffic?: SelectedTraffic
-  external_traffic?: {
-    name: string
-    status: string
-    last_success_unix_ms: number
-    snapshot: {
-      up_bytes: number
-      down_bytes: number
-      used_bytes: number
-      limit_bytes: number | null
-      reset_at: string | null
-      fetched_at_unix_ms: number
-    } | null
-  }
   created_at: string
   updated_at: string
 }
