@@ -2,7 +2,10 @@ use rusqlite::{Connection, params};
 use senlun_protocol::{PeerProbeKind, PeerProbeObservation};
 use serde::Serialize;
 
-use crate::{control::integer, storage::StorageError};
+use crate::{
+    control::{integer, unsigned},
+    storage::StorageError,
+};
 
 const HOUR: u64 = 3_600_000;
 const FINE: u64 = 300_000;
@@ -200,7 +203,7 @@ pub(super) fn read(
             let successes = row.get::<_, u32>(3)?;
             let latency_total = row.get::<_, f64>(7)?;
             Ok(PeerHistoryPoint {
-                bucket_unix_ms: row.get(0)?,
+                bucket_unix_ms: unsigned(row.get(0)?),
                 family: row.get(1)?,
                 kind: row.get(2)?,
                 latency_ms: (successes > 0).then(|| latency_total / f64::from(successes)),

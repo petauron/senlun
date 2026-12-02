@@ -36,11 +36,23 @@ describe('peer history', () => {
       bucket_ms: width,
       start_unix_ms: first + 5,
       end_unix_ms: first + 2 * width,
-      points: [point, { ...point, family: 6, bucket_unix_ms: first + width }],
+      points: [
+        point,
+        { ...point, family: 6, bucket_unix_ms: first + width },
+      ],
     })
     expect(series.map(line => line.label)).toEqual(['ICMP · IPv4', 'ICMP · IPv6'])
-    expect(series[0].counts).toEqual({ successes: 3, timeouts: 1, failures: 2, unavailable: 100 })
-    expect(series[0].latency).toEqual([[first + 5, 12], [first + width, null], [first + 2 * width, null]])
+    expect(series[0].counts).toEqual({
+      successes: 3,
+      timeouts: 1,
+      failures: 2,
+      unavailable: 100,
+    })
+    expect(series[0].latency).toEqual([
+      [first + 5, 12],
+      [first + width, null],
+      [first + 2 * width, null],
+    ])
     expect(series[1].failures.map(([, value]) => value)).toEqual([null, 25, null])
   })
 })

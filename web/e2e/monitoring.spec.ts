@@ -411,12 +411,23 @@ test('instance history uses the six shared ranges regardless of full retention',
 test('the detail history range drives resource, carrier and directional peer charts', async ({ page }) => {
   const peer = '00000000-0000-4000-8000-000000000042'
   await page.route('**/api/v1/nodes/*/peer-latency', route => route.fulfill({
-    json: [{ node_id: peer, name: 'Test peer', family: 4, kind: 'icmp', status: 'ready', latency_ms: 12 }],
+    json: [
+      {
+        node_id: peer,
+        name: 'Test peer',
+        family: 4,
+        kind: 'icmp',
+        status: 'ready',
+        latency_ms: 12,
+      },
+    ],
   }))
   await page.route('**/api/v1/nodes/*/peer-latency/history?*', (route) => {
     const hours = Number(new URL(route.request().url()).searchParams.get('hours'))
     const end = Date.now()
-    const width = hours === 24 ? 900_000 : 300_000
+    const width = hours === 24
+      ? 900_000
+      : 300_000
     return route.fulfill({
       json: {
         start_unix_ms: end - hours * 3_600_000,
@@ -426,11 +437,17 @@ test('the detail history range drives resource, carrier and directional peer cha
           bucket_unix_ms: Math.floor(end / width) * width,
           family,
           kind: 'icmp',
-          latency_ms: family === 4 ? 12 : null,
-          successes: family === 4 ? 4 : 0,
+          latency_ms: family === 4
+            ? 12
+            : null,
+          successes: family === 4
+            ? 4
+            : 0,
           timeouts: 0,
           failures: 0,
-          unavailable: family === 4 ? 0 : 1,
+          unavailable: family === 4
+            ? 0
+            : 1,
         })),
       },
     })

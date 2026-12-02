@@ -310,6 +310,7 @@ pub enum PeerProbeFamilies {
 }
 
 impl PeerProbeFamilies {
+    #[must_use]
     pub fn from_routes(ipv4: bool, ipv6: bool) -> Self {
         match (ipv4, ipv6) {
             (false, false) => Self::None,
@@ -319,6 +320,7 @@ impl PeerProbeFamilies {
         }
     }
 
+    #[must_use]
     pub fn as_query(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -328,6 +330,7 @@ impl PeerProbeFamilies {
         }
     }
 
+    #[must_use]
     pub fn supports(self, address: std::net::IpAddr) -> bool {
         match self {
             Self::None => false,
@@ -351,6 +354,7 @@ pub struct PeerProbeTarget {
 }
 
 impl PeerProbeTarget {
+    #[must_use]
     pub fn supports_families(&self, families: PeerProbeFamilies) -> bool {
         families.supports(self.address)
             || self
@@ -358,6 +362,7 @@ impl PeerProbeTarget {
                 .is_some_and(|ip| families.supports(ip))
     }
 
+    #[must_use]
     pub fn with_families(mut self, families: PeerProbeFamilies) -> Option<Self> {
         self.fallback_address = self.fallback_address.filter(|&ip| families.supports(ip));
         if !families.supports(self.address) {
@@ -399,6 +404,7 @@ pub struct PeerProbeSample {
 }
 
 impl PeerProbeSample {
+    #[must_use]
     pub fn observation(&self) -> PeerProbeObservation {
         PeerProbeObservation {
             address: self.address,

@@ -420,15 +420,13 @@ const trafficProgressStyle = computed(() => ({
             <div class="flex min-w-0 overflow-x-auto px-0.5 py-0.5">
               <TabsList
                 aria-label="历史图表时间范围"
-                class="mx-auto sm:mx-0"
-                :class="[
-                  pickSurfaceClass(DETAIL_RANGE_TABS_LIST_PLAIN, DETAIL_RANGE_TABS_LIST_BLUR),
-                  'before:bg-muted/80 before:ring-1 before:ring-border/60 sm:bg-muted/80 sm:ring-1 sm:ring-border/60',
-                ]"
+                class="mx-auto before:bg-muted/80 before:ring-1 before:ring-border/60 sm:mx-0 sm:bg-muted/80 sm:ring-1 sm:ring-border/60"
+                :class="pickSurfaceClass(DETAIL_RANGE_TABS_LIST_PLAIN, DETAIL_RANGE_TABS_LIST_BLUR)"
               >
                 <TabsTrigger
                   v-for="hours in DETAIL_HISTORY_HOURS" :key="hours" :value="String(hours)"
-                  :class="[DETAIL_RANGE_TAB_TRIGGER, 'cursor-pointer touch-manipulation']"
+                  class="cursor-pointer touch-manipulation"
+                  :class="DETAIL_RANGE_TAB_TRIGGER"
                 >
                   <span data-testid="history-tab-pill" :class="DETAIL_RANGE_TAB_PILL">{{ hours < 24 ? `${hours}h` : `${hours / 24}d` }}</span>
                 </TabsTrigger>

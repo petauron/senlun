@@ -118,7 +118,10 @@ const selected = computed(() => rows.value.find(row => row.node_id === selectedI
 const selectedStatus = computed(() => selected.value ? statusMeta[selected.value.status] : null)
 const path = (nodeId: string) => `v1/nodes/${encodeURIComponent(nodeId)}/peer-latency`
 
-watch([() => props.nodeId, visibility], ([nodeId, state], [previousId], onCleanup) => {
+watch([
+  () => props.nodeId,
+  visibility,
+], ([nodeId, state], [previousId], onCleanup) => {
   if (nodeId !== previousId) {
     rows.value = []
     selectedId.value = ''
@@ -156,7 +159,12 @@ watch([() => props.nodeId, visibility], ([nodeId, state], [previousId], onCleanu
   void refresh()
 }, { immediate: true })
 
-watch([() => props.nodeId, selectedId, () => props.hours, visibility], ([nodeId, peer, hours, state], previous, onCleanup) => {
+watch([
+  () => props.nodeId,
+  selectedId,
+  () => props.hours,
+  visibility,
+], ([nodeId, peer, hours, state], previous, onCleanup) => {
   if (nodeId !== previous[0] || peer !== previous[1] || hours !== previous[2]) {
     history.value = null
     historyState.value = 'loading'
@@ -172,7 +180,10 @@ watch([() => props.nodeId, selectedId, () => props.hours, visibility], ([nodeId,
 
   async function refresh() {
     try {
-      const query = new URLSearchParams({ peer, hours: String(hours) })
+      const query = new URLSearchParams({
+        peer,
+        hours: String(hours),
+      })
       const result = await getSharedApi().get<PeerHistory>(`${path(nodeId)}/history?${query}`, controller.signal)
       if (!controller.signal.aborted) {
         history.value = result
@@ -192,38 +203,51 @@ watch([() => props.nodeId, selectedId, () => props.hours, visibility], ([nodeId,
   void refresh()
 }, { immediate: true })
 
-const trend = computed(() => history.value ? peerHistorySeries(history.value).map((line) => {
-  const ipv6 = line.family === 6
-  const palette: [string, string] = line.kind === 'icmp'
-    ? (app.isDark ? ['#34d399', '#38bdf8'] : ['#047857', '#0369a1'])
-    : (app.isDark ? ['#fbbf24', '#a78bfa'] : ['#a16207', '#6d28d9'])
-  const { counts, ratePercent } = line
-  return {
-    ...line,
-    color: ipv6 ? palette[1] : palette[0],
-    stroke: ipv6 ? 'dashed' as const : 'solid' as const,
-    metricName: line.kind === 'icmp' ? '丢包率' : '连接失败率',
-    rateText: formatPeerFailurePercent(ratePercent),
-    rateClass: ratePercent == null
-      ? 'border-dashed border-border text-foreground/75'
-      : ratePercent === 0
-        ? 'border-emerald-500/35 bg-emerald-500/5 text-emerald-800 dark:text-emerald-300'
-        : 'border-rose-500/35 bg-rose-500/5 text-rose-800 dark:text-rose-300',
-    details: [
-      counts.successes > 0 && `成功 ${counts.successes}`,
-      counts.timeouts > 0 && `超时 ${counts.timeouts}`,
-      counts.failures > 0 && (line.kind === 'icmp'
-        ? `发包未确认 ${counts.failures}`
-        : `连接失败 ${counts.failures}`),
-      counts.unavailable > 0 && `探测不可用 ${counts.unavailable}`,
-    ].filter(Boolean).join(' · '),
-  }
-}) : [])
+const trend = computed(() => {
+  if (!history.value)
+    return []
+  const colors = app.isDark
+    ? {
+        icmp: { 4: '#34d399', 6: '#38bdf8' },
+        tcp: { 4: '#fbbf24', 6: '#a78bfa' },
+      }
+    : {
+        icmp: { 4: '#047857', 6: '#0369a1' },
+        tcp: { 4: '#a16207', 6: '#6d28d9' },
+      }
+  return peerHistorySeries(history.value).map((line) => {
+    const ipv6 = line.family === 6
+    const isIcmp = line.kind === 'icmp'
+    const { counts, ratePercent } = line
+    return {
+      ...line,
+      color: colors[line.kind][line.family],
+      stroke: ipv6 ? 'dashed' as const : 'solid' as const,
+      metricName: isIcmp ? '丢包率' : '连接失败率',
+      rateText: formatPeerFailurePercent(ratePercent),
+      rateClass: ratePercent == null
+        ? 'border-dashed border-border text-foreground/75'
+        : ratePercent === 0
+          ? 'border-emerald-500/35 bg-emerald-500/5 text-emerald-800 dark:text-emerald-300'
+          : 'border-rose-500/35 bg-rose-500/5 text-rose-800 dark:text-rose-300',
+      details: [
+        counts.successes > 0 && `成功 ${counts.successes}`,
+        counts.timeouts > 0 && `超时 ${counts.timeouts}`,
+        counts.failures > 0 && (isIcmp
+          ? `发包未确认 ${counts.failures}`
+          : `连接失败 ${counts.failures}`),
+        counts.unavailable > 0 && `探测不可用 ${counts.unavailable}`,
+      ].filter(Boolean).join(' · '),
+    }
+  })
+})
 
 const charts = computed(() => {
   const period = history.value
   const dark = app.isDark
   const textColor = dark ? '#cbd5e1' : '#475569'
+  const tooltipText = dark ? '#f4f4f5' : '#18181b'
+  const gridColor = dark ? '#334155' : '#e2e8f0'
   const peerName = selected.value?.name ?? '对端节点'
   const metrics = [
     { key: 'latency', title: '互测延迟', empty: '该时段没有成功探测' },
@@ -236,19 +260,33 @@ const charts = computed(() => {
       darkMode: dark,
       animation: false,
       aria: { enabled: true, description: label },
-      grid: { top: 16, right: 16, bottom: 34, left: 8, containLabel: true },
-      legend: { type: 'scroll', bottom: 0, textStyle: { color: textColor, fontSize: 11 } },
+      grid: {
+        top: 16,
+        right: 16,
+        bottom: 34,
+        left: 8,
+        containLabel: true,
+      },
+      legend: {
+        type: 'scroll',
+        bottom: 0,
+        textStyle: { color: textColor, fontSize: 11 },
+      },
       tooltip: {
         trigger: 'axis',
         confine: true,
         renderMode: 'richText',
         backgroundColor: dark ? '#18181b' : '#ffffff',
-        textStyle: { color: dark ? '#f4f4f5' : '#18181b' },
+        textStyle: { color: tooltipText },
         valueFormatter: (value) => {
-          const sample = typeof value === 'number' && Number.isFinite(value) ? value : null
+          const sample = typeof value === 'number' && Number.isFinite(value)
+            ? value
+            : null
           if (isRate)
             return formatPeerFailurePercent(sample)
-          return sample === null ? '无成功样本' : `${numberFormat.format(sample)} ms`
+          return sample === null
+            ? '无成功样本'
+            : `${numberFormat.format(sample)} ms`
         },
       },
       xAxis: {
@@ -263,21 +301,35 @@ const charts = computed(() => {
         min: 0,
         max: isRate ? 100 : undefined,
         interval: isRate ? 25 : undefined,
-        axisLabel: { color: textColor, formatter: isRate ? '{value}%' : '{value} ms' },
-        splitLine: { lineStyle: { color: dark ? '#334155' : '#e2e8f0', type: 'dashed' } },
+        axisLabel: {
+          color: textColor,
+          formatter: isRate ? '{value}%' : '{value} ms',
+        },
+        splitLine: {
+          lineStyle: { color: gridColor, type: 'dashed' },
+        },
       },
       series: trend.value.map(line => ({
         name: line.label,
         type: 'line' as const,
         data: line[key],
         connectNulls: false,
-        symbol: line.family === 6 ? 'diamond' : 'circle',
+        symbol: line.family === 6
+          ? 'diamond'
+          : 'circle',
         symbolSize: 4,
         itemStyle: { color: line.color },
         lineStyle: { width: 2, type: line.stroke },
       })),
     }
-    return { key, title, empty, label, option, hasSamples: trend.value.some(line => line[key].some(([, value]) => value !== null)) }
+    return {
+      key,
+      title,
+      empty,
+      label,
+      option,
+      hasSamples: trend.value.some(line => line[key].some(([, value]) => value !== null)),
+    }
   })
 })
 </script>

@@ -229,7 +229,14 @@ const chartData = computed(() => {
     return data
 
   const minute = 60_000
-  const resolutionByHours: Record<number, number> = { 1: 1, 6: 5, 12: 5, 24: 15, 72: 30, 168: 60 }
+  const resolutionByHours: Record<number, number> = {
+    1: 1,
+    6: 5,
+    12: 5,
+    24: 15,
+    72: 30,
+    168: 60,
+  }
   const intervalMs = Math.max((resolutionByHours[props.hours] ?? 60) * minute, requestedWindow.bucket_ms)
   const end = requestedWindow.requested_end_unix_ms
   const start = Math.min(requestedWindow.requested_start_unix_ms, end - props.hours * 60 * minute)
