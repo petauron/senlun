@@ -431,10 +431,9 @@ test('admin V2 status-first sections, security gates, and zero horizontal overfl
     await expect(installButton).toBeEnabled()
     await expectZeroOverflow()
 
-    // 6. Site settings: interval range hints and zero overflow.
+    // 6. Site settings show the Agent reporting interval range without overflow.
     await page.goto('/admin?section=site')
     await expect(page.getByText('范围 1–300 秒')).toBeVisible()
-    await expect(page.getByText('范围 5–300 秒')).toBeVisible()
     await expectZeroOverflow()
 
     // 7. Account security: overview separates password and TOTP into isolated flows and restores keyboard focus on close.
