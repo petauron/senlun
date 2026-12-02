@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/petauron/senlun/compare/senlun-agent-v0.3.0...senlun-agent-v0.4.0) (2026-12-02)
+
+
+### Features
+
+* add peer probe history and shared detail ranges ([#422](https://github.com/petauron/senlun/issues/422)) ([f84ada9](https://github.com/petauron/senlun/commit/f84ada934f42b337a068686e8654808a61b7094b)), closes [#421](https://github.com/petauron/senlun/issues/421)
+
 ## [0.3.0](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.4...senlun-agent-v0.3.0) (2026-12-02)
 
 
