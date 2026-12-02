@@ -138,25 +138,24 @@ export function parseBillingCycleType(billingCycle: number): BillingCycleType {
 /**
  * 获取计费周期的显示文本
  * @param billingCycle 计费周期（天）
- * @param lang 语言
  * @returns 显示文本
  */
-export function getBillingCycleText(billingCycle: number, lang: 'zh-CN' | 'en-US' = 'zh-CN'): string {
+export function getBillingCycleText(billingCycle: number): string {
   const type = parseBillingCycleType(billingCycle)
 
-  const texts: Record<BillingCycleType, Record<'zh-CN' | 'en-US', string>> = {
-    monthly: { 'zh-CN': '月', 'en-US': 'Month' },
-    quarterly: { 'zh-CN': '季', 'en-US': 'Quarter' },
-    semi_annual: { 'zh-CN': '半年', 'en-US': 'Semi-Annual' },
-    annual: { 'zh-CN': '年', 'en-US': 'Year' },
-    biennial: { 'zh-CN': '两年', 'en-US': 'Biennial' },
-    triennial: { 'zh-CN': '三年', 'en-US': 'Triennial' },
-    quinquennial: { 'zh-CN': '五年', 'en-US': 'Quinquennial' },
-    once: { 'zh-CN': '一次性', 'en-US': 'Once' },
-    custom: { 'zh-CN': `${billingCycle} 天`, 'en-US': `${billingCycle} Days` },
+  const texts: Record<BillingCycleType, string> = {
+    monthly: '月',
+    quarterly: '季',
+    semi_annual: '半年',
+    annual: '年',
+    biennial: '两年',
+    triennial: '三年',
+    quinquennial: '五年',
+    once: '一次性',
+    custom: `${billingCycle} 天`,
   }
 
-  return texts[type][lang]
+  return texts[type]
 }
 
 /**
@@ -214,72 +213,19 @@ export function getExpireTextClass(expiredAt: string | number | undefined): stri
 }
 
 /**
- * 获取过期状态的显示颜色（Naive UI 颜色类型）
- * @param status 过期状态
- * @returns Naive UI 颜色类型
- */
-export function getExpireStatusColor(status: ExpireStatus): 'error' | 'warning' | 'success' | 'default' {
-  switch (status) {
-    case 'expired':
-    case 'critical':
-      return 'error'
-    case 'warning':
-      return 'warning'
-    case 'normal':
-    case 'long_term':
-      return 'success'
-    default:
-      return 'default'
-  }
-}
-
-/**
- * 获取过期状态的 HEX 颜色值
- * @param status 过期状态
- * @returns HEX 颜色值
- */
-export function getExpireStatusHexColor(status: ExpireStatus): string {
-  switch (status) {
-    case 'expired':
-    case 'critical':
-      return TAG_COLOR_HEX_MAP.tomato
-    case 'warning':
-      return TAG_COLOR_HEX_MAP.orange
-    case 'normal':
-      return TAG_COLOR_HEX_MAP.green
-    case 'long_term':
-      return TAG_COLOR_HEX_MAP.gray
-    default:
-      return TAG_COLOR_HEX_MAP.gray
-  }
-}
-
-/**
  * 获取过期时间的显示文本
  * @param expiredAt 过期时间
- * @param lang 语言
  * @returns 显示文本
  */
-export function getExpireText(expiredAt: string | number | undefined, lang: 'zh-CN' | 'en-US' = 'zh-CN'): string {
+export function getExpireText(expiredAt: string | number | undefined): string {
   const days = getDaysUntilExpired(expiredAt)
   const status = getExpireStatus(expiredAt)
 
-  if (status === 'expired') {
-    return lang === 'zh-CN'
-      ? '已过期'
-      : 'Expired'
-  }
-
-  if (status === 'long_term') {
-    return lang === 'zh-CN'
-      ? '长期'
-      : 'Long-term'
-  }
-
-  if (lang === 'zh-CN') {
-    return `${days} 天`
-  }
-  return `${days} days`
+  if (status === 'expired')
+    return '已过期'
+  if (status === 'long_term')
+    return '长期'
+  return `${days} 天`
 }
 
 /**
@@ -348,20 +294,11 @@ export function parseTags(tags: string | undefined): Array<{ text: string, color
  * 格式化价格显示
  * @param price 价格
  * @param currency 货币代码或符号
- * @param lang 语言
  * @returns 价格显示文本
  */
-export function formatPrice(price: number, currency: string = 'CNY', lang: 'zh-CN' | 'en-US' = 'zh-CN'): string {
-  if (price === 0) {
-    return lang === 'zh-CN'
-      ? '免费'
-      : 'Free'
-  }
-  if (price === -1) {
-    return lang === 'zh-CN'
-      ? '免费'
-      : 'Free'
-  }
+export function formatPrice(price: number, currency: string = 'CNY'): string {
+  if (price === 0 || price === -1)
+    return '免费'
   const code = normalizeCurrency(currency)
   const symbol = CURRENCY_SYMBOLS[code]
   return `${symbol}${price}`
@@ -372,32 +309,16 @@ export function formatPrice(price: number, currency: string = 'CNY', lang: 'zh-C
  * @param price 价格
  * @param billingCycle 计费周期（天）
  * @param currency 货币代码或符号
- * @param lang 语言
  * @returns 完整的价格显示文本
  */
 export function formatPriceWithCycle(
   price: number,
   billingCycle: number,
   currency: string = 'CNY',
-  lang: 'zh-CN' | 'en-US' = 'zh-CN',
 ): string {
-  const priceText = formatPrice(price, currency, lang)
-  const cycleText = getBillingCycleText(billingCycle, lang)
+  const priceText = formatPrice(price, currency)
+  const cycleText = getBillingCycleText(billingCycle)
   return price > 0
     ? `${priceText}/${cycleText}`
     : priceText
-}
-
-/**
- * 检查是否有 IPv4
- */
-export function hasIPv4(ipv4: string | undefined | null): boolean {
-  return !!ipv4 && ipv4.trim() !== ''
-}
-
-/**
- * 检查是否有 IPv6
- */
-export function hasIPv6(ipv6: string | undefined | null): boolean {
-  return !!ipv6 && ipv6.trim() !== ''
 }

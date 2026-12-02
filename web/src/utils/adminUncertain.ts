@@ -14,13 +14,6 @@ export interface PendingUncertainDangerLock {
   resyncError: string
 }
 
-export interface PendingUncertainTrafficRemoveLock {
-  nodeId: string
-  nodeName: string
-  message: string
-  resyncError: string
-}
-
 export type AlertConfigDeleteKind = 'channels' | 'alert-rules'
 export type MonitoringConfigDeleteKind = 'probes' | AlertConfigDeleteKind
 
@@ -28,13 +21,6 @@ export interface PendingUncertainConfigDeleteLock<K extends MonitoringConfigDele
   key: string
   kind: K
   id: string
-  name: string
-  message: string
-  resyncError: string
-}
-
-export interface PendingUncertainThemeDeleteLock {
-  short: string
   name: string
   message: string
   resyncError: string
@@ -63,10 +49,8 @@ function defaultAdminNodesViewState(): AdminNodesViewState {
 // Session-scoped in-memory metadata only (never stores tokens, passwords, webhook URLs, form drafts, or localStorage).
 export const enrollUncertainLock = ref<string | null>(null)
 export const nodeDangerUncertainLocks = ref<Record<string, PendingUncertainDangerLock>>({})
-export const trafficRemoveUncertainLocks = ref<Record<string, PendingUncertainTrafficRemoveLock>>({})
 export const probeDeleteUncertainLocks = ref<Record<string, PendingUncertainConfigDeleteLock<'probes'>>>({})
 export const alertConfigDeleteUncertainLocks = ref<Record<string, PendingUncertainConfigDeleteLock<AlertConfigDeleteKind>>>({})
-export const themeDeleteUncertainLocks = ref<Record<string, PendingUncertainThemeDeleteLock>>({})
 export const adminNodesViewState = ref<AdminNodesViewState>(defaultAdminNodesViewState())
 
 export function isSameActiveSession(startGeneration: number, loggedIn: boolean): boolean {
@@ -90,20 +74,6 @@ export function setNodeDangerUncertainLock(
   nodeDangerUncertainLocks.value = {
     ...nodeDangerUncertainLocks.value,
     [entry.key]: entry,
-  }
-  return true
-}
-
-export function setTrafficRemoveUncertainLock(
-  startGeneration: number,
-  loggedIn: boolean,
-  entry: PendingUncertainTrafficRemoveLock,
-): boolean {
-  if (!isSameActiveSession(startGeneration, loggedIn))
-    return false
-  trafficRemoveUncertainLocks.value = {
-    ...trafficRemoveUncertainLocks.value,
-    [entry.nodeId]: entry,
   }
   return true
 }
@@ -136,33 +106,10 @@ export function setAlertConfigDeleteUncertainLock(
   return true
 }
 
-export function getThemeDeleteUncertainLock(short: string): PendingUncertainThemeDeleteLock | undefined {
-  const locks = themeDeleteUncertainLocks.value
-  return Object.hasOwn(locks, short)
-    ? locks[short]
-    : undefined
-}
-
-export function setThemeDeleteUncertainLock(
-  startGeneration: number,
-  loggedIn: boolean,
-  entry: PendingUncertainThemeDeleteLock,
-): boolean {
-  if (!isSameActiveSession(startGeneration, loggedIn))
-    return false
-  themeDeleteUncertainLocks.value = {
-    ...themeDeleteUncertainLocks.value,
-    [entry.short]: entry,
-  }
-  return true
-}
-
 export function clearAdminUncertainLocks(): void {
   enrollUncertainLock.value = null
   nodeDangerUncertainLocks.value = {}
-  trafficRemoveUncertainLocks.value = {}
   probeDeleteUncertainLocks.value = {}
   alertConfigDeleteUncertainLocks.value = {}
-  themeDeleteUncertainLocks.value = {}
   adminNodesViewState.value = defaultAdminNodesViewState()
 }

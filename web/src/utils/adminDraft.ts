@@ -145,16 +145,13 @@ export function formatNodeDraftBackup(
 }
 
 export function normalizeSiteSettings(settings: SiteSettings): SiteSettings {
-  const mode = ['earth', 'earth-stop'].includes(settings.earth_view_mode)
-    ? 'maps'
-    : settings.earth_view_mode
   return {
     site_name: settings.site_name,
     private_site: Boolean(settings.private_site),
     agent_interval_seconds: Number(settings.agent_interval_seconds),
     ip_info_enabled: Boolean(settings.ip_info_enabled),
     daily_exchange_rates: Boolean(settings.daily_exchange_rates),
-    earth_view_mode: mode,
+    earth_view_mode: settings.earth_view_mode,
   }
 }
 

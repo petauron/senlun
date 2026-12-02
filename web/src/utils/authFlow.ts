@@ -25,24 +25,6 @@ export function shouldWarnBeforeUnload(loggedIn: boolean, hasUnsavedChanges: boo
   return loggedIn && hasUnsavedChanges
 }
 
-export interface TrafficDepartureContext {
-  loggedIn: boolean
-  stayingOnTrafficSection: boolean
-  hasUnsavedChanges: boolean
-  busy: boolean
-}
-
-export type TrafficDepartureDecision = AdminDepartureDecision
-
-export function decideTrafficDeparture(context: TrafficDepartureContext): TrafficDepartureDecision {
-  return decideAdminDeparture({
-    loggedIn: context.loggedIn,
-    stayingInSameContext: context.stayingOnTrafficSection,
-    hasUnsavedChanges: context.hasUnsavedChanges,
-    busy: context.busy,
-  })
-}
-
 export function unmountLeaveResult(loggedIn: boolean): boolean {
   return !loggedIn
 }

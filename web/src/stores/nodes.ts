@@ -72,9 +72,6 @@ export interface NodeData {
   uptime: number
 }
 
-/** WebSocket 连接状态 */
-export type WsConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
-
 /** 状态数据（用于更新） */
 interface StatusData {
   selected_traffic?: Client['selected_traffic']
@@ -113,16 +110,8 @@ const useNodesStore = defineStore('nodes', () => {
   const homeNodeIds = ref<string[]>([])
   const dashboardReady = ref(false)
   const detailState = ref<DetailState | null>(null)
-  const wsConnectionState = ref<WsConnectionState>('disconnected')
-  const wsReconnectAttempts = ref<number>(0)
 
   // ===== 计算属性 =====
-  /** 在线节点数量 */
-  const onlineCount = computed(() => nodes.value.filter(n => n.online).length)
-
-  /** 总节点数量 */
-  const totalCount = computed(() => nodes.value.length)
-
   /** 按 UUID 索引的节点映射 */
   const nodesByUuid = computed(() => {
     const map = new Map<string, NodeData>()
@@ -349,74 +338,6 @@ const useNodesStore = defineStore('nodes', () => {
   }
 
   /**
-   * 更新节点基本信息
-   */
-  function updateNodeClients(clients: Record<string, Client>): void {
-    const newUuids = new Set(Object.keys(clients))
-
-    // 更新现有节点信息或添加新节点
-    Object.entries(clients).forEach(([uuid, client]) => {
-      const index = nodes.value.findIndex(n => n.uuid === uuid)
-
-      if (index !== -1) {
-        // 更新现有节点，保留状态信息
-        const currentNode = nodes.value[index]
-        if (!currentNode)
-          return
-
-        const baseNode = createNodeFromClient(client)
-        nodes.value[index] = updateNodeStatus(baseNode, {
-          online: currentNode.online,
-          time: currentNode.time,
-          cpu: currentNode.cpu,
-          gpu: currentNode.gpu,
-          ram: currentNode.ram,
-          swap: currentNode.swap,
-          load: currentNode.load,
-          load5: currentNode.load5,
-          load15: currentNode.load15,
-          temp: currentNode.temp,
-          disk: currentNode.disk,
-          net_in: currentNode.net_in,
-          net_out: currentNode.net_out,
-          selected_traffic: client.selected_traffic,
-          net_total_up: currentNode.net_total_up,
-          net_total_down: currentNode.net_total_down,
-          process: currentNode.process,
-          connections: currentNode.connections,
-          connections_udp: currentNode.connections_udp,
-          uptime: currentNode.uptime,
-        })
-      }
-      else {
-        // 添加新节点（不带状态）
-        nodes.value.push(createNodeFromClient(client))
-      }
-    })
-
-    // 移除不存在的节点
-    for (let i = nodes.value.length - 1; i >= 0; i--) {
-      const node = nodes.value[i]
-      if (node && !newUuids.has(node.uuid)) {
-        nodes.value.splice(i, 1)
-      }
-    }
-
-    // 按 weight 降序排序
-    sortNodesByWeight()
-  }
-
-  /**
-   * 更新 WebSocket 连接状态
-   */
-  function updateWsState(state: WsConnectionState, attempts?: number): void {
-    wsConnectionState.value = state
-    if (attempts !== undefined) {
-      wsReconnectAttempts.value = attempts
-    }
-  }
-
-  /**
    * 清空所有节点数据
    */
   function clearNodes(): void {
@@ -433,11 +354,7 @@ const useNodesStore = defineStore('nodes', () => {
     homeNodes,
     dashboardReady,
     detailState,
-    wsConnectionState,
-    wsReconnectAttempts,
     // 计算属性
-    onlineCount,
-    totalCount,
     groups,
     nodesByUuid,
     // 方法
@@ -446,9 +363,6 @@ const useNodesStore = defineStore('nodes', () => {
     clearNodeStatus,
     setDetailState,
     updateNodeStatuses,
-    updateNodeClients,
-    sortNodesByWeight,
-    updateWsState,
     clearNodes,
   }
 })

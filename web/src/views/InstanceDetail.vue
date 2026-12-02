@@ -15,16 +15,13 @@ import { CardX } from '@/components/ui/card-x'
 import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useExchangeRates } from '@/composables/useExchangeRates'
 import { useNodeFormatters } from '@/composables/useNodeFormatters'
-import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import {
   DETAIL_HISTORY_HOURS,
   DETAIL_RANGE_TAB_PILL,
   DETAIL_RANGE_TAB_TRIGGER,
-  DETAIL_RANGE_TABS_LIST_BLUR,
   DETAIL_RANGE_TABS_LIST_PLAIN,
 } from '@/utils/detailTabs'
 import { getStoredFinanceCurrency } from '@/utils/financeHelper'
@@ -41,24 +38,12 @@ const ProbeHistory = defineAsyncComponent(() => import('@/components/ProbeHistor
 const route = useRoute()
 const router = useRouter()
 
-const { pickSurfaceClass } = useBackgroundSurface()
 const nodesStore = useNodesStore()
 const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 const { rates } = useExchangeRates()
 const now = useNow({ interval: 60000 })
 const selectedCurrency = getStoredFinanceCurrency()
-const appStore = useAppStore()
-const selectedHours = ref<number>()
-const historyHours = computed(() => {
-  if (selectedHours.value !== undefined)
-    return selectedHours.value
-  const settings = appStore.publicSettings
-  const configured = settings?.theme_settings?.pingChartDefaultHours
-  const retention = Math.min(settings?.ping_record_preserve_time ?? 168, settings?.record_preserve_time ?? 168)
-  return typeof configured === 'number' && DETAIL_HISTORY_HOURS.includes(configured) && configured <= retention
-    ? configured
-    : 1
-})
+const historyHours = ref(1)
 onMounted(() => {
   window.scrollTo({ top: 0, behavior: 'instant' })
 })
@@ -206,8 +191,7 @@ const trafficProgressStyle = computed(() => ({
   <div class="instance-detail space-y-4 pb-6">
     <div v-if="!data" class="p-4">
       <CardX
-        class="border-none transition-all rounded-md"
-        :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+        class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
       >
         <Empty v-if="detailStatus === 'error'" description="节点详情加载失败">
           <template #extra>
@@ -231,8 +215,7 @@ const trafficProgressStyle = computed(() => ({
       <div class="px-4 flex flex-wrap items-center gap-x-3 gap-y-2">
         <Button
           variant="ghost" size="icon-sm" aria-label="返回节点列表"
-          class="size-11 shrink-0 cursor-pointer touch-manipulation rounded-lg border border-border/50 sm:size-8"
-          :class="pickSurfaceClass('bg-background/70 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="size-11 shrink-0 cursor-pointer touch-manipulation rounded-lg border border-border/50 sm:size-8 bg-background/70 hover:bg-background"
           @click="router.push('/')"
         >
           <Icon icon="tabler:arrow-left" :width="16" :height="16" aria-hidden="true" />
@@ -254,8 +237,7 @@ const trafficProgressStyle = computed(() => ({
       </div>
       <div class="px-4">
         <div
-          class="max-w-md rounded-xl border border-border/60 px-3 py-2 transition-colors"
-          :class="pickSurfaceClass('bg-background/60', 'bg-background/50 backdrop-blur-xs')"
+          class="max-w-md rounded-xl border border-border/60 px-3 py-2 transition-colors bg-background/60"
         >
           <NodeNetworkControls :node="data" mobile-touch-target />
           <NodeReturnRoutes :node="data" />
@@ -266,8 +248,7 @@ const trafficProgressStyle = computed(() => ({
       <div class="px-4 grid grid-cols-2 gap-4 lg:grid-cols-4">
         <CardX
           v-for="item in metricCards" :key="item.label" hoverable size="small"
-          class="group h-full border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="group h-full border-none transition-all rounded-md bg-background/60 hover:bg-background"
           content-class="h-full !p-3"
         >
           <div class="flex h-full min-h-10 md:min-h-18 flex-col justify-between gap-3">
@@ -296,8 +277,7 @@ const trafficProgressStyle = computed(() => ({
       <div class="px-4 gap-4 grid grid-cols-1 lg:grid-cols-2">
         <CardX
           title="硬件信息" size="small"
-          class="group h-full border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="group h-full border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <div class="gap-3 grid grid-cols-3">
             <div
@@ -315,8 +295,7 @@ const trafficProgressStyle = computed(() => ({
 
         <CardX
           title="系统信息" size="small"
-          class="group h-full border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="group h-full border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <div class="gap-3 grid grid-cols-1 sm:grid-cols-2">
             <div
@@ -342,8 +321,7 @@ const trafficProgressStyle = computed(() => ({
 
         <CardX
           title="存储信息" size="small"
-          class="group h-full border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="group h-full border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <div class="gap-3 grid grid-cols-3">
             <div
@@ -361,8 +339,7 @@ const trafficProgressStyle = computed(() => ({
 
         <CardX
           title="网络信息" size="small"
-          class="group h-full border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="group h-full border-none transition-all rounded-md bg-background/60 hover:bg-background"
           content-class="pt-0"
         >
           <div class="gap-3 grid grid-cols-1 sm:grid-cols-2">
@@ -405,8 +382,7 @@ const trafficProgressStyle = computed(() => ({
 
       <section aria-labelledby="detail-history-heading" class="space-y-4 px-4 pt-2">
         <div
-          class="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4"
-          :class="pickSurfaceClass('bg-background/70', 'bg-background/50 backdrop-blur-xl')"
+          class="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4 bg-background/70"
         >
           <h2 id="detail-history-heading" class="text-sm font-semibold text-foreground">
             历史监控
@@ -414,13 +390,13 @@ const trafficProgressStyle = computed(() => ({
           <Tabs
             :model-value="String(historyHours)"
             class="min-w-0 max-w-full sm:shrink-0"
-            @update:model-value="selectedHours = Number($event)"
+            @update:model-value="historyHours = Number($event)"
           >
             <div class="flex min-w-0 overflow-x-auto px-0.5 py-0.5">
               <TabsList
                 aria-label="历史图表时间范围"
                 class="mx-auto before:bg-muted/80 before:ring-1 before:ring-border/60 sm:mx-0 sm:bg-muted/80 sm:ring-1 sm:ring-border/60"
-                :class="pickSurfaceClass(DETAIL_RANGE_TABS_LIST_PLAIN, DETAIL_RANGE_TABS_LIST_BLUR)"
+                :class="DETAIL_RANGE_TABS_LIST_PLAIN"
               >
                 <TabsTrigger
                   v-for="hours in DETAIL_HISTORY_HOURS" :key="hours" :value="String(hours)"

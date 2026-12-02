@@ -379,7 +379,6 @@ class InitManager {
     this.cancelPublicSettings(true)
     this.stopAuthWatch()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
-    this.rpc.close()
     this.nodesStore.clearNodes()
   }
 }

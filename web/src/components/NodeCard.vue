@@ -12,9 +12,7 @@ import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { CardX } from '@/components/ui/card-x'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeFormatters } from '@/composables/useNodeFormatters'
-import { useAppStore } from '@/stores/app'
 import { formatDateTime, formatTrafficQuota, getStatus } from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
 import { formatNodeExpiryDate, getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
@@ -39,12 +37,10 @@ function handleCardClick(event: MouseEvent) {
   void router.push(detailRoute.value)
 }
 
-const { pickSurfaceClass } = useBackgroundSurface()
 const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 
 const offlineTime = computed(() => formatDateTime(props.node.time))
-const appStore = useAppStore()
-const priceTags = computed(() => getPriceTags(props.node, appStore.lang))
+const priceTags = computed(() => getPriceTags(props.node))
 const expiredDate = computed(() => formatNodeExpiryDate(props.node))
 
 const cpuStatus = computed(() => getStatus(props.node.cpu ?? 0))
@@ -82,7 +78,7 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
     hoverable
     data-testid="node-card"
     class="node-card h-full w-full cursor-pointer border-none shadow-[0_0_0_1px] shadow-transparent transition-all duration-200 rounded-md bg-background/60 hover:bg-background hover:shadow-emerald-600/10 hover:shadow-[0_0_20px,0_0_0_1px] hover:-translate-y-0.5 hover:z-1"
-    :class="[pickSurfaceClass('', 'backdrop-blur-sm'), !props.node.online && 'shadow-[0_0_0_1px] !shadow-red-600/20']"
+    :class="!props.node.online && 'shadow-[0_0_0_1px] !shadow-red-600/20'"
     @click="handleCardClick"
   >
     <template #header>

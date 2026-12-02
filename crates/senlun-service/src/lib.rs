@@ -957,6 +957,7 @@ async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
         "private_site": settings.private_site,
         "record_preserve_time": state.retention_days * 24,
         "sitename": settings.site_name,
+        "version": env!("CARGO_PKG_VERSION"),
         "theme_settings": {
             "dataUpdateInterval": settings.agent_interval_seconds,
             "earthViewMode": settings.earth_view_mode,

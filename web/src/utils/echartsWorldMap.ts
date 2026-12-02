@@ -6,7 +6,7 @@ type WorldGeoJson = Exclude<
   string | { geoJSON: unknown } | { svg: unknown }
 >
 
-const WORLD_MAP_NAME = 'komari-world'
+const WORLD_MAP_NAME = 'senlun-world'
 const WORLD_MAP_ASSET_URL = `${import.meta.env.BASE_URL}maps/world.json`
 
 const ECHARTS_WORLD_NAME_TO_CODE: Record<string, string> = {

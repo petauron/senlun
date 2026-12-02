@@ -2,13 +2,11 @@
 import type { NodeData } from '@/stores/nodes'
 import { computed } from 'vue'
 import { CardX } from '@/components/ui/card-x'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices, getUnlockPanelState } from '@/utils/ipUnlock'
 import { nodeBadgeClass } from '@/utils/nodeBadges'
 
 const props = defineProps<{ node: NodeData, mode: 'badge' | 'panel' }>()
-const { pickSurfaceClass } = useBackgroundSurface()
 const { family } = useNodeIpVersion(() => props.node)
 const report = computed(() => props.node.ip_unlocks?.find(item => item.family === family.value))
 const active = computed(() => Boolean(report.value && !report.value.address_changed))
@@ -28,8 +26,7 @@ const services = computed(() => getOrderedUnlockServices(report.value, family.va
   <div v-else-if="mode === 'panel'" class="px-4">
     <CardX
       size="small"
-      class="border-none rounded-md transition-all"
-      :class="pickSurfaceClass('bg-background/60', 'bg-background/50 backdrop-blur-xs')"
+      class="border-none rounded-md bg-background/60 transition-all"
       content-class="!p-3"
       data-testid="unlock-summary-panel"
     >

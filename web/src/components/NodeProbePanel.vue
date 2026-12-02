@@ -3,7 +3,6 @@ import type { NodeData } from '@/stores/nodes'
 import { computed, defineAsyncComponent, ref } from 'vue'
 import NodeProbeSummary from '@/components/NodeProbeSummary.vue'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
 import { failureRateLabelForKinds } from '@/utils/probeLabels'
 
@@ -12,7 +11,6 @@ const props = defineProps<{ node: NodeData, compact?: boolean }>()
 const open = ref(false)
 const { version: probeIPVersion } = useNodeIpVersion(() => props.node)
 const ProbeHistory = defineAsyncComponent(() => import('@/components/ProbeHistory.vue'))
-const { pickSurfaceClass } = useBackgroundSurface()
 const rateLabel = computed(() => failureRateLabelForKinds(props.node.probes?.map(probe => probe.kind) ?? []))
 </script>
 
@@ -28,8 +26,7 @@ const rateLabel = computed(() => failureRateLabelForKinds(props.node.probes?.map
     <NodeProbeSummary v-else :probes="node.probes" :node-uuid="node.uuid" :ip-version="probeIPVersion" :node-name="node.name" interactive @open="open = true" />
     <Dialog v-model:open="open">
       <DialogContent
-        class="max-w-6xl gap-0 overflow-hidden border-emerald-600/10 p-0 shadow-[0_0_2rem] shadow-emerald-800/10 transition-all"
-        :class="pickSurfaceClass('bg-background', 'bg-background/60')"
+        class="max-w-6xl gap-0 overflow-hidden border-emerald-600/10 bg-background p-0 shadow-[0_0_2rem] shadow-emerald-800/10 transition-all"
         @click.stop
       >
         <DialogHeader class="relative isolate flex h-13 flex-row items-center overflow-hidden px-4">

@@ -14,7 +14,7 @@ export function useNodeIpVersion(node: () => NodeData) {
       || value.ip_scores?.some(entry => entry.family === family)
       || value.ip_unlocks?.some(report => report.family === family)
       || value.return_routes?.some(report => report.family === family)
-      || selectHomeProbes(value.probes ?? [], value.uuid, app.publicSettings?.theme_settings, version).some(probe => probe !== null)
+      || selectHomeProbes(value.probes ?? [], version).some(probe => probe !== null)
   }))
   const version = computed<'ipv4' | 'ipv6'>({
     get: () => {

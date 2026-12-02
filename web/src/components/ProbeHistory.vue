@@ -9,14 +9,12 @@ import { Empty } from '@/components/ui/empty'
 import SelectControl from '@/components/ui/SelectControl.vue'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { fetchProbeHistory } from '@/utils/admin'
 import {
   DETAIL_HISTORY_HOURS,
   DETAIL_RANGE_TAB_PILL,
   DETAIL_RANGE_TAB_TRIGGER,
-  DETAIL_RANGE_TABS_LIST_BLUR,
   DETAIL_RANGE_TABS_LIST_PLAIN,
 } from '@/utils/detailTabs'
 import { isIPv6Probe } from '@/utils/nodeHelpers'
@@ -27,30 +25,21 @@ import '@/utils/echarts'
 
 const props = withDefaults(defineProps<{
   uuid: string
-  kind?: 'icmp' | 'tcp' | 'http'
-  taskId?: string
   selectedHours?: number
   detailInteractions?: boolean
 }>(), {
   detailInteractions: false,
 })
 const app = useAppStore()
-const { pickSurfaceClass } = useBackgroundSurface()
-const configuredHours = app.publicSettings?.theme_settings?.pingChartDefaultHours
-const defaultHours = typeof configuredHours === 'number' && DETAIL_HISTORY_HOURS.includes(configuredHours)
-  ? configuredHours
-  : 1
-const hours = ref(props.selectedHours ?? defaultHours)
+const hours = ref(props.selectedHours ?? 1)
 const chartMetric = ref<'latency' | 'failure' | 'combined'>('latency')
 const showDelay = computed(() => chartMetric.value !== 'failure')
 const showFailures = computed(() => chartMetric.value !== 'latency')
 const showThresholds = ref(false)
 const showPeaks = ref(false)
 const cutPeak = ref(false)
-const chartLayout = ref<'combined' | 'split'>(app.publicSettings?.theme_settings?.pingChartLayout === 'split'
-  ? 'split'
-  : 'combined')
-const autoRefresh = ref(app.publicSettings?.theme_settings?.pingChartAutoRefresh !== false)
+const chartLayout = ref<'combined' | 'split'>('combined')
+const autoRefresh = ref(true)
 const combinedChartRef = ref<unknown>(null)
 const latencyChartRef = ref<unknown>(null)
 const failureChartRef = ref<unknown>(null)
@@ -63,12 +52,6 @@ const availableRanges = computed(() => {
   if (max > 1 && !presets.includes(max))
     presets.push(max)
   return presets
-})
-const refreshIntervalSeconds = computed(() => {
-  const value = app.publicSettings?.theme_settings?.pingChartRefreshInterval
-  return typeof value === 'number' && Number.isFinite(value)
-    ? Math.round(Math.min(300, Math.max(10, value)))
-    : 60
 })
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 const data = shallowRef<ProbeHistory | null>(null)
@@ -90,7 +73,7 @@ async function reload(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const response = await fetchProbeHistory(props.uuid, hours.value, props.taskId, controller.signal)
+    const response = await fetchProbeHistory(props.uuid, hours.value, controller.signal)
     if (current === generation)
       data.value = response
   }
@@ -112,14 +95,14 @@ function toggleAutoRefresh(): void {
   autoRefresh.value = !autoRefresh.value
 }
 
-watch([autoRefresh, refreshIntervalSeconds], ([enabled, seconds]) => {
+watch(autoRefresh, (enabled) => {
   clearInterval(refreshTimer)
   refreshTimer = undefined
   if (enabled) {
     refreshTimer = setInterval(() => {
       if (document.visibilityState === 'visible' && !loading.value)
         void reload()
-    }, seconds * 1000)
+    }, 60_000)
   }
 }, { immediate: true })
 
@@ -131,7 +114,7 @@ watch(availableRanges, (available) => {
   if (props.selectedHours === undefined && !available.includes(hours.value))
     hours.value = available[0] ?? 1
 }, { immediate: true })
-watch(() => [props.uuid, props.taskId, hours.value], () => {
+watch(() => [props.uuid, hours.value], () => {
   data.value = null
   void reload()
 }, { immediate: true })
@@ -140,7 +123,7 @@ onBeforeUnmount(() => {
   ++generation
   controller?.abort()
 })
-const tasks = computed(() => (data.value?.tasks ?? []).filter(task => (!props.kind || task.kind === props.kind) && (!props.taskId || task.id === props.taskId)))
+const tasks = computed(() => data.value?.tasks ?? [])
 const taskIds = computed(() => new Set(tasks.value.map(task => task.id)))
 const selectedTaskIds = ref<string[]>([])
 const analysisTaskId = ref('')
@@ -164,7 +147,7 @@ watch(tasks, (available) => {
       clearLineFocus()
   }
 })
-watch(() => [props.uuid, props.taskId, props.kind], () => {
+watch(() => props.uuid, () => {
   selectionInitialized = false
   selectedTaskIds.value = []
   analysisTaskId.value = ''
@@ -357,14 +340,7 @@ const colors = [
   '#34D399',
   '#FB923C',
 ]
-const hexColor = /^#[0-9a-f]{6}$/i
 function taskColor(id: string): string {
-  const configured = app.publicSettings?.theme_settings?.pingTaskColors
-  if (configured && typeof configured === 'object' && !Array.isArray(configured)) {
-    const color = (configured as Record<string, unknown>)[id]
-    if (typeof color === 'string' && hexColor.test(color))
-      return color.toUpperCase()
-  }
   return colors[tasks.value.findIndex(task => task.id === id) % colors.length] ?? colors[0]!
 }
 function rangeLabel(range: number) {
@@ -526,39 +502,22 @@ const mainChartLabel = computed(() => chartMetric.value === 'combined'
   : chartMetric.value === 'latency'
     ? '独立延迟曲线，纵轴为毫秒，长时间缺报为断点'
     : `独立${chartFailureLabel.value}曲线，纵轴为百分比，长时间缺报为断点`)
-const showZoom = computed(() => app.publicSettings?.theme_settings?.pingChartShowZoom !== false)
-const chartThresholds = computed(() => {
-  const settings = app.publicSettings?.theme_settings
-  const value = (key: string, fallback: number, min: number, max: number) => {
-    const candidate = settings?.[key]
-    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= min && candidate <= max
-      ? candidate
-      : fallback
-  }
-  const color = (key: string, fallback: string) => {
-    const candidate = settings?.[key]
-    return typeof candidate === 'string' && hexColor.test(candidate)
-      ? candidate
-      : fallback
-  }
-  return {
-    latencyWarning: value('pingLatencyWarning', 160, 1, 5000),
-    latencyCritical: value('pingLatencyCritical', 300, 1, 5000),
-    failureWarning: value('pingLossWarning', 3, 0, 100),
-    failureCritical: value('pingLossCritical', 10, 0, 100),
-    warningColor: color('pingWarningColor', '#FACC15'),
-    criticalColor: color('pingCriticalColor', '#F43F5E'),
-  }
-})
+const chartThresholds = {
+  latencyWarning: 160,
+  latencyCritical: 300,
+  failureWarning: 3,
+  failureCritical: 10,
+  warningColor: '#FACC15',
+  criticalColor: '#F43F5E',
+} as const
 
 function lineStatus(id: string): { label: string, className: string } {
   const summary = summaryByTask.value.get(id)
   if (!summary?.samples)
     return { label: '无样本', className: 'bg-muted text-muted-foreground' }
-  const thresholds = chartThresholds.value
-  if (summary.avg_latency_ms == null || summary.avg_latency_ms >= thresholds.latencyCritical || summary.loss_percent >= thresholds.failureCritical)
+  if (summary.avg_latency_ms == null || summary.avg_latency_ms >= chartThresholds.latencyCritical || summary.loss_percent >= chartThresholds.failureCritical)
     return { label: '异常', className: 'bg-rose-500/10 text-rose-700 dark:text-rose-400' }
-  if (summary.avg_latency_ms >= thresholds.latencyWarning || summary.loss_percent >= thresholds.failureWarning)
+  if (summary.avg_latency_ms >= chartThresholds.latencyWarning || summary.loss_percent >= chartThresholds.failureWarning)
     return { label: '波动', className: 'bg-amber-500/10 text-amber-700 dark:text-amber-400' }
   return { label: '正常', className: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400' }
 }
@@ -647,13 +606,13 @@ function chartOption(mode: 'combined' | 'latency' | 'failure'): EChartsOption {
               data: [
                 {
                   name: '延迟警告',
-                  yAxis: chartThresholds.value.latencyWarning,
-                  lineStyle: { color: chartThresholds.value.warningColor },
+                  yAxis: chartThresholds.latencyWarning,
+                  lineStyle: { color: chartThresholds.warningColor },
                 },
                 {
                   name: '延迟严重',
-                  yAxis: chartThresholds.value.latencyCritical,
-                  lineStyle: { color: chartThresholds.value.criticalColor },
+                  yAxis: chartThresholds.latencyCritical,
+                  lineStyle: { color: chartThresholds.criticalColor },
                 },
               ],
             }
@@ -717,13 +676,13 @@ function chartOption(mode: 'combined' | 'latency' | 'failure'): EChartsOption {
                 data: [
                   {
                     name: `${chartFailureLabel.value}警告`,
-                    yAxis: chartThresholds.value.failureWarning,
-                    lineStyle: { color: chartThresholds.value.warningColor },
+                    yAxis: chartThresholds.failureWarning,
+                    lineStyle: { color: chartThresholds.warningColor },
                   },
                   {
                     name: `${chartFailureLabel.value}严重`,
-                    yAxis: chartThresholds.value.failureCritical,
-                    lineStyle: { color: chartThresholds.value.criticalColor },
+                    yAxis: chartThresholds.failureCritical,
+                    lineStyle: { color: chartThresholds.criticalColor },
                   },
                 ],
               }
@@ -789,36 +748,32 @@ function chartOption(mode: 'combined' | 'latency' | 'failure'): EChartsOption {
     legend: {
       type: 'scroll',
       selectedMode: false,
-      bottom: showZoom.value ? 24 : 0,
+      bottom: 24,
       itemWidth: 12,
       itemHeight: 8,
       itemGap: 14,
       icon: 'roundRect',
       textStyle: { fontSize: 10, color: secondary },
     },
-    dataZoom: showZoom.value
-      ? [
-          { type: 'inside', start: 0, end: 100 },
-          {
-            type: 'slider',
-            height: 14,
-            bottom: 0,
-            borderColor: 'transparent',
-            fillerColor: app.isDark ? 'rgba(52,211,153,.16)' : 'rgba(5,150,105,.12)',
-            backgroundColor: grid,
-            showDetail: false,
-          },
-        ]
-      : [
-          { type: 'inside', start: 0, end: 100 },
-        ],
+    dataZoom: [
+      { type: 'inside', start: 0, end: 100 },
+      {
+        type: 'slider',
+        height: 14,
+        bottom: 0,
+        borderColor: 'transparent',
+        fillerColor: app.isDark ? 'rgba(52,211,153,.16)' : 'rgba(5,150,105,.12)',
+        backgroundColor: grid,
+        showDetail: false,
+      },
+    ],
     grid: {
       left: 56,
       right: mode === 'combined'
         ? 66
         : 24,
       top: 30,
-      bottom: showZoom.value ? 72 : 52,
+      bottom: 72,
     },
     xAxis: {
       type: 'time',
@@ -923,8 +878,8 @@ function exportPng(): void {
         <div class="min-w-0 overflow-x-auto" :class="detailInteractions && 'px-0.5 py-0.5'">
           <TabsList
             :class="detailInteractions
-              ? pickSurfaceClass(DETAIL_RANGE_TABS_LIST_PLAIN, DETAIL_RANGE_TABS_LIST_BLUR)
-              : pickSurfaceClass('w-max h-8 bg-background/60 rounded-md', 'w-max h-8 bg-background/50 backdrop-blur-xl rounded-md')"
+              ? DETAIL_RANGE_TABS_LIST_PLAIN
+              : 'w-max h-8 bg-background/60 rounded-md'"
             aria-label="探测历史时间范围"
           >
             <TabsTrigger
@@ -969,8 +924,7 @@ function exportPng(): void {
           <section
             aria-label="线路趋势"
             :data-highlighted-task="highlightedTaskId || undefined"
-            class="min-w-0 rounded-xl border border-border/60"
-            :class="pickSurfaceClass('bg-background/70', 'bg-background/50 backdrop-blur-xl')"
+            class="min-w-0 rounded-xl border border-border/60 bg-background/70"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-3 px-4 pt-4 pb-2">
               <div class="min-w-0 flex-1">
@@ -1101,7 +1055,7 @@ function exportPng(): void {
             </details>
             <p v-if="exportError" role="alert" class="px-4 pb-3 text-sm text-destructive">{{ exportError }}</p>
           </section>
-          <section aria-label="延迟数据分析" class="min-w-0 rounded-xl border border-border/60" :class="pickSurfaceClass('bg-background/70', 'bg-background/50 backdrop-blur-xl')">
+          <section aria-label="延迟数据分析" class="min-w-0 rounded-xl border border-border/60 bg-background/70">
             <div class="flex flex-wrap items-center justify-between gap-2 px-4 pt-4 pb-3">
               <h3 class="text-sm font-semibold">线路检查器</h3>
               <div class="flex items-center gap-1">

@@ -20,7 +20,7 @@ import { formatBytesPerSecondSplit, formatBytesSplit } from '@/utils/helper'
 import { summarizeNodeCapacity } from '@/utils/nodeSummary'
 import NodeEarthMaps from './NodeEarthMaps.vue'
 
-const props = defineProps<{ nodes: NodeData[], transitionKey?: string }>()
+const props = defineProps<{ nodes: NodeData[] }>()
 const app = useAppStore()
 const showRegions = computed(() => app.earthViewMode !== 'cards')
 const desktop = useMediaQuery('(min-width: 641px)')

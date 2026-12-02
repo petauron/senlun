@@ -62,7 +62,6 @@ watch(
 <template>
   <div
     class="relative h-full border-none"
-    content-class="h-full !p-0"
     data-testid="earth-map"
     role="group"
     :aria-label="`世界地图：共 ${totalServers} 个节点，在线 ${onlineServers} 个，离线 ${offlineServers} 个`"

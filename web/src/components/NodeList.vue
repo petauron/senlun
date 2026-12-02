@@ -11,9 +11,7 @@ import NodeReturnRoutes from '@/components/NodeReturnRoutes.vue'
 import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeFormatters } from '@/composables/useNodeFormatters'
-import { useAppStore } from '@/stores/app'
 import { formatTrafficQuota, getStatus } from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
 import { formatNodeExpiryDate, formatOfflineTime, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
@@ -38,8 +36,6 @@ const router = useRouter()
 const rowStaggerMs = 35
 const rowStaggerLimit = 12
 
-const appStore = useAppStore()
-const { pickSurfaceClass } = useBackgroundSurface()
 const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 
 const columns: ColumnConfig[] = [
@@ -255,8 +251,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
       <div role="rowgroup">
         <div
           role="row"
-          class="grid gap-2 rounded-lg p-2"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/60 backdrop-blur-sm')"
+          class="grid gap-2 rounded-lg p-2 bg-background/60 hover:bg-background"
           :style="gridStyle"
         >
           <div
@@ -280,8 +275,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
       </div>
 
       <TransitionGroup
-        :appear="!appStore.disablePageAnimation"
-        :css="!appStore.disablePageAnimation"
+        appear
         name="node-row-switch"
         tag="div"
         role="rowgroup"
@@ -292,7 +286,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
           :key="getRowTransitionKey(node)"
           role="row"
           class="relative grid min-h-11 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 shadow-transparent transition-all bg-background/60 hover:bg-background hover:shadow-emerald-600/10"
-          :class="[pickSurfaceClass('', 'backdrop-blur-sm'), !node.online && '!shadow-red-600/10']"
+          :class="!node.online && '!shadow-red-600/10'"
           :style="[gridStyle, getRowTransitionStyle(index)]"
           @click="handleRowClick($event, node)"
         >
@@ -334,13 +328,13 @@ function getRowTransitionStyle(index: number): Record<string, string> {
                   </span>
                 </DataTooltip>
                 <DataTooltip
-                  v-if="getPriceTags(node, appStore.lang, 'list').length" placement="left"
+                  v-if="getPriceTags(node, 'list').length" placement="left"
                   :content="formatNodeExpiryDate(node)"
                   content-class="whitespace-nowrap"
                   class="relative z-10 min-w-0"
                 >
                   <div class="truncate">
-                    <template v-for="(tag, tagIndex) in getPriceTags(node, appStore.lang, 'list')" :key="tagIndex">
+                    <template v-for="(tag, tagIndex) in getPriceTags(node, 'list')" :key="tagIndex">
                       <span class="mx-1">·</span>
                       <span :class="tag.highlight ? getRemainingTimeTagClass(node) : ''">{{ tag.text }}</span>
                     </template>

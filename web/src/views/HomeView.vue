@@ -2,7 +2,6 @@
 import { Icon } from '@iconify/vue'
 import { useDebounceFn } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
-import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Empty } from '@/components/ui/empty'
@@ -10,7 +9,6 @@ import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { isNodeInGroup, parseNodeGroups } from '@/utils/groupHelper'
@@ -26,7 +24,6 @@ const nodeItemStaggerMs = 35
 const nodeItemStaggerLimit = 12
 
 const appStore = useAppStore()
-const { pickSurfaceClass } = useBackgroundSurface()
 const nodesStore = useNodesStore()
 
 onActivated(() => {
@@ -96,8 +93,6 @@ const nodeList = computed(() => {
   if (debouncedSearchText.value.trim()) {
     filtered = filtered.filter(n => isNodeMatchSearch(n, debouncedSearchText.value))
   }
-  if (!appStore.offlineNodesLast)
-    return filtered
   // 稳定排序：在线节点在前、离线节点在后，组内保持原有顺序
   return [...filtered].sort((a, b) => (a.online === b.online
     ? 0
@@ -122,21 +117,10 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
     <div v-if="appStore.connectionError" class="alert px-4">
       <Alert
         variant="destructive"
-        :class="pickSurfaceClass('border-none bg-red-400/10 rounded-md', 'border-none bg-red-400/10 backdrop-blur-xs rounded-md')"
+        class="border-none bg-red-400/10 rounded-md"
       >
         <AlertTitle>RPC 服务错误</AlertTitle>
         <AlertDescription>连接服务器失败，正在自动重试。请检查网络设置。</AlertDescription>
-      </Alert>
-    </div>
-
-    <div v-if="appStore.alertEnabled && appStore.alertContent" class="alert px-4">
-      <Alert :class="pickSurfaceClass('border-none bg-background rounded-md', 'border-none bg-background/60 backdrop-blur-xs rounded-md')">
-        <AlertTitle v-if="appStore.alertTitle">
-          {{ appStore.alertTitle }}
-        </AlertTitle>
-        <AlertDescription>
-          <MarkdownRenderer :content="appStore.alertContent" />
-        </AlertDescription>
       </Alert>
     </div>
 
@@ -144,7 +128,6 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
     <NodeGeneralCards
       v-else-if="appStore.earthViewMode !== 'hide'"
       :nodes="groupNodeList"
-      :transition-key="appStore.nodeSelectedGroup"
     />
 
     <div v-if="nodesStore.dashboardReady" class="node-info p-4 pt-0 flex flex-col gap-4 relative z-1 md:pointer-events-none" :class="appStore.earthViewMode === 'hide' && 'pt-4'">
@@ -154,7 +137,7 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
             <div class="mobile-reg">
               <SelectControl v-model="appStore.nodeSelectedGroup" aria-label="地区筛选" :options="groups.map(g => ({ label: g.tab, value: g.name }))" />
             </div><div class="desktop-reg overflow-x-auto rounded-sm md:pointer-events-auto">
-              <TabsList :class="pickSurfaceClass('w-max h-8 bg-background/60 rounded-md', 'w-max h-8 bg-background/50 backdrop-blur-xl rounded-md')">
+              <TabsList class="w-max h-8 bg-background/60 rounded-md">
                 <TabsTrigger
                   v-for="g in groups" :key="g.name" :value="g.name"
                   class="h-6.5 flex-none shrink-0 text-xs border-none data-[state=active]:text-foreground data-[state=active]:bg-background shadow-none rounded-sm"
@@ -166,16 +149,16 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
             <div class="ml-auto search flex gap-2 items-center pointer-events-auto">
               <Button
                 variant="outline" size="icon" aria-label="卡片视图"
-                class="h-8 w-8 border-none shadow-none rounded-md"
-                :class="[pickSurfaceClass('bg-background hover:bg-background/95', 'bg-background/50 hover:bg-background/60 backdrop-blur-xs'), appStore.nodeViewMode === 'card' ? '!text-emerald-600 !bg-background' : '']"
+                class="h-8 w-8 border-none shadow-none rounded-md bg-background hover:bg-background/95"
+                :class="appStore.nodeViewMode === 'card' ? '!text-emerald-600 !bg-background' : ''"
                 @click="appStore.nodeViewMode = 'card'"
               >
                 <Icon icon="tabler:layout-grid" :width="14" :height="14" />
               </Button>
               <Button
                 variant="outline" size="icon" aria-label="列表视图"
-                class="h-8 w-8 border-none shadow-none rounded-md"
-                :class="[pickSurfaceClass('bg-background hover:bg-background/95', 'bg-background/50 hover:bg-background/60 backdrop-blur-xs'), appStore.nodeViewMode === 'list' ? '!text-emerald-600 !bg-background' : '']"
+                class="h-8 w-8 border-none shadow-none rounded-md bg-background hover:bg-background/95"
+                :class="appStore.nodeViewMode === 'list' ? '!text-emerald-600 !bg-background' : ''"
                 @click="appStore.nodeViewMode = 'list'"
               >
                 <Icon icon="tabler:table" :width="14" :height="14" />
@@ -184,8 +167,7 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
                 <div class="absolute top-0 right-0 ">
                   <Input
                     v-model="searchText" placeholder="搜索节点名称、地区、系统" aria-label="搜索节点"
-                    class="h-8 w-8 rounded-md border-none shadow-none transition-all placeholder:text-transparent focus:!w-60 focus:!pl-7.5 focus:placeholder:!text-muted-foreground focus:!ring-emerald-500/10"
-                    :class="pickSurfaceClass('bg-background hover:!bg-background/95 focus:!bg-background', 'bg-background/50 hover:!bg-background/60 focus:!bg-background/80 backdrop-blur-xs')"
+                    class="h-8 w-8 rounded-md border-none shadow-none transition-all placeholder:text-transparent focus:!w-60 focus:!pl-7.5 focus:placeholder:!text-muted-foreground focus:!ring-emerald-500/10 bg-background hover:!bg-background/95 focus:!bg-background"
                   />
                   <Icon
                     icon="tabler:search" :width="14" :height="14"
@@ -198,8 +180,7 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
           <TabsContent :key="appStore.nodeSelectedGroup" :value="appStore.nodeSelectedGroup" class="pointer-events-auto">
             <TransitionGroup
               v-if="nodeList.length !== 0 && appStore.nodeViewMode === 'card'"
-              :appear="!appStore.disablePageAnimation"
-              :css="!appStore.disablePageAnimation"
+              appear
               name="node-card-switch"
               tag="div"
               data-testid="node-card-grid"
