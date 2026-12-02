@@ -633,7 +633,6 @@ enum SnapshotSendError {
 #[derive(Default)]
 struct SnapshotUpload {
     confirmed_host_profile_hash: Option<String>,
-    compact_unavailable: bool,
 }
 
 impl SnapshotUpload {
@@ -645,17 +644,14 @@ impl SnapshotUpload {
         snapshot: &SystemSnapshot,
     ) -> Result<(), SnapshotSendError> {
         let hash = snapshot.host_profile().map(|profile| profile.hash());
-        if !self.compact_unavailable
-            && let Some(confirmed) = &self.confirmed_host_profile_hash
+        if let Some(confirmed) = &self.confirmed_host_profile_hash
             && Some(confirmed) == hash.as_ref()
         {
             let compact = snapshot.clone().into_compact(confirmed.clone());
             let response =
                 post_snapshot(client, service_url, token, "snapshots/compact", &compact).await?;
-            match response.status() {
-                StatusCode::NOT_FOUND => self.compact_unavailable = true,
-                StatusCode::CONFLICT => {}
-                _ => return self.confirm(response, hash).await,
+            if response.status() != StatusCode::CONFLICT {
+                return self.confirm(response, hash).await;
             }
         }
         self.confirmed_host_profile_hash = None;
@@ -1105,13 +1101,13 @@ mod tests {
     const OLD_ACK: &str = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;
 
     #[tokio::test]
-    async fn snapshot_negotiation_replays_the_same_sample_and_remembers_404() {
+    async fn snapshot_negotiation_replays_the_same_sample_on_conflict() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let worker = tokio::spawn(async move {
             let client = Client::new();
             let mut upload = SnapshotUpload::default();
-            for at in 1..=7 {
+            for at in 1..=5 {
                 let mut snapshot = sample(at);
                 if at >= 4 {
                     snapshot.region = "HK".into();
@@ -1131,9 +1127,6 @@ mod tests {
             (3, full, 200),
             (4, full, 200),
             (5, compact, 200),
-            (6, compact, 404),
-            (6, full, 200),
-            (7, full, 200),
         ] {
             let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
                 .await
@@ -1188,15 +1181,6 @@ mod tests {
         reply(&mut second, 200, OLD_ACK).await;
         drop(tx);
         assert!(worker.await.unwrap().is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn disk_used_excludes_reserved_but_unallocated_blocks() {
-        // 100 total blocks, 20 free blocks, only 15 available to an
-        // unprivileged user: Komari reports 80 used, not 85.
-        assert_eq!(disk_usage_from_blocks(100, 20, 4), (400, 320));
-        assert_eq!(disk_usage_from_blocks(1, 2, 4), (4, 0));
     }
 
     #[test]

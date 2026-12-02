@@ -124,50 +124,11 @@ impl Workers {
             });
         }
     }
-
-    fn claim_legacy(&mut self, control: &Control, claim: AgentTaskClaim) {
-        if let Some(input) = claim.return_routes {
-            let control = control.clone();
-            self.routes.spawn(async move {
-                let started = Instant::now();
-                match control
-                    .claim("api/v1/agents/return-routes/claim", &input)
-                    .await
-                {
-                    Ok(Some(task)) => {
-                        let result = return_routes::execute(task, started).await;
-                        control
-                            .deliver("api/v1/agents/return-routes/result", result)
-                            .await
-                    }
-                    Err(Some(StatusCode::UNAUTHORIZED)) => ResultDelivery::Unauthorized,
-                    _ => ResultDelivery::Done,
-                }
-            });
-        }
-        if let Some(input) = claim.ip_unlock {
-            let control = control.clone();
-            self.unlock.spawn(async move {
-                let started = Instant::now();
-                match control.claim("api/v1/agents/ip-unlock/claim", &input).await {
-                    Ok(Some(task)) => {
-                        let result = ip_unlock::execute(task, started).await;
-                        control
-                            .deliver("api/v1/agents/ip-unlock/result", result)
-                            .await
-                    }
-                    Err(Some(StatusCode::UNAUTHORIZED)) => ResultDelivery::Unauthorized,
-                    _ => ResultDelivery::Done,
-                }
-            });
-        }
-    }
 }
 
 async fn run(control: Control) {
     let mut workers = Workers::default();
     let mut availability = return_routes::AvailabilityCache::new();
-    let mut legacy = false;
     loop {
         if !workers.reap() {
             return;
@@ -191,17 +152,11 @@ async fn run(control: Control) {
                 return_routes,
                 ip_unlock,
             };
-            if !legacy {
-                let started = Instant::now();
-                match control.claim("api/v1/agents/tasks/claim", &claim).await {
-                    Ok(batch) => workers.dispatch(&control, batch, started),
-                    Err(Some(StatusCode::NOT_FOUND)) => legacy = true,
-                    Err(Some(StatusCode::UNAUTHORIZED)) => return,
-                    Err(_) => {}
-                }
-            }
-            if legacy {
-                workers.claim_legacy(&control, claim);
+            let started = Instant::now();
+            match control.claim("api/v1/agents/tasks/claim", &claim).await {
+                Ok(batch) => workers.dispatch(&control, batch, started),
+                Err(Some(StatusCode::UNAUTHORIZED)) => return,
+                Err(_) => {}
             }
         }
         tokio::time::sleep(control.poll).await;
@@ -236,35 +191,6 @@ mod tests {
         })
         .await
         .unwrap()
-    }
-
-    #[tokio::test]
-    async fn legacy_claims_continue_after_one_404_and_stop_on_401() {
-        let (listener, worker) = fixture().await;
-        let (mut first, path, body) = next(&listener).await;
-        assert_eq!(path, "/api/v1/agents/tasks/claim");
-        assert!(body.get("ip_unlock").is_some() && body.get("return_routes").is_some());
-        reply(&mut first, 404, "").await;
-        for status in [200, 401] {
-            let mut paths = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, path, _) = next(&listener).await;
-                paths.push(path);
-                reply(&mut stream, status, "null").await;
-            }
-            paths.sort();
-            assert_eq!(
-                paths,
-                [
-                    "/api/v1/agents/ip-unlock/claim",
-                    "/api/v1/agents/return-routes/claim"
-                ]
-            );
-        }
-        timeout(Duration::from_secs(2), worker)
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     #[tokio::test]
