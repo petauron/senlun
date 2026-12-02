@@ -1265,9 +1265,6 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     let admin = storage.admin_state().unwrap();
     assert_eq!(admin["probes"][0]["id"], first.id);
     assert_eq!(admin["probes"][1]["id"], second.id);
-    let public = storage.public_ping_tasks().unwrap();
-    assert_eq!(public[0]["id"], first.id);
-    assert_eq!(public[1]["id"], second.id);
 
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
@@ -1289,9 +1286,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     storage.save_probe(&mut second).unwrap();
     let admin = storage.admin_state().unwrap();
     assert_eq!(admin["probes"][0]["id"], second.id);
-    let public = storage.public_ping_tasks().unwrap();
-    assert_eq!(public[0]["id"], second.id);
-    assert_eq!(public[0]["weight"], -1);
+    assert_eq!(admin["probes"][0]["weight"], -1);
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
     let preview = single_node_probes(
@@ -1409,16 +1404,22 @@ fn emerald_header_mode_defaults_for_existing_settings_and_rejects_unknown_modes(
     let settings: crate::control::Settings = serde_json::from_value(old_settings).unwrap();
     assert_eq!(
         serde_json::to_value(settings.earth_view_mode).unwrap(),
-        serde_json::json!("earth")
+        serde_json::json!("maps")
     );
-    for mode in ["earth", "earth-stop", "maps", "cards", "hide"] {
+    for (input, expected) in [
+        ("earth", "maps"),
+        ("earth-stop", "maps"),
+        ("maps", "maps"),
+        ("cards", "cards"),
+        ("hide", "hide"),
+    ] {
         let settings: crate::control::Settings = serde_json::from_value(serde_json::json!({
-            "earth_view_mode": mode
+            "earth_view_mode": input
         }))
         .unwrap();
         assert_eq!(
             serde_json::to_value(settings.earth_view_mode).unwrap(),
-            serde_json::json!(mode)
+            serde_json::json!(expected)
         );
     }
     assert!(

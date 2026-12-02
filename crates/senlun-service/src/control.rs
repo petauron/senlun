@@ -375,18 +375,6 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn record_configuration_audit(
-        &self,
-        action: &str,
-        subject: &str,
-    ) -> Result<(), StorageError> {
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        configuration_audit(&tx, action, subject)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub(crate) fn admin_state(&self) -> Result<Value, StorageError> {
         let now = crate::storage::unix_time_ms()?;
         let settings = self.settings()?;
@@ -880,33 +868,6 @@ impl Storage {
             tx.prepare_cached("INSERT INTO probe_results(node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(params![node,result.task_id,result.sample_id,integer(result.collected_at_unix_ms),integer(now),result.latency_ms,result.success,result.error])?;
         }
         Ok(())
-    }
-
-    pub(crate) fn public_ping_tasks(&self) -> Result<Vec<Value>, StorageError> {
-        let db = self.connection()?;
-        let mut tasks = Vec::new();
-        for task in list_probe_tasks(&db)? {
-            if !task.enabled {
-                continue;
-            }
-            let mut clients = Vec::new();
-            for node in &task.node_ids {
-                if visible(&db, node)? {
-                    clients.push(node.clone());
-                }
-            }
-            // Targets and hidden node assignments are private, even for public sites.
-            tasks.push(json!({
-                "id": task.id,
-                "name": task.name,
-                "type": task.kind,
-                "interval": task.interval_seconds,
-                "weight": task.weight,
-                "clients": clients,
-                "default_on": task.node_ids.is_empty()
-            }));
-        }
-        Ok(tasks)
     }
 
     pub(crate) fn probe_history(

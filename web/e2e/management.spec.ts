@@ -65,6 +65,7 @@ test('direct admin navigation and re-login keep admin settings when public setti
     releasePublic?.()
     // The footer tooltip only updates once the public response is applied to the store.
     const footerLink = page.getByRole('contentinfo').getByRole('link', { name: 'Senlun', exact: true })
+    await expect(footerLink).toHaveAttribute('aria-describedby', /.+/)
     const footerTooltip = await getAssociatedTooltip(footerLink, page)
     await expect(footerTooltip).toHaveText(`Public snapshot ${session}`)
     await expect(page.getByRole('banner').getByRole('link', { name: `返回 ${siteName()} 首页` })).toBeVisible()
@@ -133,11 +134,11 @@ test('administrator can toggle the Emerald header map mode', async ({ page }) =>
   const original = await (await page.request.get('/api/admin/state')).json()
   try {
     await page.getByLabel('首页头部展示模式').click()
-    await page.getByRole('option', { name: '关闭', exact: true }).click()
+    await page.getByRole('option', { name: '隐藏头部', exact: true }).click()
     await page.getByRole('button', { name: '保存设置' }).click()
     await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
     let updated = await (await page.request.get('/api/admin/state')).json()
-    expect(updated.settings.earth_view_mode).toBe('off')
+    expect(updated.settings.earth_view_mode).toBe('hide')
 
     await page.getByLabel('首页头部展示模式').click()
     await page.getByRole('option', { name: '平面地图', exact: true }).click()

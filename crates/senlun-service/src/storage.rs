@@ -175,9 +175,7 @@ impl Storage {
             let objects: i64 =
                 connection.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
             if objects != 0 {
-                return Err(
-                    "refusing to initialize into a non-empty unversioned database".into(),
-                );
+                return Err("refusing to initialize into a non-empty unversioned database".into());
             }
             metrics::attach_fresh(&connection, path, max_database_bytes)?;
             initialize_fresh_schema(&mut connection)?;

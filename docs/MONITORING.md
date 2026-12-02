@@ -273,9 +273,9 @@ do not grade route speed or guarantee the absence of abuse history.
 
 Administrators can trigger a bounded, one-shot unlock and Google region check
 from the **IP 质量** dialog for the selected IPv4 or IPv6 family. Agents pull a
-fixed task (`POST /api/v1/agents/ip-unlock/claim`) containing only task ID,
-address family, registered address and lease expiration—no URLs, scripts or
-commands cross the API.
+fixed task via the unified claim endpoint (`POST /api/v1/agents/tasks/claim`)
+containing only task ID, address family, registered address and lease
+expiration—no URLs, scripts or commands cross the API.
 
 The Agent executes fixed HTTPS probes using an isolated, credential-free client
 bound to the requested IP family (`0.0.0.0` or `::`) with proxy settings and
@@ -295,9 +295,8 @@ the registered address:
   `app_only` when the API is reachable (`401`) while anonymous web HTML is
   blocked by Fastly WAF.
 
-Service control schema v10 adds bounded `ip_unlock_collectors` and
-`ip_unlock_checks` tables via a forward-only migration with paired pre-migration
-backup; metrics remain v2. Per-family reports are persisted alongside node
-options without display expiry and invalidated when the registered IP changes.
-Older Agents report `upgrade_required` until updated and continue normal
-monitoring unchanged.
+Bounded `ip_unlock_collectors` and `ip_unlock_checks` tables store collector
+state and check results in the control database. Per-family reports are
+persisted alongside node options without display expiry and invalidated when
+the registered IP changes. Older Agents report `upgrade_required` until updated
+and continue normal monitoring unchanged.
