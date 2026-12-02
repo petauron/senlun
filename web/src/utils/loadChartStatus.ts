@@ -1,5 +1,5 @@
 import type { HistoryCoverage } from '@/utils/rpc'
-import dayjs from 'dayjs'
+import { formatDate, toValidDate } from '@/utils/dateFormat'
 
 export interface LoadChartStatusInput {
   isRealtime: boolean
@@ -63,21 +63,21 @@ export function resolveCoverageBounds(
 }
 
 export function formatLoadCoverageRange(startMs: number, endMs: number): string {
-  const start = dayjs(startMs)
-  const end = dayjs(endMs)
-  if (!start.isValid() || !end.isValid())
+  const start = toValidDate(startMs)
+  const end = toValidDate(endMs)
+  if (!start || !end)
     return ''
 
-  if (start.year() !== end.year())
-    return `${start.format('YYYY/MM/DD HH:mm')} – ${end.format('YYYY/MM/DD HH:mm')}`
+  if (start.getFullYear() !== end.getFullYear())
+    return `${formatDate(start, 'YYYY/MM/DD HH:mm')} – ${formatDate(end, 'YYYY/MM/DD HH:mm')}`
 
-  if (start.month() !== end.month() || start.date() !== end.date())
-    return `${start.format('MM/DD HH:mm')} – ${end.format('MM/DD HH:mm')}`
+  if (start.getMonth() !== end.getMonth() || start.getDate() !== end.getDate())
+    return `${formatDate(start, 'MM/DD HH:mm')} – ${formatDate(end, 'MM/DD HH:mm')}`
 
   if (endMs - startMs < 60_000)
-    return `${start.format('MM/DD HH:mm:ss')} – ${end.format('HH:mm:ss')}`
+    return `${formatDate(start, 'MM/DD HH:mm:ss')} – ${formatDate(end, 'HH:mm:ss')}`
 
-  return `${start.format('MM/DD HH:mm')} – ${end.format('HH:mm')}`
+  return `${formatDate(start, 'MM/DD HH:mm')} – ${formatDate(end, 'HH:mm')}`
 }
 
 export function getLoadChartStatusDisplay(input: LoadChartStatusInput): LoadChartStatusDisplay {

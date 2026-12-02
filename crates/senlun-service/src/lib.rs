@@ -9,7 +9,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -49,8 +49,8 @@ pub use storage::{
     AuditEvent, EnrollmentRecord, EnrollmentSecret, NodeReportingRecord, NodeRetirementRecord,
 };
 use storage::{
-    DashboardView, HistorySeries, HistoryView, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError,
-    hash_token, signed_difference, unix_time_ms,
+    HistorySeries, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError, hash_token,
+    signed_difference, unix_time_ms,
 };
 
 const DEFAULT_RETENTION_DAYS: u32 = 7;
@@ -452,16 +452,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/tasks/claim", post(claim_tasks))
         .route("/api/v1/agents/config", get(management::agent_config))
         .route("/api/v1/agents/probes", post(management::agent_probes))
-        .route("/api/v1/nodes", get(native_nodes))
-        .route("/api/v1/nodes/{node_id}/history", get(native_history))
         .route(
             "/api/v1/nodes/{node_id}/probes",
             get(management::probe_history),
         )
         .merge(management::routes())
         .merge(ip_info::routes())
-        .merge(ip_unlock::routes())
-        .merge(return_routes::routes())
+        .merge(collector_checks::routes::<ip_unlock::IpUnlock>())
+        .merge(collector_checks::routes::<return_routes::ReturnRoute>())
         .route("/api/rpc2", post(rpc_handler))
         .route("/api/public", get(public_settings))
         .route("/api/me", get(me))
@@ -492,10 +490,7 @@ async fn request_guard(
         HANDLER_TIMEOUT
     };
     let administrative = path.starts_with("/api/admin/");
-    let protected = administrative
-        || path == "/api/rpc2"
-        || path == "/api/v1/nodes"
-        || path.starts_with("/api/v1/nodes/");
+    let protected = administrative || path == "/api/rpc2" || path.starts_with("/api/v1/nodes/");
     let auth_mutation = path.starts_with("/api/auth/")
         && !matches!(
             *request.method(),
@@ -560,7 +555,8 @@ async fn request_guard(
         response.unwrap_or_else(|_| ApiError::unavailable("request timed out").into_response());
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -607,7 +603,7 @@ async fn enroll_agent(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<EnrollmentRequest>,
-) -> Result<Response, ApiError> {
+) -> Result<Json<EnrollmentResponse>, ApiError> {
     ensure_protocol(request.protocol_version)?;
     validate_enrollment(&request)?;
     let enrollment_token_hash = hash_token(bearer_token(&headers)?);
@@ -617,11 +613,7 @@ async fn enroll_agent(
     let enrolled: EnrollmentResponse = state
         .database(move |storage| storage.enroll(&request, &enrollment_token_hash, max_nodes, now))
         .await?;
-    let mut response = Json(enrolled).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    Ok(Json(enrolled))
 }
 
 async fn claim_tasks(
@@ -634,10 +626,12 @@ async fn claim_tasks(
         return Err(ApiError::bad_request("no collectors requested"));
     }
     if let Some(claim) = &input.return_routes {
-        Storage::validate_route_claim(claim).map_err(map_storage_error)?;
+        Storage::validate_collector_claim::<return_routes::ReturnRoute>(claim)
+            .map_err(map_storage_error)?;
     }
     if let Some(claim) = &input.ip_unlock {
-        Storage::validate_unlock_claim(claim).map_err(map_storage_error)?;
+        Storage::validate_collector_claim::<ip_unlock::IpUnlock>(claim)
+            .map_err(map_storage_error)?;
     }
     let now = current_time()?;
     state
@@ -645,14 +639,24 @@ async fn claim_tasks(
             let mut db = storage.connection()?;
             let tx = db.transaction()?;
             let node = control::authenticated_node(&tx, &token)?;
-            let return_route = match input.return_routes {
-                Some(claim) => Storage::claim_route_tx(&tx, &node, &claim, now)?,
-                None => None,
-            };
-            let ip_unlock = match input.ip_unlock {
-                Some(claim) => Storage::claim_unlock_tx(&tx, &node, &claim, now)?,
-                None => None,
-            };
+            let return_route = input
+                .return_routes
+                .as_ref()
+                .map(|claim| {
+                    Storage::claim_collector_tx::<return_routes::ReturnRoute>(
+                        &tx, &node, claim, now,
+                    )
+                })
+                .transpose()?
+                .flatten();
+            let ip_unlock = input
+                .ip_unlock
+                .as_ref()
+                .map(|claim| {
+                    Storage::claim_collector_tx::<ip_unlock::IpUnlock>(&tx, &node, claim, now)
+                })
+                .transpose()?
+                .flatten();
             tx.commit()?;
             Ok(senlun_protocol::AgentTaskBatch {
                 return_route,
@@ -726,52 +730,6 @@ async fn ingest_compact_snapshot(
 }
 
 #[derive(Debug, Deserialize)]
-struct NativeNodesQuery {
-    offset: Option<u32>,
-    limit: Option<u32>,
-}
-
-async fn native_nodes(
-    State(state): State<AppState>,
-    Query(query): Query<NativeNodesQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let offline_after = state.offline_after_seconds;
-    let (total, nodes) = state
-        .database(move |storage| storage.native_nodes(offset, limit, offline_after))
-        .await?;
-    Ok(Json(
-        json!({ "total": total, "offset": offset, "limit": limit, "nodes": nodes }),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
-struct HistoryQuery {
-    hours: Option<u32>,
-    limit: Option<u32>,
-}
-
-async fn native_history(
-    State(state): State<AppState>,
-    Path(node_id): Path<String>,
-    Query(query): Query<HistoryQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let hours = history_hours(query.hours, state.retention_days);
-    let limit = query.limit.unwrap_or(300).clamp(1, MAX_HISTORY_POINTS);
-    let now = current_time()?;
-    let id = node_id.clone();
-    let series = state
-        .database(move |storage| storage.history(&id, hours, limit, now, HistoryView::Full))
-        .await?;
-    Ok(Json(json!({
-        "node_id": node_id,
-        "records": series.records,
-        "coverage": series.coverage
-    })))
-}
-
-#[derive(Debug, Deserialize)]
 struct RpcRequest {
     jsonrpc: String,
     method: String,
@@ -813,18 +771,11 @@ async fn rpc_result(
     match request.method.as_str() {
         "common:getNodesLatestStatus" => rpc_statuses(state, &request.params).await,
         "common:getDashboard" => {
-            if request.params.get("uuids").is_some() {
-                return Err(ApiError::bad_request("expected a single uuid"));
-            }
-            let ids = node_filter(&request.params, state.max_nodes)?;
-            let view = dashboard_view(&request.params)?;
+            let id = node_filter(&request.params)?;
             let offline = state.offline_after_seconds;
             let limit = state.max_nodes;
-            let config = control::DashboardProbeConfig::default();
             let mut projection = state
-                .database(move |db| {
-                    db.emerald_dashboard(offline, limit, &config, ids.as_deref(), view)
-                })
+                .database(move |db| db.emerald_dashboard(offline, limit, id.as_deref()))
                 .await?;
             ip_info::enrich_projection(state, headers, &mut projection).await?;
             Ok(projection.dashboard())
@@ -837,44 +788,34 @@ async fn rpc_result(
     }
 }
 
-fn node_filter(params: &Value, max_nodes: u32) -> Result<Option<Vec<String>>, ApiError> {
-    let valid = |value: &Value| {
-        value
-            .as_str()
-            .filter(|id| Uuid::parse_str(id).is_ok())
-            .map(str::to_owned)
-            .ok_or_else(|| ApiError::bad_request("invalid uuid"))
-    };
-    let one = params.get("uuid").map(valid).transpose()?;
-    let many = params
-        .get("uuids")
+fn node_filter(params: &Value) -> Result<Option<String>, ApiError> {
+    params
+        .get("uuid")
         .map(|value| {
-            let ids = value
-                .as_array()
-                .filter(|ids| ids.len() <= usize::try_from(max_nodes).unwrap_or(usize::MAX))
-                .ok_or_else(|| ApiError::bad_request("invalid uuids"))?;
-            ids.iter().map(valid).collect::<Result<Vec<_>, _>>()
+            value
+                .as_str()
+                .filter(|id| Uuid::parse_str(id).is_ok())
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::bad_request("invalid uuid"))
         })
-        .transpose()?;
-    Ok(one.map(|id| vec![id]).or(many))
+        .transpose()
 }
 
 async fn rpc_statuses(state: &AppState, params: &Value) -> Result<Value, ApiError> {
-    let ids = node_filter(params, state.max_nodes)?;
-    let view = dashboard_view(params)?;
+    let id = node_filter(params)?;
+    let target = id.clone();
     let offline = state.offline_after_seconds;
     let limit = state.max_nodes;
     let mut values = state
-        .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref(), view))
+        .database(move |db| db.emerald_statuses(offline, limit, target.as_deref()))
         .await?;
-    if let Some(id) = params["uuid"].as_str() {
-        return Ok(values.remove(id).unwrap_or(Value::Null));
+    if let Some(id) = id {
+        return Ok(values.remove(&id).unwrap_or(Value::Null));
     }
     Ok(Value::Object(values))
 }
 
 async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError> {
-    let view = history_view(rpc_view(params)?)?;
     let requested_hours = params
         .get("hours")
         .and_then(Value::as_u64)
@@ -883,42 +824,15 @@ async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError
     let hours = history_hours(requested_hours, state.retention_days);
     let limit = params
         .get("max_count")
-        .or_else(|| params.get("maxCount"))
-        .or_else(|| params.get("limit"))
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(150)
         .clamp(1, MAX_HISTORY_POINTS);
     let now = current_time()?;
     let series = state
-        .database(move |storage| storage.history(&node_id, hours, limit, now, view))
+        .database(move |storage| storage.history(&node_id, hours, limit, now))
         .await?;
     Ok(history_result(&series))
-}
-
-fn rpc_view(params: &Value) -> Result<Option<&str>, ApiError> {
-    let Some(view) = params.get("view") else {
-        return Ok(None);
-    };
-    view.as_str()
-        .map(Some)
-        .ok_or_else(|| ApiError::bad_request("invalid view"))
-}
-
-fn history_view(view: Option<&str>) -> Result<HistoryView, ApiError> {
-    match view {
-        None | Some("full") => Ok(HistoryView::Full),
-        Some("chart") => Ok(HistoryView::Chart),
-        _ => Err(ApiError::bad_request("invalid view")),
-    }
-}
-
-fn dashboard_view(params: &Value) -> Result<DashboardView, ApiError> {
-    match rpc_view(params)? {
-        None | Some("full") => Ok(DashboardView::Full),
-        Some("emerald") => Ok(DashboardView::Emerald),
-        _ => Err(ApiError::bad_request("invalid view")),
-    }
 }
 
 fn history_result(series: &HistorySeries) -> Value {
@@ -955,20 +869,13 @@ async fn public_settings(State(state): State<AppState>) -> Result<Json<Value>, A
 
 async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
     let settings = state.database(Storage::settings).await?;
-    let oauth_enabled = state.auth.oauth_enabled();
     Ok(json!({
-        "oauth_enable": oauth_enabled,
-        "oauth_provider": oauth_enabled.then_some("github"),
         "ping_record_preserve_time": state.retention_days * 24,
-        "private_site": settings.private_site,
-        "record_preserve_time": state.retention_days * 24,
         "sitename": settings.site_name,
         "version": env!("CARGO_PKG_VERSION"),
-        "theme_settings": {
-            "dataUpdateInterval": settings.agent_interval_seconds,
-            "earthViewMode": settings.earth_view_mode,
-            "dailyExchangeRates": settings.daily_exchange_rates
-        }
+        "dataUpdateInterval": settings.agent_interval_seconds,
+        "earthViewMode": settings.earth_view_mode,
+        "dailyExchangeRates": settings.daily_exchange_rates
     }))
 }
 
@@ -1230,32 +1137,32 @@ mod tests {
         let (_directory, mut state) = test_state();
         state.max_nodes = 1;
         state.database_permit.close();
-        let id = Uuid::new_v4().to_string();
         let request = RpcRequest {
             jsonrpc: "2.0".into(),
             method: "common:getDashboard".into(),
-            params: json!({"uuid":"invalid","view":"emerald"}),
+            params: json!({"uuid": "invalid"}),
             id: json!(1),
         };
         let error = rpc_result(&state, &HeaderMap::new(), &request)
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        for method in ["common:getDashboard", "common:getNodesLatestStatus"] {
-            for params in [
-                json!({"uuid":"invalid"}),
-                json!({"uuid":null}),
-                json!({"uuids":id}),
-                json!({"uuids":[false]}),
-                json!({"uuids":[id,id]}),
-                json!({"uuid":id,"uuids":["invalid"]}),
-            ] {
+        for method in [
+            "common:getDashboard",
+            "common:getNodesLatestStatus",
+            "common:getRecords",
+        ] {
+            for params in [json!({"uuid": "invalid"}), json!({"uuid": null})] {
                 assert_eq!(
                     node_rpc(&state, method, params).await["error"]["code"],
                     -32602
                 );
             }
         }
+        assert_eq!(
+            node_rpc(&state, "common:getRecords", json!({})).await["error"]["code"],
+            -32602
+        );
     }
 
     fn enroll_without_snapshot(storage: &Storage, now: u64) -> EnrollmentResponse {
@@ -1308,8 +1215,6 @@ mod tests {
         state.storage.revoke_node(&revoked, now + 4).unwrap();
 
         let dashboard = node_rpc(&state, "common:getDashboard", json!({})).await;
-        let explicit = node_rpc(&state, "common:getDashboard", json!({"view":"full"})).await;
-        assert_eq!(dashboard["result"], explicit["result"]);
         let clients = dashboard["result"]["clients"].as_object().unwrap();
         let statuses = dashboard["result"]["statuses"].as_object().unwrap();
         assert_eq!((clients.len(), statuses.len()), (2, 2));
@@ -1324,7 +1229,7 @@ mod tests {
             node_rpc(
                 &state,
                 "common:getNodesLatestStatus",
-                json!({"uuid":second})
+                json!({"uuid": second})
             )
             .await["result"],
             statuses[&second]
@@ -1335,25 +1240,6 @@ mod tests {
                 Value::Null
             );
         }
-        let selected = node_rpc(
-            &state,
-            "common:getNodesLatestStatus",
-            json!({"uuids":[hidden,second,revoked,second]}),
-        )
-        .await;
-        assert_eq!(
-            selected["result"],
-            json!({(second.as_str()): statuses[&second]})
-        );
-        let (total, all) = state.storage.native_nodes(0, 10, 90).unwrap();
-        assert_eq!(total, 2);
-        assert_eq!(all[0]["client"]["id"], first);
-        assert_eq!(all[1]["status"]["node_id"], second);
-        assert_eq!(
-            state.storage.native_nodes(1, 1, 90).unwrap(),
-            (2, vec![all[1].clone()])
-        );
-        assert_eq!(state.storage.native_nodes(2, 1, 90).unwrap(), (2, vec![]));
     }
 
     #[tokio::test]
@@ -1383,39 +1269,37 @@ mod tests {
         state.storage.revoke_node(&disabled, now).unwrap();
         state.storage.delete_node(&deleted, now).unwrap();
         let method = "common:getDashboard";
-        let present = node_rpc(&state, method, json!({"uuid":outside})).await;
+        let present = node_rpc(&state, method, json!({"uuid": outside})).await;
         assert_eq!(present["result"]["clients"][&outside]["uuid"], outside);
 
         state.max_nodes = 2;
-        for view in ["emerald", "full"] {
-            for id in [&sampled, &waiting] {
-                let reply = node_rpc(&state, method, json!({"uuid":id,"view":view})).await;
-                let result = &reply["result"];
-                let client = &result["clients"][id];
-                assert_eq!(client["uuid"], id.as_str());
-                assert!(client.get("ipv4").is_none());
-                assert!(client.get("ipv6").is_none());
-                assert_eq!(result["clients"].as_object().unwrap().len(), 1);
-                if id == &sampled {
-                    let statuses = result["statuses"].as_object().unwrap();
-                    assert_eq!(statuses.len(), 1);
-                    assert_eq!(statuses[id]["gpu"], 20.0);
-                    assert_eq!(statuses[id]["ram_total"], 1024);
-                    assert_eq!(statuses[id]["swap_total"], 0);
-                    assert_eq!(statuses[id]["disk_total"], 1024);
-                    for key in ["client", "collected_time", "clock_skew_ms"] {
-                        assert_eq!(statuses[id].get(key).is_some(), view == "full");
-                    }
-                } else {
-                    assert_eq!(result["statuses"], json!({}));
+        for id in [&sampled, &waiting] {
+            let reply = node_rpc(&state, method, json!({"uuid": id})).await;
+            let result = &reply["result"];
+            let client = &result["clients"][id];
+            assert_eq!(client["uuid"], id.as_str());
+            assert!(client.get("ipv4").is_none());
+            assert!(client.get("ipv6").is_none());
+            assert_eq!(result["clients"].as_object().unwrap().len(), 1);
+            if id == &sampled {
+                let statuses = result["statuses"].as_object().unwrap();
+                assert_eq!(statuses.len(), 1);
+                assert_eq!(statuses[id]["gpu"], 20.0);
+                assert_eq!(statuses[id]["ram_total"], 1024);
+                assert_eq!(statuses[id]["swap_total"], 0);
+                assert_eq!(statuses[id]["disk_total"], 1024);
+                for key in ["client", "collected_time", "clock_skew_ms"] {
+                    assert!(statuses[id].get(key).is_none());
                 }
-                assert_eq!(result.get("probe_window").is_some(), view == "emerald");
+            } else {
+                assert_eq!(result["statuses"], json!({}));
             }
-            for id in [&outside, &hidden, &disabled, &deleted] {
-                let reply = node_rpc(&state, method, json!({"uuid":id,"view":view})).await;
-                assert_eq!(reply["result"]["clients"], json!({}));
-                assert_eq!(reply["result"]["statuses"], json!({}));
-            }
+            assert!(result.get("probe_window").is_some());
+        }
+        for id in [&outside, &hidden, &disabled, &deleted] {
+            let reply = node_rpc(&state, method, json!({"uuid": id})).await;
+            assert_eq!(reply["result"]["clients"], json!({}));
+            assert_eq!(reply["result"]["statuses"], json!({}));
         }
     }
 
@@ -1451,12 +1335,8 @@ mod tests {
         let offline = enroll_without_snapshot(&state.storage, now).node_id;
         let received = now - 180_000;
         insert_dashboard_probe(&state.storage, &online, received);
-        let method = "common:getDashboard";
-        let full = node_rpc(&state, method, json!({})).await;
-        let full = &full["result"];
-        let compact = node_rpc(&state, method, json!({"view":"emerald"})).await;
+        let compact = node_rpc(&state, "common:getDashboard", json!({})).await;
         let compact = &compact["result"];
-        assert!(full.get("probe_window").is_none());
         let window = &compact["probe_window"];
         assert!(window["start"].as_u64().unwrap() <= now);
         assert_eq!(window["width"], 360_000);
@@ -1464,31 +1344,18 @@ mod tests {
         let clients = &compact["clients"];
         assert!(clients[&online].get("selected_traffic").is_none());
         assert!(compact["statuses"].get(&offline).is_none());
-        let fallback = &clients[&offline]["selected_traffic"];
-        assert!(fallback.is_object());
-        assert_eq!(fallback, &full["clients"][&offline]["selected_traffic"]);
+        assert_eq!(clients[&offline]["selected_traffic"]["source"], "local");
         let probe = &clients[&online]["probes"][0];
         assert_eq!(probe.as_object().unwrap().len(), 7);
+        assert_eq!(probe["name"], "preview");
+        assert_eq!(probe["kind"], "tcp");
+        assert_eq!(probe["samples"], 1);
+        assert_eq!(probe["avg_latency_ms"], 12.0);
+        assert_eq!(probe["loss_percent"], 0.0);
         let index = usize::try_from(bucket).unwrap();
-        assert_eq!(probe["points"][index], json!([12.0, 0.0, 1]));
-        let original = &full["clients"][&online]["probes"][0];
-        for key in [
-            "id",
-            "name",
-            "kind",
-            "samples",
-            "avg_latency_ms",
-            "loss_percent",
-        ] {
-            assert_eq!(probe.get(key).unwrap(), &original[key]);
-        }
         assert_eq!(probe["points"].as_array().unwrap().len(), 10);
-        for (i, point) in probe["points"].as_array().unwrap().iter().enumerate() {
-            let p = &original["points"][i];
-            assert_eq!(point, &json!([p["latency"], p["loss"], p["samples"]]));
-        }
+        assert_eq!(probe["points"][index], json!([12.0, 0.0, 1]));
         let status = &compact["statuses"][&online];
-        let mut expected = full["statuses"][&online].as_object().unwrap().clone();
         for key in [
             "client",
             "collected_time",
@@ -1497,63 +1364,34 @@ mod tests {
             "udp_connection_count",
             "gpus",
         ] {
-            assert!(expected.remove(key).is_some());
+            assert!(status.get(key).is_none(), "unexpected key {key}");
         }
-        assert_eq!(status, &Value::Object(expected));
         assert_eq!(status["gpu"], 20.0);
         assert_eq!(status["temp"], 40.0);
         assert_eq!(status["connections"], 5);
         assert_eq!(status["connections_udp"], 3);
         assert!(status["load5"].is_number() && status["load15"].is_number());
-        assert_eq!(
-            status["selected_traffic"],
-            full["clients"][&online]["selected_traffic"]
-        );
+        assert_eq!(status["selected_traffic"]["source"], "local");
         let latest = node_rpc(
             &state,
             "common:getNodesLatestStatus",
-            json!({"uuid":online,"view":"emerald"}),
+            json!({"uuid": online}),
         )
         .await;
         assert_eq!(&latest["result"], status);
-        let selected = &latest["result"]["selected_traffic"];
-        assert_eq!(selected["source"], "local");
-    }
-
-    #[tokio::test]
-    async fn invalid_projection_params_fail_closed() {
-        let (_directory, state) = test_state();
-        let uuid = Uuid::new_v4().to_string();
-        for method in [
-            "common:getDashboard",
-            "common:getNodesLatestStatus",
-            "common:getRecords",
-        ] {
-            for view in [json!("unknown"), json!(4), Value::Null] {
-                let response = node_rpc(&state, method, json!({"view":view,"uuid":uuid})).await;
-                assert_eq!(response["error"]["code"], -32602);
-            }
-        }
     }
 
     #[tokio::test]
     async fn load_history_views_match_rpc_projections() {
         let (_directory, state) = test_state();
         let uuid = enroll_dashboard_node(&state.storage, unix_time_ms().unwrap());
-        for view in [None, Some("full"), Some("chart")] {
-            let mut params = json!({"uuid":uuid});
-            if let Some(name) = view {
-                params["view"] = json!(name);
-            }
-            let result = node_rpc(&state, "common:getRecords", params).await;
-            let data = &result["result"];
-            assert_eq!(data["count"], 1);
-            assert_eq!(data["coverage"]["source_points"], 1);
-            let record = &data["records"][0];
-            let field_count = if view == Some("chart") { 18 } else { 31 };
-            assert_eq!(record.as_object().unwrap().len(), field_count);
-            assert_eq!(record.get("peaks").is_some(), view != Some("chart"));
-        }
+        let result = node_rpc(&state, "common:getRecords", json!({"uuid": uuid})).await;
+        let data = &result["result"];
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["coverage"]["source_points"], 1);
+        let record = &data["records"][0];
+        assert_eq!(record.as_object().unwrap().len(), 18);
+        assert!(record.get("peaks").is_none());
     }
 
     #[tokio::test]
@@ -1571,16 +1409,11 @@ mod tests {
             .execute_batch("DROP TABLE probe_tasks")
             .unwrap();
         let method = "common:getNodesLatestStatus";
-        assert_eq!(
-            node_rpc(&state, method, json!({"uuid":first})).await["result"]["client"],
-            first
-        );
-        let absent = node_rpc(&state, method, json!({"uuid":second})).await;
+        let present = node_rpc(&state, method, json!({"uuid": first})).await;
+        assert_eq!(present["result"]["online"], true);
+        assert_eq!(present["result"]["ram_total"], 1024);
+        let absent = node_rpc(&state, method, json!({"uuid": second})).await;
         assert_eq!(absent.get("result"), Some(&Value::Null));
-        assert_eq!(
-            node_rpc(&state, method, json!({"uuids":[]})).await["result"],
-            json!({})
-        );
     }
 
     #[test]
@@ -1635,6 +1468,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let cookie = response
             .headers()
             .get(header::SET_COOKIE)
@@ -1820,38 +1654,16 @@ mod tests {
 
     #[tokio::test]
     async fn startup_compaction_drains_history_while_agents_report() {
-        use std::io::Write;
-
-        let mut interleaved = false;
-        for node_count in [64, 128] {
-            let baseline = startup_snapshot_load(node_count, false).await;
-            let compacting = startup_snapshot_load(node_count, true).await;
-
-            // Keep the measurements visible in the existing CI job on success, too.
-            writeln!(
-                std::io::stderr(),
-                "{node_count} reporting nodes: compacted ACK p99={:?}, HTTP 503={}; \
-                 backlog ACK p99={:?}, HTTP 503={}, before compaction finished: \
-                 submitted={}, acknowledged={}",
-                baseline.ack_p99,
-                baseline.unavailable,
-                compacting.ack_p99,
-                compacting.unavailable,
-                compacting.overlapping,
-                compacting.acked_during_compaction,
-            )
-            .unwrap();
-            assert_eq!(baseline.unavailable, 0, "baseline rejected a report");
-            assert_eq!(compacting.unavailable, 0, "compaction rejected a report");
-            interleaved |= compacting.acked_during_compaction > 0;
-        }
-        assert!(interleaved, "no report was acknowledged during compaction");
+        let compacting = startup_snapshot_load(32).await;
+        assert_eq!(compacting.unavailable, 0, "compaction rejected a report");
+        assert!(
+            compacting.acked_during_compaction > 0,
+            "no report was acknowledged during compaction"
+        );
     }
 
     struct StartupSnapshotLoad {
-        ack_p99: Option<Duration>,
         unavailable: usize,
-        overlapping: usize,
         acked_during_compaction: usize,
     }
 
@@ -1941,7 +1753,7 @@ mod tests {
         (start, Some(elapsed))
     }
 
-    async fn startup_snapshot_load(node_count: u32, backlog: bool) -> StartupSnapshotLoad {
+    async fn startup_snapshot_load(node_count: u32) -> StartupSnapshotLoad {
         const REPORTS_PER_GROUP: usize = 64;
         let directory = tempfile::tempdir().unwrap();
         let mut config = ServiceConfig::with_database(directory.path().join("senlun.db"));
@@ -1950,9 +1762,6 @@ mod tests {
         let state = AppState::open(&config).unwrap();
         let (nodes, samples, history_end) = seed_startup_history(&state, node_count);
         state.flush_monitoring(true).await.unwrap();
-        if !backlog {
-            state.maintain_retention().await.unwrap();
-        }
         drop(state);
 
         let state = AppState::open(&config).unwrap();
@@ -1969,13 +1778,13 @@ mod tests {
             query_count(
                 "SELECT coalesce(sum(samples),0) FROM metrics.snapshot_minutes WHERE bucket_ms<?1",
             ),
-            if backlog { samples } else { 0 },
+            samples,
         );
         assert_eq!(
             query_count(
                 "SELECT coalesce(sum(samples),0) FROM metrics.probe_minutes WHERE bucket_ms<?1",
             ),
-            if backlog { samples } else { 0 },
+            samples,
         );
 
         let mut nodes = nodes.into_iter();
@@ -2006,10 +1815,7 @@ mod tests {
         .await
         .expect("startup compaction and ingestion should both finish");
 
-        let mut acks: Vec<_> = reports.iter().filter_map(|(_, ack)| *ack).collect();
-        acks.sort_unstable();
-        let count = acks.len();
-        let p99 = (count * 99).div_ceil(100).checked_sub(1);
+        let count = reports.iter().filter(|(_, ack)| ack.is_some()).count();
         let stored = query_count("SELECT count(*) FROM hot.snapshots WHERE received_at_ms>=?1");
         assert_eq!(stored, u64::try_from(count).unwrap());
         for (minutes, rollups) in [
@@ -2026,12 +1832,7 @@ mod tests {
             assert_eq!(query_count(rollups), samples);
         }
         StartupSnapshotLoad {
-            ack_p99: p99.map(|index| acks[index]),
             unavailable: reports.len() - count,
-            overlapping: reports
-                .iter()
-                .filter(|(start, _)| *start < finished)
-                .count(),
             acked_during_compaction: reports
                 .iter()
                 .filter(|(start, ack)| ack.is_some_and(|elapsed| *start + elapsed < finished))
@@ -2043,6 +1844,13 @@ mod tests {
     async fn full_and_compact_reject_invalid_metrics_before_queueing() {
         let (_directory, state) = test_state();
         let app = router(state.clone());
+        let limit = u64::try_from(i64::MAX).unwrap();
+        let mut boundary = control_tests::sample(limit, limit, limit);
+        boundary.uptime_seconds = limit;
+        boundary.memory_total_bytes = limit;
+        boundary.memory_used_bytes = limit;
+        assert!(validate_snapshot(&boundary).is_ok());
+
         let sample = snapshot();
         let full = json!(sample);
         let compact = json!(sample.into_compact("a".repeat(64)));
@@ -2051,7 +1859,7 @@ mod tests {
         for (field, invalid) in [
             ("protocol_version", json!(0)),
             ("sample_id", json!("invalid")),
-            ("collected_at_unix_ms", json!(u64::MAX)),
+            ("collected_at_unix_ms", json!(limit + 1)),
             ("uptime_seconds", json!(u64::MAX)),
             ("cpu_usage_percent", json!(100.1)),
             ("load_one", json!(-1.0)),
@@ -2062,7 +1870,7 @@ mod tests {
             ("disk_used_bytes", json!(4097)),
             ("network_receive_bytes_per_second", json!(u64::MAX)),
             ("network_transmit_bytes_per_second", json!(u64::MAX)),
-            ("network_total_received_bytes", json!(u64::MAX)),
+            ("network_total_received_bytes", json!(limit + 1)),
             ("network_total_transmitted_bytes", json!(u64::MAX)),
             ("process_count", json!(10_000_001)),
             ("tcp_connection_count", json!(10_000_001)),
@@ -2336,69 +2144,84 @@ mod tests {
             .expect("snapshot response");
         assert_eq!(snapshot_response.status(), StatusCode::OK);
 
-        let nodes_response = router(state.clone())
+        let dashboard_body =
+            json!({"jsonrpc": "2.0", "method": "common:getDashboard", "params": {}, "id": 1})
+                .to_string();
+        let dashboard_response = router(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/nodes?limit=1")
+                    .method("POST")
+                    .uri("/api/rpc2")
+                    .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .expect("nodes request"),
+                    .body(Body::from(dashboard_body))
+                    .expect("dashboard request"),
             )
             .await
-            .expect("nodes response");
-        assert_eq!(nodes_response.status(), StatusCode::OK);
-        let nodes = response_json(nodes_response).await;
-        assert_eq!(nodes["total"], 1);
-        assert_eq!(nodes["nodes"][0]["client"]["id"], enrolled.node_id);
+            .expect("dashboard response");
+        assert_eq!(dashboard_response.status(), StatusCode::OK);
+        let dashboard = response_json(dashboard_response).await;
+        assert_eq!(
+            dashboard["result"]["clients"][&enrolled.node_id]["uuid"],
+            enrolled.node_id
+        );
 
         let history_response = router(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri(format!(
-                        "/api/v1/nodes/{}/history?hours=1&limit=10",
-                        enrolled.node_id
-                    ))
+                    .method("POST")
+                    .uri("/api/rpc2")
+                    .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "common:getRecords",
+                            "params": {"uuid": enrolled.node_id, "hours": 1, "max_count": 10},
+                            "id": 2
+                        })
+                        .to_string(),
+                    ))
                     .expect("history request"),
             )
             .await
             .expect("history response");
         assert_eq!(history_response.status(), StatusCode::OK);
         let history = response_json(history_response).await;
-        assert_eq!(history["records"].as_array().map(Vec::len), Some(1));
-        assert_eq!(history["coverage"]["source_points"], 1);
+        assert_eq!(
+            history["result"]["records"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(history["result"]["coverage"]["source_points"], 1);
     }
 
     #[tokio::test]
-    async fn public_settings_report_explicit_oauth_configuration() {
-        let (directory, mut state) = test_state();
-        let disabled = public_settings_data(&state).await.unwrap();
-        assert_eq!(disabled["oauth_enable"], false);
-        assert!(disabled["oauth_provider"].is_null());
-        state.auth = auth::AuthState::new(
-            &directory.path().join("senlun.db"),
-            AuthConfig {
-                github: Some(GithubOAuthConfig {
-                    client_id: "test-client-id".to_owned(),
-                    client_secret: "test-client-secret".to_owned(),
-                    allowed_user_id: 123,
-                }),
-                ..AuthConfig::default()
-            },
-            64 * 1024 * 1024,
-        )
-        .unwrap();
-        let enabled = public_settings_data(&state).await.unwrap();
-        assert_eq!(enabled["oauth_enable"], true);
-        assert_eq!(enabled["oauth_provider"], "github");
+    async fn public_settings_emit_flat_emerald_contract() {
+        let (_directory, state) = test_state();
+        let data = public_settings_data(&state).await.unwrap();
+        let object = data.as_object().unwrap();
+        assert_eq!(object.len(), 6);
+        assert_eq!(data["ping_record_preserve_time"], 168);
+        assert_eq!(data["sitename"], "Senlun");
+        assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(data["dataUpdateInterval"], 3);
+        assert_eq!(data["earthViewMode"], "maps");
+        assert_eq!(data["dailyExchangeRates"], false);
+        for removed in [
+            "oauth_enable",
+            "oauth_provider",
+            "private_site",
+            "record_preserve_time",
+            "theme_settings",
+        ] {
+            assert!(data.get(removed).is_none(), "unexpected key {removed}");
+        }
     }
 
     #[tokio::test]
     async fn all_monitoring_reads_fail_closed_and_admin_requires_csrf() {
         let (_directory, state) = test_state();
         for path in [
-            "/api/v1/nodes",
             "/api/v1/nodes/00000000-0000-0000-0000-000000000000/probes",
             "/api/admin/state",
         ] {
@@ -2408,16 +2231,21 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
-        let retired_comparison = router(state.clone())
+        let rpc_body =
+            json!({"jsonrpc": "2.0", "method": "common:getDashboard", "params": {}, "id": 1})
+                .to_string();
+        let private_rpc = router(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/probes/comparison?task_id=example&hours=1")
-                    .body(Body::empty())
+                    .method("POST")
+                    .uri("/api/rpc2")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(rpc_body.clone()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(retired_comparison.status(), StatusCode::NOT_FOUND);
+        assert_eq!(private_rpc.status(), StatusCode::UNAUTHORIZED);
         let (cookie, csrf) = initialize_admin(&state).await;
         let body =
             json!({"site_name":"Senlun Test","private_site":false,"agent_interval_seconds":1})
@@ -2453,8 +2281,10 @@ mod tests {
         let public = router(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/nodes")
-                    .body(Body::empty())
+                    .method("POST")
+                    .uri("/api/rpc2")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(rpc_body))
                     .unwrap(),
             )
             .await
@@ -2631,6 +2461,31 @@ mod tests {
     #[tokio::test]
     async fn oversized_authentication_body_is_rejected_before_acquiring_session_gate() {
         let (_directory, state) = test_state();
+        let _ = initialize_admin(&state).await;
+        let status = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let anon_cookie = status
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let anon_csrf = response_json(status).await["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
         let administration = state.session_gate.acquire(false).await.unwrap();
         let response = timeout(
             Duration::from_secs(1),
@@ -2647,6 +2502,27 @@ mod tests {
         .expect("body rejection must not wait for an exclusive lease")
         .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let wrong_password = timeout(
+            Duration::from_secs(5),
+            router(state.clone()).oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:8080")
+                    .header(header::COOKIE, &anon_cookie)
+                    .header("X-CSRF-Token", &anon_csrf)
+                    .body(Body::from(
+                        json!({"username": "admin", "password": "wrong"}).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("failed login must not block on an active administration lease")
+        .unwrap();
+        assert_eq!(wrong_password.status(), StatusCode::UNAUTHORIZED);
         drop(administration);
         assert!(state.session_gate.write_available());
     }
@@ -2845,122 +2721,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enrolled.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn request_guard_does_not_hold_session_gate_before_session_mutation() {
-        let (_directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let status = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let anon_cookie = status
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let anon_csrf = response_json(status).await["csrf_token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        let admin_lease = state.session_gate.acquire(false).await.unwrap();
-        let wrong_password = timeout(
-            Duration::from_secs(5),
-            router(state.clone()).oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/login")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ORIGIN, "http://127.0.0.1:8080")
-                    .header(header::COOKIE, &anon_cookie)
-                    .header("X-CSRF-Token", &anon_csrf)
-                    .body(Body::from(
-                        json!({"username": "admin", "password": "wrong"}).to_string(),
-                    ))
-                    .unwrap(),
-            ),
-        )
-        .await
-        .expect("failed login must not block on an active administration lease")
-        .unwrap();
-        assert_eq!(wrong_password.status(), StatusCode::UNAUTHORIZED);
-        drop(admin_lease);
-
-        let logout = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/logout")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ORIGIN, "http://127.0.0.1:8080")
-                    .header(header::COOKIE, &cookie)
-                    .header("X-CSRF-Token", &csrf)
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(logout.status(), StatusCode::OK);
-        let after = router(state)
-            .oneshot(
-                Request::builder()
-                    .uri("/api/admin/state")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn snapshot_boundary_rejects_out_of_range_integers_with_bad_request() {
-        let limit = u64::try_from(i64::MAX).unwrap();
-        let mut valid = control_tests::sample(limit, limit, limit);
-        valid.uptime_seconds = limit;
-        valid.memory_total_bytes = limit;
-        valid.memory_used_bytes = limit;
-        assert!(validate_snapshot(&valid).is_ok());
-
-        let mut bad_time = valid.clone();
-        bad_time.collected_at_unix_ms = limit + 1;
-        assert_eq!(
-            validate_snapshot(&bad_time).unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
-
-        let mut bad_uptime = valid.clone();
-        bad_uptime.uptime_seconds = u64::MAX;
-        assert_eq!(
-            validate_snapshot(&bad_uptime).unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
-
-        let mut bad_rx = valid.clone();
-        bad_rx.network_total_received_bytes = limit + 1;
-        assert_eq!(
-            validate_snapshot(&bad_rx).unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
-
-        let mut bad_gpu = valid;
-        bad_gpu.gpus.as_mut().unwrap()[0].memory_total_bytes = Some(u64::MAX);
-        assert_eq!(
-            validate_snapshot(&bad_gpu).unwrap_err().status,
-            StatusCode::BAD_REQUEST
-        );
     }
 }

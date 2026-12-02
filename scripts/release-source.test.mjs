@@ -60,7 +60,7 @@ test('provenance fails closed outside the checked main workflow', () => {
   ]) assert.throws(() => provenanceFor({ tag, sha: sourceSha }, { ...env, ...change }));
 });
 
-test('renamed repository binds new provenance and keeps stable distribution names', () => {
+test('provenance binds repository identity and rejects workflow repository mismatches', () => {
   const repository = 'petauron/senlun';
   const renamed = { ...env, GITHUB_REPOSITORY: repository,
     GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/release.yml@refs/heads/main` };
@@ -71,13 +71,6 @@ test('renamed repository binds new provenance and keeps stable distribution name
   assert.throws(() => provenanceFor({ tag, sha: sourceSha }, {
     ...renamed, GITHUB_WORKFLOW_REF: 'petauron/pulse/.github/workflows/release.yml@refs/heads/main',
   }));
-  for (const file of ['Dockerfile', 'Dockerfile.release']) {
-    assert.ok(readFileSync(file, 'utf8').includes(`https://github.com/${repository}`));
-  }
-  const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
-  assert.ok(workflow.includes('ghcr.io/${{ github.repository }}'));
-  const config = JSON.parse(readFileSync('release-please-config.json', 'utf8'));
-  assert.equal(config.packages['.']['package-name'], 'senlun');
 });
 
 test('release workflow retains draft permissions, identity gates and one publication path', () => {

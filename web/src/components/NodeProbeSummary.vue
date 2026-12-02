@@ -6,7 +6,7 @@ import { formatDateTime } from '@/utils/helper'
 import { getProbeToneColor, isIPv6Probe, selectHomeProbes } from '@/utils/nodeHelpers'
 import { failureRateLabel } from '@/utils/probeLabels'
 
-const props = defineProps<{ probes?: NodeProbe[], compact?: boolean, nodeUuid?: string, interactive?: boolean, nodeName?: string, ipVersion?: 'ipv4' | 'ipv6' }>()
+const props = defineProps<{ probes?: NodeProbe[], compact?: boolean, nodeName?: string, ipVersion?: 'ipv4' | 'ipv6' }>()
 const emit = defineEmits<{ open: [] }>()
 provide(dataTooltipGroupKey, ref<string | null>(null))
 
@@ -20,14 +20,11 @@ const emptyPoints: NodeProbe['points'] = Array.from({ length: 10 }, (_, bucket) 
   latency: null,
   loss: 0,
   samples: 0,
-  successful_samples: 0,
 }))
 const rows = computed(() => {
   const selected = props.compact
     ? ['电信', '联通', '移动'].map(carrier => props.probes?.find(task => task.name.includes(carrier) && isIPv6Probe(task.name) === (props.ipVersion === 'ipv6')) ?? null)
-    : props.nodeUuid
-      ? selectHomeProbes(props.probes ?? [], props.ipVersion)
-      : props.probes ?? []
+    : selectHomeProbes(props.probes ?? [], props.ipVersion)
   return selected.map((task, index) => {
     if (!task) {
       return {
@@ -46,9 +43,7 @@ const rows = computed(() => {
     const points = task.points.slice(-10)
     return {
       id: task.id,
-      name: props.nodeUuid
-        ? task.name.replace(ipv6DisplayName, 'V6')
-        : task.name,
+      name: task.name.replace(ipv6DisplayName, 'V6'),
       kind: task.kind,
       stale,
       points: emptyPoints.map((empty, bucket) => points.find(p => p.bucket === bucket) ?? empty),
@@ -85,13 +80,11 @@ function panelTooltip(row: { name: string, kind: NodeProbe['kind'], stale: boole
   return `${row.name} · 最近 ${historyLabel}平均${failureRateLabel(row.kind)} ${row.loss}`
 }
 function openMetric(event: Event) {
-  if (!props.interactive)
-    return
   event.stopPropagation()
   emit('open')
 }
 function onMetricKeydown(event: KeyboardEvent) {
-  if (!props.interactive || (event.key !== 'Enter' && event.key !== ' '))
+  if (event.key !== 'Enter' && event.key !== ' ')
     return
   event.preventDefault()
   openMetric(event)
@@ -106,11 +99,10 @@ function onMetricKeydown(event: KeyboardEvent) {
         <span v-if="row.stale" class="sr-only">暂无数据</span>
       </DataTooltip>
       <div
-        v-for="metric in metrics" :key="metric" :role="interactive ? 'button' : 'group'" :tabindex="interactive ? 0 : undefined"
-        class="group/panel relative flex h-7 min-w-0 flex-col gap-1 text-left"
-        :class="interactive ? 'cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring' : undefined"
-        :title="interactive ? panelTooltip(row, metric) : undefined"
-        :aria-label="interactive ? `${nodeName ?? ''} ${row.name} ${metric === 'latency' ? '延迟' : failureRateLabel(row.kind)}`.trim() : `${row.name} ${metric === 'latency' ? '延迟' : failureRateLabel(row.kind)} ${row.stale ? '暂无数据' : row[metric]}`"
+        v-for="metric in metrics" :key="metric" role="button" tabindex="0"
+        class="group/panel relative flex h-7 min-w-0 cursor-pointer flex-col gap-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        :title="panelTooltip(row, metric)"
+        :aria-label="`${nodeName ?? ''} ${row.name} ${metric === 'latency' ? '延迟' : failureRateLabel(row.kind)}`.trim()"
         @click="openMetric" @keydown="onMetricKeydown"
       >
         <div class="relative flex items-center justify-between leading-none">
@@ -133,7 +125,6 @@ function onMetricKeydown(event: KeyboardEvent) {
         </div>
       </div>
     </div>
-    <span v-if="!rows.length" class="text-muted-foreground">未配置探测</span>
   </div>
   <!-- On touch, the list cell opens details on the first tap instead of opening a bar tooltip. -->
   <div v-else class="grid h-8 w-full grid-cols-3 items-center gap-1.5" @pointerdown.capture.stop>
@@ -155,6 +146,5 @@ function onMetricKeydown(event: KeyboardEvent) {
         </div>
       </div>
     </div>
-    <span v-if="!rows.length" class="text-[11px] text-muted-foreground">未配置探测</span>
   </div>
 </template>

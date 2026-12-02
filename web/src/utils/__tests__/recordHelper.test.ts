@@ -7,12 +7,9 @@ const start = Date.parse('2026-01-01T00:00:00.000Z')
 
 function record(minuteOffset: number, cpu: number | null): RecordFormat {
   return {
-    client: 'node-1',
     time: new Date(start + minuteOffset * minute).toISOString(),
     cpu,
     gpu: null,
-    gpu_usage: null,
-    gpu_memory: null,
     ram: cpu,
     ram_total: cpu,
     swap: cpu,

@@ -77,7 +77,7 @@ pub(super) fn path(control: &Path) -> Result<PathBuf> {
     Ok(control.with_file_name(format!("{stem}.metrics.db")))
 }
 
-pub(super) fn configure_limit(db: &Connection, schema: &str, max_bytes: u64) -> Result<()> {
+pub(crate) fn configure_limit(db: &Connection, schema: &str, max_bytes: u64) -> Result<()> {
     // Only static schema names from this module / Storage::open reach this function.
     let page_size = u64::try_from(db.query_row(
         &format!("PRAGMA {schema}.page_size"),

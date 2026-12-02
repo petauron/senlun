@@ -1,7 +1,7 @@
 //! Bounded group commit for agent ingestion. Acknowledgements follow commit;
 //! cancelled callers do not discard queued samples or bypass deduplication.
 use crate::storage::{Storage, StorageError};
-use crate::{ApiError, HANDLER_TIMEOUT, map_storage_error, session_gate};
+use crate::{ApiError, HANDLER_TIMEOUT, map_storage_error};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use senlun_protocol::{CompactSystemSnapshot, HostProfile, ProbeBatch, SystemSnapshot};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -51,7 +51,6 @@ impl Input {
 struct Pending {
     input: Input,
     reply: oneshot::Sender<Result<IngestOutcome, ApiError>>,
-    _lease: Option<Arc<session_gate::SessionLease>>,
 }
 pub(crate) struct Ingestor {
     sender: mpsc::Sender<Pending>,
@@ -115,11 +114,7 @@ impl Ingestor {
     pub(crate) async fn submit(&self, input: Input) -> Result<IngestOutcome, ApiError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .try_send(Pending {
-                input,
-                reply,
-                _lease: session_gate::current(),
-            })
+            .try_send(Pending { input, reply })
             .map_err(|_| ApiError::unavailable("ingestion queue is unavailable or full"))?;
         timeout(HANDLER_TIMEOUT, response)
             .await

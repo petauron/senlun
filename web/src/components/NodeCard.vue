@@ -12,8 +12,14 @@ import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { CardX } from '@/components/ui/card-x'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
-import { useNodeFormatters } from '@/composables/useNodeFormatters'
-import { formatDateTime, formatTrafficQuota, getStatus } from '@/utils/helper'
+import {
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
+  formatBytesWithConfig as formatBytes,
+  formatDateTime,
+  formatTrafficQuota,
+  formatUptimeWithFormat as formatUptime,
+  getStatus,
+} from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
 import { formatNodeExpiryDate, getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
@@ -36,8 +42,6 @@ function handleCardClick(event: MouseEvent) {
     return
   void router.push(detailRoute.value)
 }
-
-const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 
 const offlineTime = computed(() => formatDateTime(props.node.time))
 const priceTags = computed(() => getPriceTags(props.node))

@@ -89,12 +89,10 @@ test('admin layout split, retired nav cleanup, site range, and account security 
   try {
     await page.setViewportSize(targetViewport)
 
-    // 1. Nodes split at exact 1000px vs stacked mobile at 375px, plus retired nav tabs absent.
+    // 1. Nodes split at exact 1000px vs stacked mobile at 375px.
     await page.goto('/admin?section=nodes')
     const nav = page.getByRole('navigation', { name: '管理页面' })
     await expect(nav.getByRole('link', { name: '节点', exact: true })).toHaveAttribute('aria-current', 'page')
-    await expect(nav.getByRole('link', { name: '外部流量', exact: true })).toHaveCount(0)
-    await expect(nav.getByRole('link', { name: '主题', exact: true })).toHaveCount(0)
     await expectZeroOverflow()
     if (isDesktopProject) {
       const nodeList = page.getByRole('list', { name: '可管理节点' })
@@ -159,7 +157,8 @@ test('admin layout split, retired nav cleanup, site range, and account security 
   }
 })
 
-test('on-demand editors reveal offscreen trigger buttons on close and restore focus after read-only create resync without stealing focus across tabs', async ({ page }) => {
+test('on-demand editors reveal offscreen trigger buttons on close and restore focus after read-only create resync without stealing focus across tabs', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()

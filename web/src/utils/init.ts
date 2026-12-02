@@ -112,7 +112,7 @@ class InitManager {
   }
 
   private getPollInterval(): number {
-    const interval = this.appStore.publicSettings?.theme_settings?.dataUpdateInterval
+    const interval = this.appStore.publicSettings?.dataUpdateInterval
     return typeof interval === 'number' && interval >= 1 && interval <= 300
       ? interval * 1000
       : 3000
@@ -418,8 +418,4 @@ export async function syncDashboardRoute(
       : null)
     await settings
   }
-}
-
-export function initApp(): Promise<void> {
-  return syncDashboardRoute('home')
 }

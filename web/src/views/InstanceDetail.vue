@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { InstanceBillingCard } from '@/utils/instanceBilling'
 import { Icon } from '@iconify/vue'
-import { useNow } from '@vueuse/core'
 import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import NodeBandwidthBadge from '@/components/NodeBandwidthBadge.vue'
@@ -16,21 +15,27 @@ import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useExchangeRates } from '@/composables/useExchangeRates'
-import { useNodeFormatters } from '@/composables/useNodeFormatters'
 import { useNodesStore } from '@/stores/nodes'
 import {
   DETAIL_HISTORY_HOURS,
   DETAIL_RANGE_TAB_PILL,
   DETAIL_RANGE_TAB_TRIGGER,
-  DETAIL_RANGE_TABS_LIST_PLAIN,
+  DETAIL_RANGE_TABS_LIST,
 } from '@/utils/detailTabs'
 import { getStoredFinanceCurrency } from '@/utils/financeHelper'
-import { formatDateTime, formatTrafficQuota } from '@/utils/helper'
+import {
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
+  formatBytesWithConfig as formatBytes,
+  formatDateTime,
+  formatTrafficQuota,
+  formatUptimeWithFormat as formatUptime,
+} from '@/utils/helper'
 import { getInitManager, UUID_PATTERN } from '@/utils/init'
 import { buildInstanceBillingCards } from '@/utils/instanceBilling'
 import { getTrafficUsed } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
+import { useNow } from '@/utils/vueHelpers'
 
 const LoadChart = defineAsyncComponent(() => import('@/components/LoadChart.vue'))
 const ProbeHistory = defineAsyncComponent(() => import('@/components/ProbeHistory.vue'))
@@ -39,7 +44,6 @@ const route = useRoute()
 const router = useRouter()
 
 const nodesStore = useNodesStore()
-const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 const { rates } = useExchangeRates()
 const now = useNow({ interval: 60000 })
 const selectedCurrency = getStoredFinanceCurrency()
@@ -396,7 +400,7 @@ const trafficProgressStyle = computed(() => ({
               <TabsList
                 aria-label="历史图表时间范围"
                 class="mx-auto before:bg-muted/80 before:ring-1 before:ring-border/60 sm:mx-0 sm:bg-muted/80 sm:ring-1 sm:ring-border/60"
-                :class="DETAIL_RANGE_TABS_LIST_PLAIN"
+                :class="DETAIL_RANGE_TABS_LIST"
               >
                 <TabsTrigger
                   v-for="hours in DETAIL_HISTORY_HOURS" :key="hours" :value="String(hours)"

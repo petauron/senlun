@@ -33,6 +33,8 @@ use tokio::{sync::Semaphore, time::timeout};
 use totp_rs::{Builder, Secret, Totp};
 use uuid::Uuid;
 
+use crate::storage::{hash_token, metrics::configure_limit};
+
 // Persist complete logins across daily use and browser/Service restarts.
 // Incomplete OAuth second factors retain the short FLOW_TTL below.
 const SESSION_TTL: i64 = 30 * 24 * 60 * 60;
@@ -195,11 +197,7 @@ impl From<rusqlite::Error> for AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(json!({ "error": self.message }))).into_response();
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
+        (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
 
@@ -278,7 +276,7 @@ impl AuthState {
         connection.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA cache_size = -1024;",
         )?;
-        limit_database_pages(&connection, max_database_bytes)?;
+        configure_limit(&connection, "main", max_database_bytes)?;
         // Query all tables up front so startup fails closed if Storage did not migrate.
         connection.query_row("SELECT COUNT(*) FROM auth_admin", [], |row| {
             row.get::<_, i64>(0)
@@ -330,11 +328,6 @@ impl AuthState {
             .layer(DefaultBodyLimit::max(MAX_AUTH_REQUEST_BYTES))
             .layer(middleware::from_fn(auth_response_headers))
             .with_state(self.clone())
-    }
-
-    #[must_use]
-    pub fn oauth_enabled(&self) -> bool {
-        self.inner.github.is_some()
     }
 
     pub(crate) fn session_gate(&self) -> &crate::session_gate::SessionGate {
@@ -440,7 +433,7 @@ impl AuthState {
         let Some(token) = cookie(headers, self.session_cookie_name()) else {
             return Ok(None);
         };
-        let token_hash = hash(&token);
+        let token_hash = hash_token(&token);
         let csrf_token = csrf_for_session(&token);
         self.database(move |connection| {
             Ok(connection
@@ -651,16 +644,9 @@ fn record_attempt(bucket: &Mutex<VecDeque<Instant>>) -> Result<(), AuthError> {
 
 async fn auth_response_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
     );
     response
 }
@@ -1022,8 +1008,8 @@ async fn oauth_start(
     let binding = random_token();
     let verifier = random_token();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state_hash = hash(&flow_state);
-    let binding_hash = hash(&binding);
+    let state_hash = hash_token(&flow_state);
+    let binding_hash = hash_token(&binding);
     state.database(move |connection| {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let admin = admin(&transaction)?.ok_or(AuthError::unauthorized())?;
@@ -1143,8 +1129,8 @@ async fn oauth_callback(
         .filter(|state| valid_token(state))
         .ok_or(AuthError::unauthorized())?;
     let binding = cookie(&headers, state.oauth_cookie_name()).ok_or(AuthError::unauthorized())?;
-    let state_hash = hash(&flow_state);
-    let binding_hash = hash(&binding);
+    let state_hash = hash_token(&flow_state);
+    let binding_hash = hash_token(&binding);
     let (verifier, auth_version) = consume_oauth_flow(&state, state_hash, binding_hash).await?;
     let (token, complete) = oauth_session_after_identity(
         &state,
@@ -1299,27 +1285,6 @@ async fn github_identity(
     bounded_json(identity_response).await
 }
 
-fn limit_database_pages(
-    connection: &Connection,
-    max_database_bytes: u64,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    let page_size = u64::try_from(page_size).map_err(|_| "invalid SQLite page size")?;
-    if page_size == 0 || max_database_bytes < page_size {
-        return Err("invalid authentication database size limit".into());
-    }
-    let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let pages = u64::try_from(pages).map_err(|_| "invalid SQLite page count")?;
-    if pages.saturating_mul(page_size) > max_database_bytes {
-        return Err("database already exceeds SENLUN_MAX_DATABASE_BYTES".into());
-    }
-    // Match Storage's strict byte ceiling, including non-page-aligned limits.
-    let max_pages = i64::try_from(max_database_bytes / page_size)
-        .map_err(|_| "configured database size exceeds SQLite limits")?;
-    connection.pragma_update(None, "max_page_count", max_pages)?;
-    Ok(())
-}
-
 struct Admin {
     username: String,
     password_hash: String,
@@ -1365,7 +1330,12 @@ fn insert_session(transaction: &Transaction<'_>, mfa_complete: bool) -> Result<S
     transaction.execute(
         "INSERT INTO auth_sessions (token_hash, admin_id, auth_version, created_at, expires_at, mfa_complete)
          SELECT ?1, id, auth_version, ?2, ?3, ?4 FROM auth_admin WHERE id = 1",
-        params![hash(&token), now, now + if mfa_complete { SESSION_TTL } else { FLOW_TTL }, mfa_complete],
+        params![
+            hash_token(&token),
+            now,
+            now + if mfa_complete { SESSION_TTL } else { FLOW_TTL },
+            mfa_complete
+        ],
     )?;
     Ok(token)
 }
@@ -1491,12 +1461,8 @@ fn random_secret() -> Vec<u8> {
     .concat()
 }
 
-fn hash(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
-}
-
 fn csrf_for_session(token: &str) -> String {
-    hash(&format!("senlun-session-csrf:{token}"))
+    hash_token(&format!("senlun-session-csrf:{token}"))
 }
 
 fn secure_equal(left: &str, right: &str) -> bool {
@@ -1645,7 +1611,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
         let cookie = response_cookie(&response, state.csrf_cookie_name());
         let body = payload(response).await;
         (cookie, body["csrf_token"].as_str().unwrap().to_owned())
@@ -1682,8 +1648,15 @@ mod tests {
         let page_size: i64 = connection
             .query_row("PRAGMA page_size", [], |row| row.get(0))
             .unwrap();
-        assert!(limit_database_pages(&connection, u64::try_from(page_size - 1).unwrap()).is_err());
-        limit_database_pages(&connection, u64::try_from(page_size * 2 + 1).unwrap()).unwrap();
+        assert!(
+            configure_limit(&connection, "main", u64::try_from(page_size - 1).unwrap()).is_err()
+        );
+        configure_limit(
+            &connection,
+            "main",
+            u64::try_from(page_size * 2 + 1).unwrap(),
+        )
+        .unwrap();
         let max_pages: i64 = connection
             .query_row("PRAGMA max_page_count", [], |row| row.get(0))
             .unwrap();
@@ -1983,7 +1956,7 @@ mod tests {
                 let partial = insert_session(&transaction, false)?;
                 let partial_ttl: i64 = transaction.query_row(
                     "SELECT expires_at-created_at FROM auth_sessions WHERE token_hash=?1",
-                    [hash(&partial)],
+                    [hash_token(&partial)],
                     |row| row.get(0),
                 )?;
                 assert_eq!(partial_ttl, 10 * 60);
@@ -2349,8 +2322,8 @@ mod tests {
         let flow_state = random_token();
         let valid_binding = random_token();
         let wrong_binding = random_token();
-        let state_hash = hash(&flow_state);
-        let binding_hash = hash(&valid_binding);
+        let state_hash = hash_token(&flow_state);
+        let binding_hash = hash_token(&valid_binding);
         insert_oauth_flow(
             &state,
             state_hash.clone(),
@@ -2406,8 +2379,8 @@ mod tests {
         initialize(&state).await;
         let (anon_cookie, anon_csrf) = anonymous(&state).await;
 
-        let state_hash = hash(&random_token());
-        let binding_hash = hash(&random_token());
+        let state_hash = hash_token(&random_token());
+        let binding_hash = hash_token(&random_token());
         let auth_version = insert_oauth_flow(
             &state,
             state_hash.clone(),
@@ -2432,8 +2405,8 @@ mod tests {
         for _ in 1..MAX_ATTEMPTS {
             state.allow_oauth_attempt().unwrap();
         }
-        let next_state_hash = hash(&random_token());
-        let next_binding_hash = hash(&random_token());
+        let next_state_hash = hash_token(&random_token());
+        let next_binding_hash = hash_token(&random_token());
         insert_oauth_flow(
             &state,
             next_state_hash.clone(),

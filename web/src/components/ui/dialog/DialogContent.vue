@@ -2,7 +2,6 @@
 import type { DialogContentEmits, DialogContentProps } from 'reka-ui'
 import type { HTMLAttributes } from 'vue'
 import { Icon } from '@iconify/vue'
-import { reactiveOmit } from '@vueuse/core'
 import {
   DialogClose,
   DialogContent,
@@ -11,6 +10,7 @@ import {
   useForwardPropsEmits,
 } from 'reka-ui'
 import { cn } from '@/lib/utils'
+import { reactiveOmit } from '@/utils/vueHelpers'
 
 const props = withDefaults(defineProps<DialogContentProps & {
   class?: HTMLAttributes['class']

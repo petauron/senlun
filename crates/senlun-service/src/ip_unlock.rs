@@ -1,25 +1,19 @@
 //! Administrator-triggered, bounded IP unlock and Google region checks.
 //! Agents pull a fixed task; no executable, script or custom target crosses the API.
-use crate::control::{integer, unsigned};
-use crate::{
-    ApiError, AppState,
-    storage::{Storage, StorageError},
-};
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::HeaderMap,
-    routing::{get, post},
-};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use std::net::IpAddr;
+
 use senlun_protocol::{
     IP_UNLOCK_LEASE_MS, IP_UNLOCK_SCHEMA_VERSION, IpUnlockClaim, IpUnlockOutcome, IpUnlockTask,
     UnlockServiceStatus,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::net::IpAddr;
-use uuid::Uuid;
+
+use crate::{
+    collector_checks::{ClaimFields, CollectorKind, Kind, KindConfig, OutcomeFields, TaskFields},
+    control::NodeOptions,
+    storage::StorageError,
+};
 
 const SERVICES: [&str; 6] = [
     "youtube",
@@ -32,56 +26,85 @@ const SERVICES: [&str; 6] = [
 
 pub(crate) use senlun_protocol::IpUnlockReport as UnlockReport;
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/admin/nodes/{id}/ip-unlock", get(status))
-        .route("/api/admin/nodes/{id}/ip-unlock/check", post(start))
-        .route("/api/v1/agents/ip-unlock/result", post(finish))
-}
+pub(crate) struct IpUnlock;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartInput {
-    family: u8,
-}
+impl CollectorKind for IpUnlock {
+    type Report = UnlockReport;
+    type Claim = IpUnlockClaim;
+    type Task = IpUnlockTask;
+    type Outcome = IpUnlockOutcome;
 
-async fn status(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let now = crate::current_time()?;
-    Ok(Json(
-        state
-            .database(move |storage| storage.unlock_status(&id, now))
-            .await?,
-    ))
-}
+    const CONFIG: KindConfig = KindConfig {
+        kind: Kind::IpUnlock,
+        route_segment: "ip-unlock",
+        options_key: "ip_unlocks",
+        audit_start: "node.ip_unlock.start",
+        audit_detected: "node.ip_unlock.detected",
+        audit_finish: "node.ip_unlock.finish",
+        schema_version: IP_UNLOCK_SCHEMA_VERSION,
+        lease_ms: IP_UNLOCK_LEASE_MS,
+        pending_ttl_ms: 180_000,
+        max_running: 4,
+        err_unavailable: "unlock_collector_unavailable",
+        err_address: "unlock_address_unavailable",
+        err_busy: "unlock_check_busy",
+        err_expired: "unlock_check_expired",
+        err_collector: "invalid unlock collector",
+        err_invalid_error: "invalid unlock error",
+        err_missing_result: "missing unlock result",
+        err_mismatch: "unlock result does not match task",
+        err_not_registered: "unlock address is not registered to this node",
+        err_stored_reports: "invalid stored unlock reports",
+        allowed_errors: &[
+            "invalid_task",
+            "unavailable",
+            "address_mismatch",
+            "collection_failed",
+            "timeout",
+        ],
+        decorate,
+    };
 
-async fn start(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(input): Json<StartInput>,
-) -> Result<Json<Value>, ApiError> {
-    let now = crate::current_time()?;
-    let offline = state.offline_after_seconds;
-    Ok(Json(
-        state
-            .database(move |storage| storage.start_unlock_check(&id, input.family, now, offline))
-            .await?,
-    ))
-}
+    fn claim_fields(claim: &Self::Claim) -> ClaimFields<'_> {
+        ClaimFields {
+            schema_version: claim.schema_version,
+            agent_version: &claim.agent_version,
+            available: claim.available,
+        }
+    }
 
-async fn finish(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<IpUnlockOutcome>,
-) -> Result<Json<Value>, ApiError> {
-    let token = crate::bearer_token(&headers)?.to_owned();
-    let now = crate::current_time()?;
-    state
-        .database(move |storage| storage.finish_unlock_check(&token, input, now))
-        .await?;
-    Ok(Json(json!({"accepted": true})))
+    fn into_task(fields: TaskFields) -> Self::Task {
+        IpUnlockTask {
+            id: fields.id,
+            family: fields.family,
+            address: fields.address,
+            expires_at_unix_ms: fields.expires_at_unix_ms,
+        }
+    }
+
+    fn into_outcome_fields(outcome: Self::Outcome) -> OutcomeFields<Self::Report> {
+        OutcomeFields {
+            id: outcome.id,
+            report: outcome.report,
+            error: outcome.error,
+        }
+    }
+
+    fn report_family(report: &Self::Report) -> u8 {
+        report.family
+    }
+
+    fn report_address(report: &Self::Report) -> &str {
+        &report.address
+    }
+
+    fn report_checked_at(report: &Self::Report) -> u64 {
+        report.checked_at_unix_ms
+    }
+
+    fn validate_report(report: &Self::Report, now: u64) -> Result<IpAddr, StorageError> {
+        validate_report(report, now)
+    }
 }
 
 fn valid_region_opt(region: Option<&str>) -> bool {
@@ -153,53 +176,7 @@ fn validate_report(report: &UnlockReport, now: u64) -> Result<IpAddr, StorageErr
     Ok(address)
 }
 
-impl Storage {
-    fn save_ip_unlock_tx(
-        tx: &Transaction<'_>,
-        id: &str,
-        report: UnlockReport,
-        now: u64,
-    ) -> Result<(), StorageError> {
-        let address = validate_report(&report, now)?;
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT o.data FROM node_options o JOIN nodes n ON n.id=o.node_id \
-                 WHERE o.node_id=?1 AND n.disabled_at_ms IS NULL",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let raw = raw.ok_or(StorageError::InvalidInput(
-            "configure node public addresses before detecting",
-        ))?;
-        let mut options: Value = serde_json::from_str(&raw)
-            .map_err(|_| StorageError::InvalidInput("invalid stored node options"))?;
-        let key = if report.family == 4 { "ipv4" } else { "ipv6" };
-        if options[key].as_str().and_then(|v| v.parse::<IpAddr>().ok()) != Some(address) {
-            return Err(StorageError::InvalidInput(
-                "unlock address is not registered to this node",
-            ));
-        }
-        let mut reports: Vec<UnlockReport> = if options["ip_unlocks"].is_null() {
-            Vec::new()
-        } else {
-            serde_json::from_value(options["ip_unlocks"].clone())
-                .map_err(|_| StorageError::InvalidInput("invalid stored unlock reports"))?
-        };
-        reports.retain(|old| old.family != report.family);
-        reports.push(report);
-        reports.sort_by_key(|entry| entry.family);
-        options["ip_unlocks"] = json!(reports);
-        tx.execute(
-            "UPDATE node_options SET data=?2 WHERE node_id=?1",
-            params![id, options.to_string()],
-        )?;
-        crate::control::configuration_audit(tx, "node.ip_unlock.detected", id)?;
-        Ok(())
-    }
-}
-
-pub(crate) fn decorate(options: &crate::control::NodeOptions, value: &mut Value) {
+pub(crate) fn decorate(options: &NodeOptions, value: &mut Value) {
     let reports: Vec<Value> = options
         .ip_unlocks
         .iter()
@@ -233,298 +210,16 @@ pub(crate) fn decorate(options: &crate::control::NodeOptions, value: &mut Value)
     value["ip_unlocks"] = json!(reports);
 }
 
-pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE ip_unlock_collectors (
-            node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
-            agent_version TEXT NOT NULL,
-            available INTEGER NOT NULL CHECK(available IN (0,1))
-        );
-        CREATE TABLE ip_unlock_checks (
-            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-            family INTEGER NOT NULL CHECK(family IN(4,6)),
-            id TEXT NOT NULL UNIQUE,
-            address TEXT NOT NULL,
-            state TEXT NOT NULL CHECK(state IN('pending','running','succeeded','failed')),
-            error TEXT NOT NULL DEFAULT '',
-            created_at_ms INTEGER NOT NULL,
-            started_at_ms INTEGER NOT NULL DEFAULT 0,
-            finished_at_ms INTEGER NOT NULL DEFAULT 0,
-            expires_at_ms INTEGER NOT NULL,
-            PRIMARY KEY(node_id,family)
-        );",
-    )
-}
-
-impl Storage {
-    pub(crate) fn unlock_status(&self, node: &str, now: u64) -> Result<Value, StorageError> {
-        let db = self.connection()?;
-        let mut value = json!({});
-        let raw: String = db
-            .query_row(
-                "SELECT data FROM node_options o JOIN nodes n ON n.id=o.node_id \
-                 WHERE node_id=?1 AND n.disabled_at_ms IS NULL",
-                [node],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(StorageError::NotFound)?;
-        let options: crate::control::NodeOptions = serde_json::from_str(&raw)
-            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
-        decorate(&options, &mut value);
-        crate::collector_checks::Kind::IpUnlock
-            .load(&db, &json!([node]).to_string(), now)?
-            .decorate(node, &mut value);
-        Ok(value)
-    }
-
-    fn start_unlock_check(
-        &self,
-        node: &str,
-        family: u8,
-        now: u64,
-        offline: u64,
-    ) -> Result<Value, StorageError> {
-        if !matches!(family, 4 | 6) {
-            return Err(StorageError::InvalidInput("invalid address family"));
-        }
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        let offline_after_ms =
-            crate::control::effective_offline_ms(&tx, offline.max(60).saturating_mul(1000))?;
-        let ready: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ip_unlock_collectors c \
-             JOIN nodes n ON n.id=c.node_id \
-             JOIN metrics.node_state s ON s.node_id=n.id \
-             WHERE n.id=?1 AND n.disabled_at_ms IS NULL AND c.available=1 \
-             AND c.agent_version=n.agent_version AND s.last_seen_at_ms>?2)",
-            params![node, integer(now.saturating_sub(offline_after_ms))],
-            |r| r.get(0),
-        )?;
-        if !ready {
-            return Err(StorageError::Conflict("unlock_collector_unavailable"));
-        }
-        let key = if family == 4 { "ipv4" } else { "ipv6" };
-        let raw: String = tx
-            .query_row(
-                "SELECT data FROM node_options WHERE node_id=?1",
-                [node],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(StorageError::InvalidInput("unlock_address_unavailable"))?;
-        let options: Value = serde_json::from_str(&raw)
-            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
-        let address = options[key]
-            .as_str()
-            .and_then(|v| v.parse::<IpAddr>().ok())
-            .filter(|ip| ip.is_ipv4() == (family == 4) && crate::ip_info::public_ip(*ip))
-            .ok_or(StorageError::InvalidInput("unlock_address_unavailable"))?;
-        let busy: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ip_unlock_checks \
-             WHERE node_id=?1 AND state IN('pending','running') AND expires_at_ms>?2)",
-            params![node, integer(now)],
-            |r| r.get(0),
-        )?;
-        if busy {
-            return Err(StorageError::Conflict("unlock_check_busy"));
-        }
-        let limited: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ip_unlock_checks \
-             WHERE node_id=?1 AND family=?2 AND created_at_ms>?3) \
-             OR (SELECT count(*) FROM ip_unlock_checks \
-                 WHERE state IN('pending','running') AND expires_at_ms>?4)>=8",
-            params![
-                node,
-                family,
-                integer(now.saturating_sub(60_000)),
-                integer(now)
-            ],
-            |r| r.get(0),
-        )?;
-        if limited {
-            return Err(StorageError::RateLimited);
-        }
-        tx.execute(
-            "INSERT INTO ip_unlock_checks(node_id,family,id,address,state,created_at_ms,\
-             expires_at_ms) VALUES(?1,?2,?3,?4,'pending',?5,?6) \
-             ON CONFLICT(node_id,family) DO UPDATE SET \
-               id=excluded.id,address=excluded.address,state='pending',error='',\
-               created_at_ms=excluded.created_at_ms,started_at_ms=0,finished_at_ms=0,\
-               expires_at_ms=excluded.expires_at_ms",
-            params![
-                node,
-                family,
-                Uuid::new_v4().to_string(),
-                address.to_string(),
-                integer(now),
-                integer(now.saturating_add(180_000))
-            ],
-        )?;
-        crate::control::configuration_audit(&tx, "node.ip_unlock.start", node)?;
-        tx.commit()?;
-        drop(db);
-        self.unlock_status(node, now)
-    }
-
-    pub(crate) fn validate_unlock_claim(input: &IpUnlockClaim) -> Result<(), StorageError> {
-        if input.schema_version != IP_UNLOCK_SCHEMA_VERSION
-            || input.agent_version.is_empty()
-            || input.agent_version.len() > 64
-        {
-            return Err(StorageError::InvalidInput("invalid unlock collector"));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn claim_unlock_check(
-        &self,
-        token: &str,
-        input: &IpUnlockClaim,
-        now: u64,
-    ) -> Result<Option<IpUnlockTask>, StorageError> {
-        Self::validate_unlock_claim(input)?;
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        let node = crate::control::authenticated_node(&tx, token)?;
-        let task = Self::claim_unlock_tx(&tx, &node, input, now)?;
-        tx.commit()?;
-        Ok(task)
-    }
-
-    pub(crate) fn claim_unlock_tx(
-        tx: &Connection,
-        node: &str,
-        input: &IpUnlockClaim,
-        now: u64,
-    ) -> Result<Option<IpUnlockTask>, StorageError> {
-        tx.execute(
-            "INSERT INTO ip_unlock_collectors(node_id,agent_version,available) VALUES(?1,?2,?3) \
-             ON CONFLICT(node_id) DO UPDATE SET \
-               agent_version=excluded.agent_version,available=excluded.available \
-             WHERE agent_version<>excluded.agent_version OR available<>excluded.available",
-            params![node, input.agent_version, input.available],
-        )?;
-        let active: u32 = tx.query_row(
-            "SELECT count(*) FROM ip_unlock_checks WHERE state='running' AND expires_at_ms>?1",
-            [integer(now)],
-            |r| r.get(0),
-        )?;
-        let task: Option<IpUnlockTask> = if input.available && active < 4 {
-            tx.query_row(
-                "SELECT id,family,address FROM ip_unlock_checks \
-                 WHERE node_id=?1 AND state='pending' AND expires_at_ms>?2 \
-                 ORDER BY created_at_ms LIMIT 1",
-                params![node, integer(now)],
-                |r| {
-                    Ok(IpUnlockTask {
-                        id: r.get(0)?,
-                        family: r.get(1)?,
-                        address: r.get(2)?,
-                        expires_at_unix_ms: now.saturating_add(IP_UNLOCK_LEASE_MS),
-                    })
-                },
-            )
-            .optional()?
-        } else {
-            None
-        };
-        if let Some(task) = &task {
-            tx.execute(
-                "UPDATE ip_unlock_checks SET state='running',started_at_ms=?2,expires_at_ms=?3 \
-                 WHERE id=?1",
-                params![task.id, integer(now), integer(task.expires_at_unix_ms)],
-            )?;
-        }
-        Ok(task)
-    }
-
-    fn finish_unlock_check(
-        &self,
-        token: &str,
-        input: IpUnlockOutcome,
-        now: u64,
-    ) -> Result<(), StorageError> {
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        let node = crate::control::authenticated_node(&tx, token)?;
-        let job: Option<(u8, String, i64)> = tx
-            .query_row(
-                "SELECT family,address,started_at_ms FROM ip_unlock_checks \
-                 WHERE id=?1 AND node_id=?2 AND state='running' AND expires_at_ms>?3",
-                params![input.id, node, integer(now)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (family, address, started) =
-            job.ok_or(StorageError::Conflict("unlock_check_expired"))?;
-        let mut error = input.error.unwrap_or_default();
-        if ![
-            "",
-            "invalid_task",
-            "unavailable",
-            "address_mismatch",
-            "collection_failed",
-            "timeout",
-        ]
-        .contains(&error.as_str())
-        {
-            return Err(StorageError::InvalidInput("invalid unlock error"));
-        }
-        let raw: String = tx.query_row(
-            "SELECT data FROM node_options WHERE node_id=?1",
-            [&node],
-            |r| r.get(0),
-        )?;
-        let options: Value = serde_json::from_str(&raw)
-            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
-        if options[if family == 4 { "ipv4" } else { "ipv6" }]
-            .as_str()
-            .and_then(|v| v.parse::<IpAddr>().ok())
-            .is_none_or(|ip| Some(ip) != address.parse::<IpAddr>().ok())
-        {
-            "address_changed".clone_into(&mut error);
-        }
-        if error.is_empty() {
-            let report = input
-                .report
-                .ok_or(StorageError::InvalidInput("missing unlock result"))?;
-            if report.family != family
-                || report.address != address
-                || report.checked_at_unix_ms.saturating_add(60_000) < unsigned(started)
-            {
-                return Err(StorageError::InvalidInput(
-                    "unlock result does not match task",
-                ));
-            }
-            Self::save_ip_unlock_tx(&tx, &node, report, now)?;
-        }
-        tx.execute(
-            "UPDATE ip_unlock_checks SET state=?2,error=?3,finished_at_ms=?4 WHERE id=?1",
-            params![
-                input.id,
-                if error.is_empty() {
-                    "succeeded"
-                } else {
-                    "failed"
-                },
-                error,
-                integer(now)
-            ],
-        )?;
-        crate::control::configuration_audit(&tx, "node.ip_unlock.finish", &node)?;
-        tx.commit()?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::control::NodeOptions;
-    use crate::storage::hash_token;
+    use rusqlite::params;
     use senlun_protocol::{EnrollmentRequest, GoogleUnlockStatus, PROTOCOL_VERSION};
+
+    use super::*;
+    use crate::{
+        control::integer,
+        storage::{Storage, hash_token},
+    };
 
     fn sample_report(address: &str, checked_at_unix_ms: u64) -> UnlockReport {
         let services = SERVICES
@@ -609,14 +304,16 @@ mod tests {
         };
         assert!(
             storage
-                .claim_unlock_check(&agent_token, &claim, now)
+                .claim_collector_check::<IpUnlock>(&agent_token, &claim, now)
                 .unwrap()
                 .is_none()
         );
 
-        storage.start_unlock_check(&node_id, 4, now, 90).unwrap();
+        storage
+            .start_collector_check::<IpUnlock>(&node_id, 4, now, 90)
+            .unwrap();
         let task = storage
-            .claim_unlock_check(&agent_token, &claim, now + 1000)
+            .claim_collector_check::<IpUnlock>(&agent_token, &claim, now + 1000)
             .unwrap()
             .unwrap();
         assert_eq!(task.family, 4);
@@ -633,7 +330,7 @@ mod tests {
         // New Agent derives checked_at from expires_at_unix_ms - TTL + monotonic elapsed.
         let derived_checked_at = (task.expires_at_unix_ms - IP_UNLOCK_LEASE_MS) + 1000;
         storage
-            .finish_unlock_check(
+            .finish_collector_check::<IpUnlock>(
                 &agent_token,
                 IpUnlockOutcome {
                     id: task.id,
@@ -649,7 +346,7 @@ mod tests {
         options.ip_unlocks.clear();
         storage.save_node_options(&node_id, &mut options).unwrap();
         let status = storage
-            .unlock_status(&node_id, now + 30 * 86_400_000)
+            .collector_status::<IpUnlock>(&node_id, now + 30 * 86_400_000)
             .unwrap();
         assert_eq!(status["ip_unlocks"][0]["google"]["region"], "HK");
         assert_eq!(status["ip_unlocks"][0]["checked_at_unix_ms"], now + 2000);
@@ -660,7 +357,9 @@ mod tests {
         // Changing registered IP invalidates displayed unlock results without leaking old IP.
         options.ipv4 = "8.8.8.8".to_owned();
         storage.save_node_options(&node_id, &mut options).unwrap();
-        let invalidated = storage.unlock_status(&node_id, now + 5000).unwrap();
+        let invalidated = storage
+            .collector_status::<IpUnlock>(&node_id, now + 5000)
+            .unwrap();
         assert_eq!(invalidated["ip_unlocks"][0]["address_changed"], true);
         assert_eq!(invalidated["ip_unlocks"][0]["google"]["status"], "unknown");
         assert_eq!(invalidated["ip_unlocks"][0]["services"], json!([]));

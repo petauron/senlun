@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { DialogTriggerProps } from 'reka-ui'
 import type { HTMLAttributes } from 'vue'
-import { reactiveOmit } from '@vueuse/core'
 import { DialogTrigger } from 'reka-ui'
 import { cn } from '@/lib/utils'
+import { reactiveOmit } from '@/utils/vueHelpers'
 
 const props = defineProps<DialogTriggerProps & {
   class?: HTMLAttributes['class']

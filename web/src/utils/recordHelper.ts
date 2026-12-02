@@ -3,8 +3,6 @@
  * 参考 React 版本的 RecordHelper.tsx 实现
  */
 
-import dayjs from 'dayjs'
-
 export function historyResolutionLabel(ms = 60_000): string {
   if (ms >= 86_400_000)
     return '日'
@@ -17,23 +15,9 @@ export function historyResolutionLabel(ms = 60_000): string {
 
 /** 负载记录格式 */
 export interface RecordFormat {
-  client: string
   time: string
   cpu: number | null
   gpu: number | null
-  gpu_usage: number | null
-  gpu_memory: number | null
-  gpu_detailed?: {
-    [index: number]: {
-      usage: number | null
-      memory: number | null
-      temperature: number | null
-      device_index?: number
-      device_name?: string
-      mem_total?: number
-      mem_used?: number
-    }
-  }
   ram: number | null
   ram_total: number | null
   swap: number | null
@@ -69,7 +53,7 @@ function createNullTemplate(obj: unknown): unknown {
   if (typeof obj === 'object') {
     const res: Record<string, unknown> = {}
     for (const k in obj as Record<string, unknown>) {
-      if (k === 'updated_at' || k === 'time')
+      if (k === 'time')
         continue
       res[k] = createNullTemplate((obj as Record<string, unknown>)[k])
     }
@@ -84,7 +68,7 @@ function createNullTemplate(obj: unknown): unknown {
  * 每个输入样本只属于一个半开时间桶；一个桶有多个样本时选择最接近桶末的样本。
  * 没有样本的桶保留 null 数值，避免把离线区段绘制成零值或重复旧样本。
  */
-export function alignRecordsToTimeWindow<T extends { time?: string, updated_at?: string }>(
+export function alignRecordsToTimeWindow<T extends { time?: string }>(
   data: T[],
   intervalMs: number,
   requestedStartUnixMs: number,
@@ -101,13 +85,10 @@ export function alignRecordsToTimeWindow<T extends { time?: string, updated_at?:
     return []
   }
 
-  const getTime = (item: T) =>
-    dayjs(item.time ?? item.updated_at ?? '').valueOf()
-
   const timedData = data
     .map(item => ({
       item,
-      timeMs: getTime(item),
+      timeMs: Date.parse(item.time ?? ''),
     }))
     .filter(({ timeMs }) =>
       Number.isFinite(timeMs)
@@ -155,7 +136,7 @@ export function alignRecordsToTimeWindow<T extends { time?: string, updated_at?:
     )
     return {
       ...(candidate?.item ?? nullTemplate),
-      time: dayjs(bucketEnd).toISOString(),
+      time: new Date(bucketEnd).toISOString(),
     }
   })
 }
@@ -184,9 +165,7 @@ export function interpolateNullsLinear(
   if (!rows || rows.length === 0 || !keys.length)
     return rows
 
-  const times = rows.map(r =>
-    dayjs(r.time ?? r.updated_at ?? '').valueOf(),
-  )
+  const times = rows.map(r => Date.parse(r.time ?? ''))
   const out: AnyRecord[] = rows.map(r => ({ ...r }))
 
   // 解析配置

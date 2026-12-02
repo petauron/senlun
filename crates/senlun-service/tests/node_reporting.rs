@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     io::Write,
     process::{Command, Stdio},
 };
@@ -15,11 +16,15 @@ fn reporting_cli_authenticates_stdin_without_returning_secrets() {
     let administration = Administration::open(&path, 64 * 1024 * 1024).unwrap();
     let node_id = "11111111-1111-4111-8111-111111111111";
     let old_token = "test-original-credential-never-publish";
+    let mut old_hash = String::with_capacity(64);
+    for byte in Sha256::digest(old_token.as_bytes()) {
+        let _ = write!(old_hash, "{byte:02x}");
+    }
     Connection::open(&path)
         .unwrap()
         .execute(
             "INSERT INTO nodes(id,token_hash,name,agent_version,created_at_ms,updated_at_ms) VALUES(?1,?2,'original','test',1,1)",
-            params![node_id, hex::encode(Sha256::digest(old_token.as_bytes()))],
+            params![node_id, old_hash],
         )
         .unwrap();
     let token = administration.rotate_node_token(node_id).unwrap();

@@ -1,4 +1,4 @@
-import dayjs from 'dayjs'
+import { toValidDate } from '@/utils/dateFormat'
 import { CURRENCY_SYMBOLS, normalizeCurrency } from '@/utils/financeHelper'
 
 /** 计费周期类型 */
@@ -65,36 +65,6 @@ export const TAG_COLORS = [
   'mint',
   'sky',
 ] as const
-
-/** Radix Themes 颜色到 HEX 的映射（基于 light 模式的 9 色阶） */
-export const TAG_COLOR_HEX_MAP: Record<TagColor, string> = {
-  ruby: '#E5484D',
-  gray: '#8D8D8D',
-  gold: '#E5C00D',
-  bronze: '#C2853C',
-  brown: '#AA6A38',
-  yellow: '#F9D400',
-  amber: '#F5B21A',
-  orange: '#F97316',
-  tomato: '#E54D2E',
-  red: '#E5484D',
-  crimson: '#E93D82',
-  pink: '#E24D8C',
-  plum: '#A855C2',
-  purple: '#8E4EC6',
-  violet: '#7C5DFA',
-  iris: '#5B5BD6',
-  indigo: '#6366F1',
-  blue: '#0090FF',
-  cyan: '#00A2C7',
-  teal: '#12A594',
-  jade: '#29A383',
-  green: '#30A46C',
-  grass: '#46A358',
-  lime: '#84CC16',
-  mint: '#4FD1C5',
-  sky: '#00A6ED',
-}
 
 /** 计费周期范围配置（天） */
 const BILLING_CYCLE_RANGES: Array<{ type: BillingCycleType, min: number, max: number }> = [
@@ -167,13 +137,11 @@ export function getDaysUntilExpired(expiredAt: string | number | undefined): num
   if (!expiredAt)
     return 0
 
-  const expiredDate = dayjs(expiredAt)
-  const now = dayjs()
-
-  if (!expiredDate.isValid())
+  const expiredDate = toValidDate(expiredAt)
+  if (!expiredDate)
     return 0
 
-  return Math.round(expiredDate.diff(now, 'day', true))
+  return Math.round((expiredDate.getTime() - Date.now()) / 86_400_000)
 }
 
 /**
@@ -246,20 +214,11 @@ export function parseTagWithColor(tag: string): { text: string, color: TagColor 
 }
 
 /**
- * 获取标签颜色对应的 HEX 值
- * @param color 标签颜色
- * @returns HEX 颜色值
- */
-export function getTagColorHex(color: TagColor): string {
-  return TAG_COLOR_HEX_MAP[color]
-}
-
-/**
  * 解析标签字符串为标签列表
  * @param tags 标签字符串，用分号分隔
  * @returns 标签数组
  */
-export function parseTags(tags: string | undefined): Array<{ text: string, color: TagColor, hex: string }> {
+export function parseTags(tags: string | undefined): Array<{ text: string, color: TagColor }> {
   if (!tags || tags.trim() === '')
     return []
 
@@ -281,11 +240,9 @@ export function parseTags(tags: string | undefined): Array<{ text: string, color
 
   return tagList.map(({ text, color }, index) => {
     const defaultColor = defaultColors[index % defaultColors.length] ?? 'gray'
-    const resolvedColor = color ?? defaultColor
     return {
       text,
-      color: resolvedColor,
-      hex: getTagColorHex(resolvedColor),
+      color: color ?? defaultColor,
     }
   })
 }

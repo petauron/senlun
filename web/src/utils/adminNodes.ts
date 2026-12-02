@@ -1,7 +1,7 @@
 import type { ManagedNode } from './admin'
 import type { NodeDangerActionKind } from './adminUncertain'
 import { compareNodeAvailability, compareNodeWeight } from './nodeHelpers'
-import { emojiToRegionMap } from './regionHelper'
+import { getRegionZhName, resolveRegionCode } from './regionHelper'
 
 export type NodeListFilter = 'all' | 'hidden' | 'disabled'
 
@@ -33,13 +33,6 @@ export interface NodeRegionFilterOption {
   shortLabel: string
   count: number
 }
-
-const ISO_REGION_CODE_PATTERN = /^[a-z]{2}$/i
-const REGIONAL_INDICATOR_FLAG_PATTERN = /^[\u{1F1E6}-\u{1F1FF}]{2}$/u
-const EMOJI_TO_REGION = new Map(Object.entries(emojiToRegionMap))
-const REGION_CODE_TO_ZH = new Map<string, string>(
-  Object.values(emojiToRegionMap).map(info => [info.code, info.zh]),
-)
 
 export const NODE_LIST_FILTER_OPTIONS: NodeListFilterOption[] = [
   { value: 'all', label: '全部' },
@@ -113,37 +106,14 @@ export function resolveNodeRegion(region: string | undefined | null): NodeRegion
       filterValue: NODE_REGION_FILTER_UNASSIGNED,
     }
   }
-  const emojiInfo = EMOJI_TO_REGION.get(trimmed)
-  if (emojiInfo) {
+  const resolvedCode = resolveRegionCode(trimmed)
+  if (resolvedCode) {
     return {
-      key: emojiInfo.code,
-      code: emojiInfo.code,
-      displayCode: emojiInfo.code,
-      zhName: emojiInfo.zh,
-      filterValue: `${NODE_REGION_FILTER_PREFIX}${emojiInfo.code}`,
-    }
-  }
-  if (REGIONAL_INDICATOR_FLAG_PATTERN.test(trimmed)) {
-    const code = Array.from(
-      trimmed,
-      char => String.fromCharCode((char.codePointAt(0) ?? 0) - 0x1F1E6 + 0x41),
-    ).join('')
-    return {
-      key: code,
-      code,
-      displayCode: code,
-      zhName: REGION_CODE_TO_ZH.get(code) ?? '',
-      filterValue: `${NODE_REGION_FILTER_PREFIX}${code}`,
-    }
-  }
-  if (ISO_REGION_CODE_PATTERN.test(trimmed)) {
-    const upper = trimmed.toUpperCase()
-    return {
-      key: upper,
-      code: upper,
-      displayCode: upper,
-      zhName: REGION_CODE_TO_ZH.get(upper) ?? '',
-      filterValue: `${NODE_REGION_FILTER_PREFIX}${upper}`,
+      key: resolvedCode,
+      code: resolvedCode,
+      displayCode: resolvedCode,
+      zhName: getRegionZhName(resolvedCode),
+      filterValue: `${NODE_REGION_FILTER_PREFIX}${resolvedCode}`,
     }
   }
   const normalizedKey = trimmed.toUpperCase()
@@ -256,7 +226,7 @@ export function buildNodeRegionFilterOptions(
     if (activeKey && !regionsByKey.has(activeKey)) {
       regionsByKey.set(activeKey, {
         displayCode: activeKey,
-        zhName: REGION_CODE_TO_ZH.get(activeKey) ?? '',
+        zhName: getRegionZhName(activeKey),
         filterValue: activeRegionFilter,
         count: 0,
       })

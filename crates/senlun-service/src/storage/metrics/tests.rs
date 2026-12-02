@@ -184,7 +184,11 @@ fn capacity_is_enforced_on_both_files() {
             .unwrap();
     }
     drop(storage);
-    assert!(Storage::open(&control, 512 * 1024).is_err());
+    let error = Storage::open(&control, 512 * 1024)
+        .err()
+        .expect("oversized database should be rejected")
+        .to_string();
+    assert!(error.contains("SENLUN_MAX_DATABASE_BYTES"));
 }
 
 #[test]

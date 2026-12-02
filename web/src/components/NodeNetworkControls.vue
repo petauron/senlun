@@ -6,7 +6,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import NodeIpVersionSwitch from '@/components/NodeIpVersionSwitch.vue'
 import { Button } from '@/components/ui/button'
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
-import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
 import { getSharedApi } from '@/utils/api'
 import { normalizeIpClassification } from '@/utils/nodeBadges'
@@ -15,7 +15,7 @@ const props = withDefaults(defineProps<{ node: NodeData, compact?: boolean, mobi
   compact: false,
   mobileTouchTarget: false,
 })
-const app = useAppStore()
+const auth = useAuthStore()
 const nodes = useNodesStore()
 const { family, version, versions } = useNodeIpVersion(() => props.node)
 const submitting = ref(false)
@@ -78,7 +78,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 function schedule() {
   clearTimeout(timer)
-  if (disposed || !app.isLoggedIn || !active.value)
+  if (disposed || !auth.loggedIn || !active.value)
     return
   if (Date.now() - active.value.created_at_unix_ms > 20 * 60_000) {
     message.value = '状态刷新已暂停，请重新打开详情查看。'
@@ -106,7 +106,7 @@ function schedule() {
 watch([
   () => props.node.uuid,
   () => active.value?.state,
-  () => app.isLoggedIn,
+  () => auth.loggedIn,
 ], schedule, { immediate: true })
 watch(family, () => {
   message.value = ''
@@ -179,7 +179,7 @@ async function detect() {
       V{{ family }} <span aria-hidden="true">⇄</span>
     </button>
     <button
-      v-if="app.isLoggedIn" type="button" class="flex size-5 items-center justify-center rounded hover:bg-accent disabled:opacity-50"
+      v-if="auth.loggedIn" type="button" class="flex size-5 items-center justify-center rounded hover:bg-accent disabled:opacity-50"
       :disabled="busy || !ready" :aria-busy="busy" :title="busy ? status : hint" :aria-label="`${node.name} 检测 IPv${family} 网络质量`"
       @keydown.enter.stop @keydown.space.stop
       @click.stop="detect"
@@ -211,7 +211,7 @@ async function detect() {
       >
         <NodeIpVersionSwitch :node="node" :mobile-touch-target="mobileTouchTarget" />
         <Button
-          v-if="app.isLoggedIn"
+          v-if="auth.loggedIn"
           variant="ghost"
           size="xs"
           class="rounded-full"
@@ -239,7 +239,7 @@ async function detect() {
         </Button>
       </div>
     </div>
-    <p v-if="message && app.isLoggedIn" role="status" class="text-[10px] leading-relaxed text-muted-foreground">
+    <p v-if="message && auth.loggedIn" role="status" class="text-[10px] leading-relaxed text-muted-foreground">
       {{ message }}
     </p>
   </div>

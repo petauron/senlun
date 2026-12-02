@@ -237,7 +237,6 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Prepare native builder and embedded Web assets
         env:
-          SENLUN_BUILD_GIT_HASH: ${{ needs.prepare.outputs.release_sha }}
           SENLUN_BUILD_TARGET: ${{ matrix.target }}
         run: |
           set -eu
@@ -251,7 +250,6 @@ jobs:
           test "$builder_status" -eq 0
       - name: Build and verify native release binaries on Debian 12
         env:
-          SENLUN_BUILD_GIT_HASH: ${{ needs.prepare.outputs.release_sha }}
           SENLUN_BUILD_TARGET: ${{ matrix.target }}
         run: sh scripts/build-linux-release.sh
       - name: Stage release archive
@@ -376,13 +374,13 @@ jobs:
           subject-checksums: release/SHA256SUMS
           predicate-type: https://slsa.dev/provenance/v1
           predicate: ${{ steps.provenance.outputs.predicate }}
-      - name: Upload assets to the Release Please draft
+      - name: Upload checksums to the Release Please draft
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          gh release upload "$RELEASE_TAG" release/* --clobber
+          gh release upload "$RELEASE_TAG" release/SHA256SUMS --clobber
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -533,7 +531,6 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - name: Maintain version PR without publishing
-        id: release_pr
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         with:
           token: ${{ steps.release_app_token.outputs.token }}

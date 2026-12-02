@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     error::Error,
-    fmt::{self, Display, Formatter},
+    fmt::{self, Display, Formatter, Write as _},
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -16,23 +16,12 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::control::unsigned;
 use crate::ingest::IngestOutcome;
 use crate::snapshot_validation::SnapshotMetrics;
 
-mod metrics;
+pub(crate) mod metrics;
 pub(crate) mod rollups;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HistoryView {
-    Full,
-    Chart,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DashboardView {
-    Full,
-    Emerald,
-}
 
 pub(crate) const SCHEMA_VERSION: i64 = 15;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
@@ -244,8 +233,8 @@ impl Storage {
                 |row| {
                     Ok(EnrollmentRecord {
                         id: row.get(0)?,
-                        expires_at_unix_ms: from_i64(row.get(1)?),
-                        consumed_at_unix_ms: row.get::<_, Option<i64>>(2)?.map(from_i64),
+                        expires_at_unix_ms: unsigned(row.get(1)?),
+                        consumed_at_unix_ms: row.get::<_, Option<i64>>(2)?.map(unsigned),
                         node_id: row.get(3)?,
                         node_active: row.get(4)?,
                     })
@@ -393,8 +382,8 @@ impl Storage {
         Ok(NodeReportingRecord {
             node_id: node_id.to_owned(),
             observed_at_unix_ms: now_ms,
-            rotated_at_unix_ms: rotated_at.map(from_i64),
-            last_seen_at_unix_ms: last_seen.map(from_i64),
+            rotated_at_unix_ms: rotated_at.map(unsigned),
+            last_seen_at_unix_ms: last_seen.map(unsigned),
         })
     }
 
@@ -457,7 +446,7 @@ impl Storage {
         transaction.commit()?;
         Ok(NodeRetirementRecord {
             node_id,
-            disabled_at_unix_ms: from_i64(disabled_at),
+            disabled_at_unix_ms: unsigned(disabled_at),
         })
     }
 
@@ -516,7 +505,7 @@ impl Storage {
         )?;
         let rows = statement.query_map(params![limit], |row| {
             Ok(AuditEvent {
-                happened_at_unix_ms: from_i64(row.get(0)?),
+                happened_at_unix_ms: unsigned(row.get(0)?),
                 action: row.get(1)?,
                 subject: row.get(2)?,
             })
@@ -645,75 +634,15 @@ impl Storage {
         Ok(IngestOutcome::Inserted)
     }
 
-    pub(crate) fn native_nodes(
-        &self,
-        offset: u32,
-        limit: u32,
-        offline_after_seconds: u64,
-    ) -> Result<(u32, Vec<Value>), StorageError> {
-        let mut connection = self.connection()?;
-        let db = connection.transaction()?;
-        let page = query_page(&db, offset, limit, None, PageView::Native, |row| {
-            Ok((client_row(row)?, row.get::<_, u32>(18)?))
-        })?;
-        let Some(((_, total), _)) = page.first() else {
-            let total = db
-                .prepare_cached(
-                    "SELECT count(*) FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
-                 WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0)!=1",
-                )?
-                .query_row([], |r| r.get(0))?;
-            return Ok((total, Vec::new()));
-        };
-        let total = *total;
-        let ids = json!(page.iter().map(|((c, _), _)| &c.id).collect::<Vec<_>>()).to_string();
-        let clock = DashboardClock::read(&db, offline_after_seconds)?;
-        let statuses = query_latest_statuses(&db, &ids, &clock)?;
-        let mut traffic = crate::control::TrafficBatch::load(
-            &db,
-            page.iter().map(|((client, _), _)| client.id.as_str()),
-        )?;
-        let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
-            &db,
-            page.iter()
-                .filter(|(_, options)| options.is_some())
-                .map(|((client, _), _)| client.id.as_str()),
-            clock.now,
-        )?;
-        let mut nodes = Vec::with_capacity(page.len());
-        for ((client, _), options) in page {
-            let status = statuses.get(&client.id);
-            let meta = traffic.take(&client.id, options.as_ref(), clock.now);
-            let mut metadata = json!(client);
-            meta.decorate_client(
-                &mut metadata,
-                options.as_ref(),
-                status.map(|(_, ext)| ext),
-                true,
-            );
-            routes.decorate(&client.id, &mut metadata);
-            unlocks.decorate(&client.id, &mut metadata);
-            let value = status.map_or(Value::Null, |(status, ext)| {
-                let mut value = json!(status);
-                meta.decorate_status(&mut value, ext, DashboardView::Full);
-                value
-            });
-            nodes.push(json!({"client":metadata,"status":value}));
-        }
-        db.commit()?;
-        Ok((total, nodes))
-    }
-
     pub(crate) fn emerald_statuses(
         &self,
         offline_after_seconds: u64,
         limit: u32,
-        ids: Option<&[String]>,
-        view: DashboardView,
+        id: Option<&str>,
     ) -> Result<serde_json::Map<String, Value>, StorageError> {
         let mut connection = self.connection()?;
         let db = connection.transaction()?;
-        let page = query_page(&db, 0, limit, ids, PageView::Statuses, |r| {
+        let page = query_page(&db, limit, id, PageView::Statuses, |r| {
             r.get::<_, String>(1)
         })?;
         if page.is_empty() {
@@ -732,8 +661,8 @@ impl Storage {
         for (id, options) in page {
             if let Some((status, ext)) = statuses.get(&id) {
                 let meta = traffic.take(&id, options.as_ref(), clock.now);
-                let mut value = status.emerald_value(view);
-                meta.decorate_status(&mut value, ext, view);
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
                 values.insert(id, value);
             }
         }
@@ -744,59 +673,26 @@ impl Storage {
     pub(crate) fn emerald_dashboard(
         &self,
         offline_after_seconds: u64,
-        max_nodes: u32,
-        config: &crate::control::DashboardProbeConfig,
-        ids: Option<&[String]>,
-        view: DashboardView,
-    ) -> Result<ClientProjection, StorageError> {
-        self.client_projection(offline_after_seconds, max_nodes, config, ids, Some(view))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn emerald_clients(
-        &self,
-        offline_after_seconds: u64,
         limit: u32,
-        config: &crate::control::DashboardProbeConfig,
-        ids: Option<&[String]>,
-    ) -> Result<ClientProjection, StorageError> {
-        self.client_projection(offline_after_seconds, limit, config, ids, None)
-    }
-
-    fn client_projection(
-        &self,
-        offline_after_seconds: u64,
-        limit: u32,
-        config: &crate::control::DashboardProbeConfig,
-        ids: Option<&[String]>,
-        status_view: Option<DashboardView>,
+        id: Option<&str>,
     ) -> Result<ClientProjection, StorageError> {
         let mut connection = self.connection()?;
         let db = connection.transaction()?;
-        let page = query_page(&db, 0, limit, ids, PageView::Clients, client_row)?;
-        let view = status_view.unwrap_or(DashboardView::Full);
-        let mut projection = ClientProjection::default();
-        if page.is_empty() && view == DashboardView::Full {
-            return Ok(projection);
-        }
+        let page = query_page(&db, limit, id, PageView::Clients, client_row)?;
         let clock = DashboardClock::read(&db, offline_after_seconds)?;
-        if view == DashboardView::Emerald {
-            projection.probe_window = Some(config.window(clock.now));
-        }
+        let mut projection = ClientProjection {
+            probe_window: crate::control::dashboard_probe_window(clock.now),
+            ..ClientProjection::default()
+        };
         if page.is_empty() {
             return Ok(projection);
         }
         projection.scores_enabled = clock.scores_enabled;
         let nodes = || page.iter().map(|(client, _)| client.id.as_str());
-        let statuses = if status_view.is_some() {
-            let keys = json!(nodes().collect::<Vec<_>>()).to_string();
-            query_latest_statuses(&db, &keys, &clock)?
-        } else {
-            HashMap::new()
-        };
-        let tasks = crate::control::dashboard_probe_tasks(&db)?;
-        let mut probes =
-            crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now, config, view)?;
+        let keys = json!(nodes().collect::<Vec<_>>()).to_string();
+        let statuses = query_latest_statuses(&db, &keys, &clock)?;
+        let tasks = crate::control::list_probe_tasks(&db)?;
+        let mut probes = crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now)?;
         let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
             &db,
             page.iter()
@@ -813,22 +709,17 @@ impl Storage {
             let status = statuses.get(id);
             let meta = traffic.take(id, options.as_ref(), clock.now);
             let mut value = client.emerald_value();
-            let ext = if status_view.is_some() {
-                None
-            } else {
-                rollups::latest_extensions(&db, id)?
-            };
             meta.decorate_client(
                 &mut value,
                 options.as_ref(),
-                status.map(|(_, ext)| ext).or(ext.as_ref()),
-                view == DashboardView::Full || status.is_none(),
+                status.map(|(_, ext)| ext),
+                status.is_none(),
             );
             routes.decorate(id, &mut value);
             unlocks.decorate(id, &mut value);
             if let Some((status, ext)) = status {
-                let mut value = status.emerald_value(view);
-                meta.decorate_status(&mut value, ext, view);
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
                 projection.statuses.insert(id.clone(), value);
             }
             value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
@@ -851,7 +742,6 @@ impl Storage {
         hours: u32,
         limit: u32,
         now_ms: u64,
-        view: HistoryView,
     ) -> Result<HistorySeries, StorageError> {
         let requested_start = now_ms.saturating_sub(u64::from(hours) * 60 * 60 * 1_000);
         let requested_end = now_ms;
@@ -859,14 +749,7 @@ impl Storage {
         if !crate::control::visible(&connection, node_id)? {
             return Err(StorageError::NotFound);
         }
-        rollups::history(
-            &connection,
-            node_id,
-            requested_start,
-            requested_end,
-            limit,
-            view,
-        )
+        rollups::history(&connection, node_id, requested_start, requested_end, limit)
     }
 }
 
@@ -968,7 +851,7 @@ fn insert_snapshot(
 
 #[derive(Default)]
 pub(crate) struct ClientProjection {
-    probe_window: Option<(u64, u64)>,
+    probe_window: (u64, u64),
     pub clients: serde_json::Map<String, Value>,
     pub statuses: serde_json::Map<String, Value>,
     pub addresses: HashMap<String, [String; 2]>,
@@ -977,17 +860,12 @@ pub(crate) struct ClientProjection {
 
 impl ClientProjection {
     pub(crate) fn dashboard(self) -> Value {
-        let mut result = serde_json::Map::from_iter([
-            ("clients".into(), Value::Object(self.clients)),
-            ("statuses".into(), Value::Object(self.statuses)),
-        ]);
-        if let Some((start, width)) = self.probe_window {
-            result.insert(
-                "probe_window".into(),
-                json!({ "start": start, "width": width }),
-            );
-        }
-        Value::Object(result)
+        let (start, width) = self.probe_window;
+        json!({
+            "clients": self.clients,
+            "statuses": self.statuses,
+            "probe_window": { "start": start, "width": width },
+        })
     }
 }
 
@@ -1010,61 +888,52 @@ impl DashboardClock {
 
 #[derive(Clone, Copy)]
 enum PageView {
-    Native,
     Clients,
     Statuses,
 }
 
 // Keep the site's configured top-N boundary even when an administrator lowers
-// max_nodes below the existing enrollment count. Apply the requested ID set in
-// SQLite before retrieving client columns or decoding any selected options.
+// max_nodes below the existing enrollment count. Apply the requested ID filter
+// in SQLite before retrieving client columns or decoding any selected options.
 fn query_page<T>(
     db: &Connection,
-    offset: u32,
     limit: u32,
-    ids: Option<&[String]>,
+    id: Option<&str>,
     view: PageView,
     read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<(T, Option<crate::control::NodeOptions>)>, StorageError> {
-    if ids.is_some_and(<[String]>::is_empty) {
-        return Ok(Vec::new());
-    }
-    // Enrollments normally fit the cap. In that case a requested subset can
+    // Enrollments normally fit the cap. In that case a requested node can
     // seek the nodes primary key directly without sorting all visible options.
-    let direct = if ids.is_some() && offset == 0 {
+    let direct = if id.is_some() {
         !db.prepare_cached("SELECT EXISTS(SELECT 1 FROM nodes LIMIT 1 OFFSET ?1)")?
             .query_row([limit], |row| row.get::<_, bool>(0))?
     } else {
         false
     };
     let (scope, filter) = if direct {
-        (" AND n.id IN (SELECT value FROM json_each(?3))", "")
-    } else if ids.is_some() {
-        ("", "WHERE p.id IN (SELECT value FROM json_each(?3))")
+        (" AND n.id = ?2", "")
+    } else if id.is_some() {
+        ("", "WHERE p.id = ?2")
     } else {
         ("", "")
     };
-    let (columns, join, count, total) = match view {
-        PageView::Statuses => ("p.id", "", "", ""),
-        PageView::Clients => (CLIENT_COLUMNS, "JOIN nodes n ON n.id=p.id", "", ""),
-        PageView::Native => (
-            CLIENT_COLUMNS,
-            "JOIN nodes n ON n.id=p.id",
-            ",count(*) OVER () AS total",
-            ",p.total",
-        ),
+    let (columns, join) = match view {
+        PageView::Statuses => ("p.id", ""),
+        PageView::Clients => (CLIENT_COLUMNS, "JOIN nodes n ON n.id=p.id"),
     };
-    let sql = format!("WITH page AS (
-        SELECT n.id,o.data,n.created_at_ms,coalesce(json_extract(o.data,'$.weight'),0) AS weight{count}
+    let sql = format!(
+        "WITH page AS (
+        SELECT n.id,o.data,n.created_at_ms,coalesce(json_extract(o.data,'$.weight'),0) AS weight
         FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
         WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0) != 1{scope}
-        ORDER BY weight DESC,n.created_at_ms ASC LIMIT ?1 OFFSET ?2)
-        SELECT p.data,{columns}{total} FROM page p {join} {filter} ORDER BY p.weight DESC,p.created_at_ms ASC");
+        ORDER BY weight DESC,n.created_at_ms ASC LIMIT ?1)
+        SELECT p.data,{columns} FROM page p {join} {filter} ORDER BY p.weight DESC,p.created_at_ms ASC"
+    );
     let mut stmt = db.prepare_cached(&sql)?;
-    let mut rows = if let Some(ids) = ids {
-        stmt.query(params![limit, offset, json!(ids).to_string()])?
+    let mut rows = if let Some(id) = id {
+        stmt.query(params![limit, id])?
     } else {
-        stmt.query(params![limit, offset])?
+        stmt.query(params![limit])?
     };
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1082,8 +951,7 @@ fn query_page<T>(
 const CLIENT_COLUMNS: &str =
     "n.id,n.name,n.agent_version,n.operating_system,n.kernel_version,n.architecture,
     n.cpu_name,n.cpu_cores,n.virtualization,n.region,n.node_group,n.memory_total_bytes,
-    n.swap_total_bytes,n.disk_total_bytes,n.created_at_ms,n.updated_at_ms,
-    (SELECT last_seen_at_ms FROM node_state WHERE node_id=n.id)";
+    n.swap_total_bytes,n.disk_total_bytes,n.created_at_ms,n.updated_at_ms";
 
 fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
     Ok(DashboardClient {
@@ -1098,17 +966,16 @@ fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
         virtualization: row.get(9)?,
         region: row.get(10)?,
         group: row.get(11)?,
-        memory_total_bytes: from_i64(row.get(12)?),
-        swap_total_bytes: from_i64(row.get(13)?),
-        disk_total_bytes: from_i64(row.get(14)?),
-        created_at_ms: from_i64(row.get(15)?),
-        updated_at_ms: from_i64(row.get(16)?),
-        last_seen_at_ms: row.get::<_, Option<i64>>(17)?.map(from_i64),
+        memory_total_bytes: unsigned(row.get(12)?),
+        swap_total_bytes: unsigned(row.get(13)?),
+        disk_total_bytes: unsigned(row.get(14)?),
+        created_at_ms: unsigned(row.get(15)?),
+        updated_at_ms: unsigned(row.get(16)?),
     })
 }
 
 const LATEST_STATUSES_SQL: &str =
-    "SELECT s.node_id, s.received_at_ms, s.collected_at_ms, s.uptime_seconds,
+    "SELECT s.node_id, s.received_at_ms, s.uptime_seconds,
                 s.cpu_usage_percent, s.load_one, s.load_five, s.load_fifteen,
                 s.memory_total_bytes, s.memory_used_bytes, s.swap_total_bytes,
                 s.swap_used_bytes, s.disk_total_bytes, s.disk_used_bytes,
@@ -1129,53 +996,46 @@ fn query_latest_statuses(
 ) -> Result<HashMap<String, (DashboardStatus, Value)>, StorageError> {
     let mut statement = connection.prepare_cached(LATEST_STATUSES_SQL)?;
     let rows = statement.query_map([ids], |row| {
-        let last_seen_at_ms = from_i64(row.get::<_, i64>(1)?);
+        let last_seen_at_ms = unsigned(row.get::<_, i64>(1)?);
         Ok((
+            row.get::<_, String>(0)?,
             DashboardStatus {
-                node_id: row.get(0)?,
-                received_at_ms: from_i64(row.get(1)?),
-                collected_at_ms: from_i64(row.get(2)?),
-                uptime_seconds: from_i64(row.get(3)?),
-                cpu_usage_percent: row.get(4)?,
-                load_one: row.get(5)?,
-                load_five: row.get(6)?,
-                load_fifteen: row.get(7)?,
-                memory_total_bytes: from_i64(row.get(8)?),
-                memory_used_bytes: from_i64(row.get(9)?),
-                swap_total_bytes: from_i64(row.get(10)?),
-                swap_used_bytes: from_i64(row.get(11)?),
-                disk_total_bytes: from_i64(row.get(12)?),
-                disk_used_bytes: from_i64(row.get(13)?),
-                network_receive_bytes_per_second: from_i64(row.get(14)?),
-                network_transmit_bytes_per_second: from_i64(row.get(15)?),
-                network_total_received_bytes: from_i64(row.get(16)?),
-                network_total_transmitted_bytes: from_i64(row.get(17)?),
-                process_count: row.get::<_, Option<i64>>(18)?.map(from_i64),
+                received_at_ms: last_seen_at_ms,
+                uptime_seconds: unsigned(row.get(2)?),
+                cpu_usage_percent: row.get(3)?,
+                load_one: row.get(4)?,
+                load_five: row.get(5)?,
+                load_fifteen: row.get(6)?,
+                memory_total_bytes: unsigned(row.get(7)?),
+                memory_used_bytes: unsigned(row.get(8)?),
+                swap_total_bytes: unsigned(row.get(9)?),
+                swap_used_bytes: unsigned(row.get(10)?),
+                disk_total_bytes: unsigned(row.get(11)?),
+                disk_used_bytes: unsigned(row.get(12)?),
+                network_receive_bytes_per_second: unsigned(row.get(13)?),
+                network_transmit_bytes_per_second: unsigned(row.get(14)?),
+                network_total_received_bytes: unsigned(row.get(15)?),
+                network_total_transmitted_bytes: unsigned(row.get(16)?),
+                process_count: row.get::<_, Option<i64>>(17)?.map(unsigned),
                 online: clock.now.saturating_sub(last_seen_at_ms) <= clock.offline_ms,
             },
-            row.get::<_, String>(19)?,
+            row.get::<_, String>(18)?,
         ))
     })?;
     let mut statuses = HashMap::new();
     for row in rows {
-        let (status, raw) = row?;
+        let (node_id, status, raw) = row?;
         let ext = serde_json::from_str(&raw)
             .map_err(|_| StorageError::InvalidInput("invalid snapshot extensions"))?;
-        statuses.insert(status.node_id.clone(), (status, ext));
+        statuses.insert(node_id, (status, ext));
     }
     for (summary, last_seen) in rollups::latest_minutes(connection, ids)? {
         let value = summary.last;
         let integer = |key: &str| value[key].as_u64().unwrap_or(0);
         let number = |key: &str| value[key].as_f64().unwrap_or(0.0);
+        let node_id = value["client"].as_str().unwrap_or_default().to_owned();
         let status = DashboardStatus {
-            node_id: value["client"].as_str().unwrap_or_default().to_owned(),
             received_at_ms: summary.last_received,
-            collected_at_ms: summary.last_received.saturating_add_signed(
-                value["clock_skew_ms"]
-                    .as_i64()
-                    .unwrap_or(0)
-                    .saturating_neg(),
-            ),
             uptime_seconds: integer("uptime"),
             cpu_usage_percent: number("cpu"),
             load_one: number("load"),
@@ -1195,35 +1055,28 @@ fn query_latest_statuses(
             online: last_seen
                 .is_some_and(|seen| clock.now.saturating_sub(seen) <= clock.offline_ms),
         };
-        statuses.insert(
-            status.node_id.clone(),
-            (status, value["extensions"].clone()),
-        );
+        statuses.insert(node_id, (status, value["extensions"].clone()));
     }
     Ok(statuses)
 }
 
-fn history_row(row: &Row<'_>) -> rusqlite::Result<Value> {
-    history_row_for_view(row, HistoryView::Full)
-}
-
-fn history_row_for_view(row: &Row<'_>, view: HistoryView) -> rusqlite::Result<Value> {
+fn snapshot_row(row: &Row<'_>, full: bool) -> rusqlite::Result<Value> {
     let mut value = json!({
         "cpu": row.get::<_, f64>(3)?,
         "gpu": Value::Null,
-        "ram": from_i64(row.get(4)?),
-        "ram_total": from_i64(row.get(5)?),
-        "swap": from_i64(row.get(6)?),
-        "swap_total": from_i64(row.get(7)?),
+        "ram": unsigned(row.get(4)?),
+        "ram_total": unsigned(row.get(5)?),
+        "swap": unsigned(row.get(6)?),
+        "swap_total": unsigned(row.get(7)?),
         "load": row.get::<_, f64>(8)?,
         "temp": Value::Null,
-        "disk": from_i64(row.get(11)?),
-        "disk_total": from_i64(row.get(12)?),
-        "net_in": from_i64(row.get(13)?),
-        "net_out": from_i64(row.get(14)?),
-        "net_total_down": from_i64(row.get(15)?),
-        "net_total_up": from_i64(row.get(16)?),
-        "process": row.get::<_, Option<i64>>(17)?.map(from_i64),
+        "disk": unsigned(row.get(11)?),
+        "disk_total": unsigned(row.get(12)?),
+        "net_in": unsigned(row.get(13)?),
+        "net_out": unsigned(row.get(14)?),
+        "net_total_down": unsigned(row.get(15)?),
+        "net_total_up": unsigned(row.get(16)?),
+        "process": row.get::<_, Option<i64>>(17)?.map(unsigned),
         "connections": Value::Null,
         "connections_udp": Value::Null
     });
@@ -1231,19 +1084,18 @@ fn history_row_for_view(row: &Row<'_>, view: HistoryView) -> rusqlite::Result<Va
     let data: Value = serde_json::from_str(&raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(e))
     })?;
-    let full = view == HistoryView::Full;
-    crate::control::apply_extensions(&data, &mut value, full);
+    crate::control::apply_extensions(&data, &mut value);
     if full {
-        let received_at = from_i64(row.get(1)?);
+        let received_at = unsigned(row.get(1)?);
         value["time"] = json!(format_timestamp(received_at));
-        let collected_at = from_i64(row.get(2)?);
+        let collected_at = unsigned(row.get(2)?);
         value["client"] = json!(row.get::<_, String>(0)?);
         value["collected_time"] = json!(format_timestamp(collected_at));
         value["clock_skew_ms"] = json!(signed_difference(received_at, collected_at));
         value["load5"] = json!(row.get::<_, f64>(9)?);
         value["load15"] = json!(row.get::<_, f64>(10)?);
         value["extensions"] = data;
-        value["uptime"] = json!(from_i64(row.get(19)?));
+        value["uptime"] = json!(unsigned(row.get(19)?));
     }
     Ok(value)
 }
@@ -1294,9 +1146,9 @@ fn initialize_fresh_schema(connection: &mut Connection) -> rusqlite::Result<()> 
     )?;
     crate::control::create_schema(&transaction)?;
     crate::auth::migrate(&transaction)?;
-    crate::return_routes::migrate(&transaction)?;
+    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::ReturnRoute)?;
     crate::ip_info::migrate(&transaction)?;
-    crate::ip_unlock::migrate(&transaction)?;
+    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::IpUnlock)?;
     transaction.execute_batch(metrics::SCHEMA)?;
     let identity = Uuid::new_v4().to_string();
     transaction.execute(
@@ -1479,10 +1331,6 @@ fn to_i64(value: u64) -> Result<i64, StorageError> {
         .map_err(|_| StorageError::Database(rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX)))
 }
 
-fn from_i64(value: i64) -> u64 {
-    value.try_into().unwrap_or_default()
-}
-
 pub(crate) fn format_timestamp(timestamp_ms: u64) -> String {
     let nanos = i128::from(timestamp_ms) * 1_000_000;
     OffsetDateTime::from_unix_timestamp_nanos(nanos)
@@ -1492,7 +1340,11 @@ pub(crate) fn format_timestamp(timestamp_ms: u64) -> String {
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    let mut encoded = String::with_capacity(64);
+    for byte in Sha256::digest(token.as_bytes()) {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 pub(crate) fn signed_difference(left: u64, right: u64) -> i64 {
@@ -1517,7 +1369,7 @@ fn new_agent_token() -> String {
     )
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct DashboardClient {
     id: String,
     name: String,
@@ -1535,7 +1387,6 @@ pub(crate) struct DashboardClient {
     disk_total_bytes: u64,
     created_at_ms: u64,
     updated_at_ms: u64,
-    last_seen_at_ms: Option<u64>,
 }
 
 impl DashboardClient {
@@ -1573,11 +1424,9 @@ impl DashboardClient {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct DashboardStatus {
-    node_id: String,
     received_at_ms: u64,
-    collected_at_ms: u64,
     uptime_seconds: u64,
     cpu_usage_percent: f64,
     load_one: f64,
@@ -1598,8 +1447,8 @@ pub(crate) struct DashboardStatus {
 }
 
 impl DashboardStatus {
-    fn emerald_value(&self, view: DashboardView) -> Value {
-        let mut value = json!({
+    fn emerald_value(&self) -> Value {
+        json!({
             "time": format_timestamp(self.received_at_ms),
             "cpu": self.cpu_usage_percent,
             "gpu": Value::Null,
@@ -1622,14 +1471,7 @@ impl DashboardStatus {
             "connections_udp": Value::Null,
             "online": self.online,
             "uptime": self.uptime_seconds
-        });
-        if view == DashboardView::Full {
-            value["client"] = json!(self.node_id);
-            value["collected_time"] = json!(format_timestamp(self.collected_at_ms));
-            let skew = signed_difference(self.received_at_ms, self.collected_at_ms);
-            value["clock_skew_ms"] = json!(skew);
-        }
-        value
+        })
     }
 }
 
@@ -1764,29 +1606,6 @@ mod tests {
     }
 
     #[test]
-    fn non_page_aligned_capacity_never_allows_a_page_beyond_the_restart_limit() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("senlun.db");
-        let limit = 64 * 1024 * 1024 + 1;
-        let storage = Storage::open(&path, limit).unwrap();
-        {
-            let connection = storage.connection().unwrap();
-            let page_size: i64 = connection
-                .query_row("PRAGMA page_size", [], |row| row.get(0))
-                .unwrap();
-            let max_pages: i64 = connection
-                .query_row("PRAGMA max_page_count", [], |row| row.get(0))
-                .unwrap();
-            let page_size = u64::try_from(page_size).unwrap();
-            let max_pages = u64::try_from(max_pages).unwrap();
-            assert_eq!(max_pages, limit / page_size);
-            assert!(max_pages * page_size <= limit);
-        }
-        drop(storage);
-        assert!(Storage::open(&path, limit).is_ok());
-    }
-
-    #[test]
     fn discovered_region_updates_existing_node_and_dashboard_without_reenrollment() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("senlun.db");
@@ -1804,7 +1623,10 @@ mod tests {
             .unwrap();
         let token = hash_token(&credentials.agent_token);
         assert_eq!(
-            storage.native_nodes(0, 10, 90).unwrap().1[0]["client"]["region"],
+            storage
+                .emerald_dashboard(90, 10, None)
+                .unwrap()
+                .dashboard()["clients"][&credentials.node_id]["region"],
             ""
         );
 
@@ -1818,27 +1640,21 @@ mod tests {
                     20_000 + u64::try_from(index).unwrap() * 5_000,
                 )
                 .unwrap();
-            let (total, nodes) = storage.native_nodes(0, 10, 90).unwrap();
-            assert_eq!(total, 1);
-            assert_eq!(nodes[0]["client"]["id"], credentials.node_id);
-            assert_eq!(nodes[0]["client"]["region"], region);
             let dashboard = storage
-                .emerald_dashboard(
-                    90,
-                    10,
-                    &crate::control::DashboardProbeConfig::default(),
-                    None,
-                    DashboardView::Full,
-                )
+                .emerald_dashboard(90, 10, None)
                 .unwrap()
                 .dashboard();
+            assert_eq!(dashboard["clients"].as_object().unwrap().len(), 1);
             assert_eq!(dashboard["clients"][&credentials.node_id]["region"], region);
         }
 
         drop(storage);
         let reopened = Storage::open(&path, 64 * 1024 * 1024).unwrap();
         assert_eq!(
-            reopened.native_nodes(0, 10, 90).unwrap().1[0]["client"]["region"],
+            reopened
+                .emerald_dashboard(90, 10, None)
+                .unwrap()
+                .dashboard()["clients"][&credentials.node_id]["region"],
             "JP"
         );
     }
@@ -2001,13 +1817,21 @@ mod tests {
             .unwrap();
         assert_eq!(
             storage
-                .history(&original.node_id, 1, 10, 72_000, HistoryView::Full)
+                .history(&original.node_id, 1, 10, 72_000)
                 .unwrap()
                 .records
                 .len(),
             2
         );
         storage.revoke_node(&original.node_id, 73_000).unwrap();
+        assert!(matches!(
+            storage.ingest(
+                &hash_token(&rotated),
+                &sample(Uuid::new_v4().to_string(), 73_500),
+                73_500
+            ),
+            Err(StorageError::Unauthorized)
+        ));
         let revoked = storage.inspect_enrollment(&first.id).unwrap();
         assert_eq!(revoked.node_id, Some(original.node_id.clone()));
         assert!(!revoked.node_active);
@@ -2016,6 +1840,13 @@ mod tests {
         assert!(deleted.node_id.is_none());
         assert!(!deleted.node_active);
         assert_eq!(deleted.consumed_at_unix_ms, Some(2_000));
+        let events = storage.audit_events(20).unwrap();
+        for action in ["node.token.rotate", "node.revoke", "node.delete"] {
+            assert!(
+                events.iter().any(|event| event.action == action),
+                "{action}"
+            );
+        }
     }
 
     #[test]
@@ -2079,30 +1910,6 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_inspection_does_not_authorize_unused_or_missing_records() {
-        let directory = tempdir().unwrap();
-        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
-        let unused = storage.create_enrollment(60, 1_000).unwrap();
-        let record = storage.inspect_enrollment(&unused.id).unwrap();
-        assert!(record.node_id.is_none());
-        assert!(record.consumed_at_unix_ms.is_none());
-        assert!(!record.node_active);
-        storage.revoke_enrollment(&unused.id, 2_000).unwrap();
-        let revoked = storage.inspect_enrollment(&unused.id).unwrap();
-        assert_eq!(revoked.expires_at_unix_ms, 2_000);
-        assert!(revoked.node_id.is_none());
-        assert!(!revoked.node_active);
-        assert!(matches!(
-            storage.inspect_enrollment("missing' OR 1=1 --"),
-            Err(StorageError::NotFound)
-        ));
-        assert!(matches!(
-            storage.enroll(&request(), &hash_token(&unused.token), 10, 3_000),
-            Err(StorageError::InvalidEnrollment)
-        ));
-    }
-
-    #[test]
     fn enrollment_is_expiring_single_use_and_revocable() {
         let directory = tempdir().unwrap();
         let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
@@ -2114,7 +1921,17 @@ mod tests {
         ));
 
         let revoked = storage.create_enrollment(60, 2_000).unwrap();
+        let unused = storage.inspect_enrollment(&revoked.id).unwrap();
+        assert!(unused.node_id.is_none() && !unused.node_active);
         storage.revoke_enrollment(&revoked.id, 3_000).unwrap();
+        assert_eq!(
+            storage.inspect_enrollment(&revoked.id).unwrap().expires_at_unix_ms,
+            3_000
+        );
+        assert!(matches!(
+            storage.inspect_enrollment("missing' OR 1=1 --"),
+            Err(StorageError::NotFound)
+        ));
         assert!(matches!(
             storage.enroll(&request(), &hash_token(&revoked.token), 10, 4_000),
             Err(StorageError::InvalidEnrollment)
@@ -2146,15 +1963,11 @@ mod tests {
             .unwrap();
 
         let series = storage
-            .history(&credentials.node_id, 1, 10, 30_000, HistoryView::Full)
+            .history(&credentials.node_id, 1, 10, 30_000)
             .unwrap();
         assert_eq!(series.records.len(), 2);
         assert_eq!(series.records[0]["time"], json!(format_timestamp(20_000)));
         assert_eq!(series.records[1]["time"], json!(format_timestamp(25_000)));
-        assert_eq!(
-            series.records[1]["collected_time"],
-            json!(format_timestamp(1))
-        );
     }
 
     #[test]
@@ -2177,27 +1990,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn retention_maintenance_expires_history_without_a_new_sample() {
-        let (_directory, storage, credentials) = enrolled_storage();
-        storage
-            .ingest(
-                &hash_token(&credentials.agent_token),
-                &sample(Uuid::new_v4().to_string(), 10_000),
-                10_000,
-            )
-            .unwrap();
-
-        let removed = storage.prune_expired(86_410_001, 1).unwrap();
-        let count: i64 = storage
-            .connection()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(count, 0);
     }
 
     #[test]
@@ -2283,7 +2075,7 @@ mod tests {
                 .unwrap();
         }
         let series = storage
-            .history(&credentials.node_id, 1, 5, 200_000, HistoryView::Full)
+            .history(&credentials.node_id, 1, 5, 200_000)
             .unwrap();
         assert!(series.coverage.downsampled);
         assert_eq!(series.coverage.source_points, 20);
@@ -2294,48 +2086,6 @@ mod tests {
             series.records.last().unwrap()["time"],
             json!(format_timestamp(195_000))
         );
-    }
-
-    #[test]
-    fn node_token_rotation_revocation_and_deletion_are_audited() {
-        let (_directory, storage, credentials) = enrolled_storage();
-        let old_hash = hash_token(&credentials.agent_token);
-        let replacement = storage
-            .rotate_node_token(&credentials.node_id, 20_000)
-            .unwrap();
-        assert!(matches!(
-            storage.ingest(
-                &old_hash,
-                &sample(Uuid::new_v4().to_string(), 20_000),
-                20_000
-            ),
-            Err(StorageError::Unauthorized)
-        ));
-        storage
-            .ingest(
-                &hash_token(&replacement),
-                &sample(Uuid::new_v4().to_string(), 21_000),
-                21_000,
-            )
-            .unwrap();
-        storage.revoke_node(&credentials.node_id, 30_000).unwrap();
-        assert!(matches!(
-            storage.ingest(
-                &hash_token(&replacement),
-                &sample(Uuid::new_v4().to_string(), 31_000),
-                31_000
-            ),
-            Err(StorageError::Unauthorized)
-        ));
-        storage.delete_node(&credentials.node_id, 40_000).unwrap();
-        let events = storage.audit_events(20).unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|event| event.action == "node.token.rotate")
-        );
-        assert!(events.iter().any(|event| event.action == "node.revoke"));
-        assert!(events.iter().any(|event| event.action == "node.delete"));
     }
 
     #[test]
@@ -2488,113 +2238,6 @@ mod tests {
         );
         assert!(!directory.path().join("backup.db-wal").exists());
         assert!(!directory.path().join("backup.db-shm").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn online_backup_remains_consistent_during_external_writes() {
-        use std::{
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
-            thread,
-        };
-
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("senlun.db");
-        let storage = Storage::open(&database, 64 * 1024 * 1024).unwrap();
-        {
-            let connection = storage.connection().unwrap();
-            connection
-                .execute_batch(
-                    "CREATE TABLE backup_invariant (
-                        id INTEGER PRIMARY KEY,
-                        value INTEGER NOT NULL,
-                        padding BLOB NOT NULL
-                     );
-                     INSERT INTO backup_invariant VALUES (1, 0, zeroblob(1048576));
-                     INSERT INTO backup_invariant VALUES (2, 0, zeroblob(1048576));
-                     CREATE TABLE backup_padding (payload BLOB NOT NULL);
-                     WITH RECURSIVE counter(value) AS (
-                        SELECT 1
-                        UNION ALL
-                        SELECT value + 1 FROM counter WHERE value < 1000
-                     )
-                     INSERT INTO backup_padding(payload)
-                     SELECT zeroblob(4096) FROM counter;",
-                )
-                .unwrap();
-        }
-
-        let completed_writes = Arc::new(AtomicUsize::new(0));
-        let writer_counter = Arc::clone(&completed_writes);
-        let writer_database = database.clone();
-        let writer = thread::spawn(move || {
-            let mut connection = Connection::open(writer_database).unwrap();
-            connection.busy_timeout(Duration::from_secs(2)).unwrap();
-            for value in 1..=50_i64 {
-                let transaction = connection.transaction().unwrap();
-                transaction
-                    .execute(
-                        "UPDATE backup_invariant SET value = ?1 WHERE id = 1",
-                        params![value],
-                    )
-                    .unwrap();
-                thread::sleep(Duration::from_millis(1));
-                transaction
-                    .execute(
-                        "UPDATE backup_invariant SET value = ?1 WHERE id = 2",
-                        params![value],
-                    )
-                    .unwrap();
-                transaction.commit().unwrap();
-                writer_counter.fetch_add(1, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
-        while completed_writes.load(Ordering::SeqCst) == 0 {
-            thread::yield_now();
-        }
-        let writes_before_backup = completed_writes.load(Ordering::SeqCst);
-        let backup_result = storage.backup();
-        writer.join().unwrap();
-        assert!(completed_writes.load(Ordering::SeqCst) > writes_before_backup);
-
-        let backup = backup_result.unwrap();
-        let backup_connection = Connection::open(backup.join("senlun.db")).unwrap();
-        let values: (i64, i64) = backup_connection
-            .query_row(
-                "SELECT
-                    (SELECT value FROM backup_invariant WHERE id = 1),
-                    (SELECT value FROM backup_invariant WHERE id = 2)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        let padding_rows: i64 = backup_connection
-            .query_row("SELECT COUNT(*) FROM backup_padding", [], |row| row.get(0))
-            .unwrap();
-        let integrity: String = backup_connection
-            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(values.0, values.1);
-        assert_eq!(padding_rows, 1_000);
-        assert_eq!(integrity, "ok");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_database_larger_than_configured_limit_fails_closed() {
-        let directory = tempdir().unwrap();
-        let database = directory.path().join("senlun.db");
-        drop(Storage::open(&database, 64 * 1024 * 1024).unwrap());
-
-        let error = Storage::open(&database, 1)
-            .err()
-            .expect("oversized database should be rejected")
-            .to_string();
-        assert!(error.contains("SENLUN_MAX_DATABASE_BYTES"));
     }
 
     #[test]

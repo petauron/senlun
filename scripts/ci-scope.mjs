@@ -44,22 +44,21 @@ const RULES = [
   { match: exact('.env.example', '.editorconfig'), jobs: [] },
   { match: prefix('deploy/'), jobs: [] },
   // Release-source tests need the Web toolchain's YAML parser and also assert on
-  // the Agent publication script, Release Please config and both Dockerfiles.
+  // the Agent publication script.
   { match: exact('scripts/release-source.mjs', 'scripts/release-source.test.mjs', 'scripts/publish-agent-draft.sh'), jobs: ['web'] },
-  { match: exact('web/UPSTREAM.md', 'web/THIRD_PARTY_NOTICES.md'), jobs: ['web'] },
+  { match: exact('web/THIRD_PARTY_NOTICES.md'), jobs: ['web'] },
   { match: path => /^web\/LICENSE\./.test(path), jobs: ['web'] },
   { match: prefix('docs/', '.github/ISSUE_TEMPLATE/'), jobs: [] },
-  { match: exact('.github/PULL_REQUEST_TEMPLATE.md'), jobs: [] },
   { match: path => path.endsWith('.md') && !/THIRD_PARTY|NOTICE|LICENSE/i.test(path), jobs: [] },
-  { match: exact('.release-please-manifest.json', 'version.txt', 'crates/senlun-agent/version.txt'), jobs: ['rust'] },
-  { match: exact('release-please-config.json'), jobs: ['rust', 'web'] },
+  { match: exact('.release-please-manifest.json', 'release-please-config.json', 'version.txt', 'crates/senlun-agent/version.txt'), jobs: ['rust'] },
   // Dependency and toolchain changes validate release packaging as well.
   { match: exact('Cargo.toml', 'Cargo.lock'), jobs: ['rust', 'e2e', 'security', 'container', 'source_docker'], crate: 'workspace', e2e: 'desktop' },
   { match: exact('rust-toolchain.toml'), jobs: ['rust', 'e2e', 'security', 'container', 'source_docker'], crate: 'workspace', e2e: 'desktop', stdlibLicenses: true },
   { match: exact('rustfmt.toml'), jobs: ['rust'] },
+  { match: exact('deny.toml', 'about.toml', 'about.hbs'), jobs: ['security'] },
   // check-release-please.mjs also asserts the bundle keeps version-free attributions.
-  { match: exact('deny.toml', 'about.toml', 'about.hbs', 'RUST_THIRD_PARTY_LICENSES.html'), jobs: ['security', 'rust'] },
-  { match: exact('RUST_STDLIB_LICENSES.html', 'scripts/rust-licenses.mjs'), jobs: ['security', 'rust'], stdlibLicenses: true },
+  { match: exact('RUST_THIRD_PARTY_LICENSES.html'), jobs: ['security', 'rust'] },
+  { match: exact('RUST_STDLIB_LICENSES.html', 'scripts/rust-licenses.mjs'), jobs: ['security'], stdlibLicenses: true },
   { match: exact('crates/senlun-agent/dependencies.sha256', 'scripts/check-release-please.mjs', 'scripts/agent-dependencies.mjs'), jobs: ['rust'] },
   { match: path => /^crates\/senlun-(agent|protocol|service)\/Cargo\.toml$/.test(path), jobs: ['rust', 'e2e', 'security', 'container', 'source_docker'], crate: 'path', e2e: 'desktop' },
   // Allowlist only standalone Agent collectors and CLI tests that are never
@@ -79,13 +78,12 @@ const RULES = [
   { match: prefix('crates/senlun-service/'), jobs: ['rust', 'e2e'], crate: 'senlun-service', e2e: 'desktop' },
   { match: prefix('crates/senlun-protocol/'), jobs: ['rust', 'e2e'], crate: 'workspace', e2e: 'desktop' },
   { match: exact('web/package.json', 'web/package-lock.json'), jobs: ['web', 'e2e', 'security', 'source_docker', 'rust'], e2e: 'both' },
-  { match: prefix('web/e2e/'), jobs: ['web', 'e2e'], e2e: 'both' },
   { match: prefix('web/'), jobs: ['web', 'e2e'], e2e: 'both' },
-  { match: exact('scripts/build-linux-release.sh', 'scripts/build-linux-service.sh', 'scripts/verify-linux-service.sh', 'scripts/Dockerfile.native-builder'), jobs: ['container', 'rust'] },
-  { match: exact('Dockerfile.release'), jobs: ['container', 'web'] },
+  // Agent build inputs are hashed into crates/senlun-agent/dependencies.sha256.
+  { match: exact('scripts/build-linux-release.sh', 'scripts/Dockerfile.native-builder'), jobs: ['container', 'rust'] },
+  { match: exact('scripts/build-linux-service.sh', 'scripts/verify-linux-service.sh', 'Dockerfile.release'), jobs: ['container'] },
   { match: exact('LICENSE', 'NOTICE'), jobs: ['container', 'source_docker'] },
-  { match: exact('Dockerfile'), jobs: ['source_docker', 'web'] },
-  { match: exact('.dockerignore'), jobs: ['source_docker'] },
+  { match: exact('Dockerfile', '.dockerignore'), jobs: ['source_docker'] },
 ];
 
 function crateOf(path) {

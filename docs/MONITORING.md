@@ -1,6 +1,5 @@
 # Monitoring administration
 
-This document describes Alpha.3 and later, not the older Alpha.2 image.
 Complete [administrator setup](AUTH.md) before using `/admin`. The administration
 area reuses the existing Emerald components and visual tokens.
 
@@ -226,13 +225,9 @@ TcpQuality target-list retrieval and public hop-IP ASN lookups (Team Cymru).
 This is monitoring evidence from an authenticated node, not a cryptographic
 attestation. No raw trace, SSH credential or subscription belongs in an issue.
 
-Service control schema v8 adds only bounded collector/check state with a paired
-consistent pre-migration backup and forward-only transaction; existing node
-identities/options, reports, traffic and probe configuration remain untouched.
 Older Agents continue their unchanged monitoring transport; they do not gain
 one-shot collection until updated. The UI identifies an unavailable collector
-rather than pretending a request executed. The removed administrator import API
-and SSH collection utility have no alias or runtime fallback.
+rather than pretending a request executed.
 
 Net.Coffee uses the existing administrator-enabled IP information setting and
 fixed provider HTTP lane. A normal page refresh reads the bounded address cache
@@ -243,11 +238,7 @@ or query the registered address when missing or expired. Its original
 a computed purity percentage or an availability guarantee. IPv4/IPv6 each retain
 source and timestamp. Successful normalized results are committed to the control
 SQLite database before being returned and restored on Service startup, including
-the original collection time. Control schema v9 adds this cache using the existing
-paired pre-migration backup and a forward-only transaction; metrics remain v2.
-An older Service requires its matched pre-migration database pair for rollback.
-An initial upgrade cannot recover entries held only in an older process's memory;
-its next successful query starts durable caching.
+the original collection time.
 
 The shared IP information cache retains at most 256 records, each no larger than
 16 KiB, with deterministic oldest-first eviction in memory and SQLite. Only

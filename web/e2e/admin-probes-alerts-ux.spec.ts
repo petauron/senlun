@@ -35,7 +35,8 @@ const EMPTY_PROBE_HISTORY = {
   range_end_unix_ms: 0,
 }
 
-test('probes management highlights active edits, syncs dynamic #312 scope after 502, locks confirmed top refresh, and preserves dirty drafts on read-only delete resync', async ({ page }) => {
+test('probes management highlights active edits, syncs dynamic #312 scope after 502, locks confirmed top refresh, and preserves dirty drafts on read-only delete resync', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -311,7 +312,8 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 retries, guard unconfirmed new scopes, and avoid duplicate-name channel false positives', async ({ page }) => {
+test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 retries, guard unconfirmed new scopes, and avoid duplicate-name channel false positives', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -598,7 +600,8 @@ test('new probe, channel, and rule drafts reuse stable client UUIDs across 502 r
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('alerts management isolates channel and rule drafts, shows in-app-only zero-delivery summaries, preserves dirty drafts on delete resync, and bypasses guards on 401', async ({ page }) => {
+test('alerts management isolates channel and rule drafts, shows in-app-only zero-delivery summaries, preserves dirty drafts on delete resync, and bypasses guards on 401', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()

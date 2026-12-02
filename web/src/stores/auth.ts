@@ -3,7 +3,6 @@ import { computed, ref } from 'vue'
 import { clearAdminUncertainLocks } from '@/utils/adminUncertain'
 import { ApiError, getSharedApi, setCsrfToken } from '@/utils/api'
 import { invalidateSessionRequests } from '@/utils/session'
-import { useAppStore } from './app'
 import { useNodesStore } from './nodes'
 
 export interface AuthStatus {
@@ -27,7 +26,6 @@ export const useAuthStore = defineStore('auth', () => {
   function accept(value: AuthStatus): AuthStatus {
     status.value = value
     setCsrfToken(value.csrf_token)
-    useAppStore().updateLoginState(value.logged_in)
     return value
   }
 
@@ -63,7 +61,6 @@ export const useAuthStore = defineStore('auth', () => {
     clearAdminUncertainLocks()
     status.value = null
     setCsrfToken('')
-    useAppStore().updateLoginState(false)
     useNodesStore().clearNodes()
     epoch.value += 1
   }

@@ -1748,14 +1748,6 @@ mod tests {
         assert!(result.latency_ms.is_none());
     }
 
-    #[test]
-    fn tcp_high_latency_retries_match_komari_thresholds() {
-        assert_eq!(tcp_retry_candidate(1001.0, 1001.0), Ok(None));
-        assert_eq!(tcp_retry_candidate(1001.0, 1000.0), Ok(Some(1000.0)));
-        assert_eq!(tcp_retry_candidate(1800.0, 1000.0), Ok(Some(1000.0)));
-        assert_eq!(tcp_retry_candidate(1801.0, 1000.0), Err("probe_failed"));
-    }
-
     #[tokio::test]
     async fn tcp_attempt_timeout_bounds_dns_and_connect_together() {
         let mut connect_called = false;

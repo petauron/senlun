@@ -173,19 +173,13 @@ Checksums and SBOM generation remain mandatory. CI exercises
 draft rejection, immutable identity, provenance and workflow safeguards without
 GitHub writes or publication.
 
-
-Local workflow edits alone do not activate releases. Push/review the changes,
-then verify the first version PR CI and release run before calling the migration
-complete. No local builds or tests are implied by this configuration change.
-
 Ordinary CI keeps no downloadable artifacts. Release archives and SBOMs are
 staged directly in the GitHub draft release, which downstream jobs read using
 GITHUB_TOKEN; there is no duplicate Actions artifact copy. Docker build record
 upload is disabled. Dependency/build caches remain available for CI speed.
-Manual maintenance workflows follow the same no-artifact policy. The redundant
-source-patch download workflow has been removed; ordinary CI retains its format,
-generated-icon and frontend checks. Coverage reports are the only permitted
-downloadable CI artifact, and require explicit approval and short retention.
+Manual maintenance workflows follow the same no-artifact policy. Coverage
+reports are the only permitted downloadable CI artifact, and require explicit
+approval and short retention.
 
 ## CI dependency caches and compilation
 

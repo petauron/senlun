@@ -72,7 +72,7 @@ function createAliasToCodeMap(): Map<string, string> {
       info.code,
       info.en,
       info.zh,
-      ...info.aliases,
+      ...(info.aliases ?? []),
     ]) {
       const key = normalizeCountryName(alias)
       if (!key || aliasToCodeMap.has(key))

@@ -15,7 +15,7 @@ import {
   DETAIL_HISTORY_HOURS,
   DETAIL_RANGE_TAB_PILL,
   DETAIL_RANGE_TAB_TRIGGER,
-  DETAIL_RANGE_TABS_LIST_PLAIN,
+  DETAIL_RANGE_TABS_LIST,
 } from '@/utils/detailTabs'
 import { isIPv6Probe } from '@/utils/nodeHelpers'
 import { probeChartSeries, probeFailureSeries } from '@/utils/probeChart'
@@ -878,7 +878,7 @@ function exportPng(): void {
         <div class="min-w-0 overflow-x-auto" :class="detailInteractions && 'px-0.5 py-0.5'">
           <TabsList
             :class="detailInteractions
-              ? DETAIL_RANGE_TABS_LIST_PLAIN
+              ? DETAIL_RANGE_TABS_LIST
               : 'w-max h-8 bg-background/60 rounded-md'"
             aria-label="探测历史时间范围"
           >
@@ -1003,14 +1003,14 @@ function exportPng(): void {
             </div>
             <template v-if="data.chart.length && selectedTasks.length">
               <div v-if="chartLayout === 'combined'" class="h-88 min-w-0 p-3 md:h-104">
-                <VChart :key="app.resolvedThemeMode" ref="combinedChartRef" :option="combinedOption" autoresize style="height: 100%; width: 100%" :aria-label="mainChartLabel" />
+                <VChart :key="app.isDark ? 'dark' : 'light'" ref="combinedChartRef" :option="combinedOption" autoresize style="height: 100%; width: 100%" :aria-label="mainChartLabel" />
               </div>
               <template v-else>
                 <div v-if="showDelay" class="h-72 min-w-0 p-3 md:h-80">
-                  <VChart :key="app.resolvedThemeMode" ref="latencyChartRef" :option="latencyOption" autoresize style="height: 100%; width: 100%" aria-label="独立延迟曲线，纵轴为毫秒，长时间缺报为断点" />
+                  <VChart :key="app.isDark ? 'dark' : 'light'" ref="latencyChartRef" :option="latencyOption" autoresize style="height: 100%; width: 100%" aria-label="独立延迟曲线，纵轴为毫秒，长时间缺报为断点" />
                 </div>
                 <div v-if="showFailures" class="h-72 min-w-0 p-3 md:h-80">
-                  <VChart :key="app.resolvedThemeMode" ref="failureChartRef" :option="failureOption" autoresize style="height: 100%; width: 100%" :aria-label="`独立${chartFailureLabel}曲线，纵轴为百分比，长时间缺报为断点`" />
+                  <VChart :key="app.isDark ? 'dark' : 'light'" ref="failureChartRef" :option="failureOption" autoresize style="height: 100%; width: 100%" :aria-label="`独立${chartFailureLabel}曲线，纵轴为百分比，长时间缺报为断点`" />
                 </div>
               </template>
             </template>

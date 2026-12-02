@@ -21,7 +21,6 @@ const mocks = vi.hoisted(() => {
     post: vi.fn(),
     setCsrfToken: vi.fn(),
     invalidateSessionRequests: vi.fn(),
-    updateLoginState: vi.fn(),
     clearNodes: vi.fn(),
   }
 })
@@ -34,10 +33,6 @@ vi.mock('@/utils/api', () => ({
 
 vi.mock('@/utils/session', () => ({
   invalidateSessionRequests: mocks.invalidateSessionRequests,
-}))
-
-vi.mock('../app', () => ({
-  useAppStore: () => ({ updateLoginState: mocks.updateLoginState }),
 }))
 
 vi.mock('../nodes', () => ({
@@ -63,7 +58,6 @@ beforeEach(() => {
   mocks.post.mockReset()
   mocks.setCsrfToken.mockReset()
   mocks.invalidateSessionRequests.mockReset()
-  mocks.updateLoginState.mockReset()
   mocks.clearNodes.mockReset()
 })
 
@@ -82,7 +76,6 @@ describe('auth store session lifecycle', () => {
     const pendingRefresh = auth.refresh()
     auth.clear()
     mocks.setCsrfToken.mockClear()
-    mocks.updateLoginState.mockClear()
 
     resolveStatus(statusFixture({ logged_in: true, csrf_token: 'stale-csrf' }))
     const resolved = await pendingRefresh
@@ -91,7 +84,6 @@ describe('auth store session lifecycle', () => {
     expect(auth.loggedIn).toBe(false)
     expect(resolved.logged_in).toBe(false)
     expect(mocks.setCsrfToken).not.toHaveBeenCalled()
-    expect(mocks.updateLoginState).not.toHaveBeenCalled()
   })
 
   it('ignores stale refresh responses that resolve after authenticate()', async () => {
@@ -105,7 +97,6 @@ describe('auth store session lifecycle', () => {
     const pendingRefresh = auth.refresh()
     await auth.authenticate('login', { username: 'admin', password: 'synthetic-password' })
     mocks.setCsrfToken.mockClear()
-    mocks.updateLoginState.mockClear()
 
     resolveStatus(statusFixture({ logged_in: false, username: null, csrf_token: 'old-anon-csrf' }))
     const resolved = await pendingRefresh
@@ -114,7 +105,6 @@ describe('auth store session lifecycle', () => {
     expect(auth.status?.csrf_token).toBe('fresh-csrf')
     expect(resolved.csrf_token).toBe('fresh-csrf')
     expect(mocks.setCsrfToken).not.toHaveBeenCalled()
-    expect(mocks.updateLoginState).not.toHaveBeenCalled()
   })
 
   it('does not let a refresh started during login cancel authenticate() or overwrite the new session', async () => {
@@ -137,7 +127,6 @@ describe('auth store session lifecycle', () => {
     expect(auth.status?.csrf_token).toBe('session-csrf')
 
     mocks.setCsrfToken.mockClear()
-    mocks.updateLoginState.mockClear()
     resolveStatus(statusFixture({ logged_in: false, username: null, csrf_token: 'stale-anon' }))
     const resolved = await midLoginRefresh
 
@@ -145,7 +134,6 @@ describe('auth store session lifecycle', () => {
     expect(auth.status?.csrf_token).toBe('session-csrf')
     expect(resolved.csrf_token).toBe('session-csrf')
     expect(mocks.setCsrfToken).not.toHaveBeenCalled()
-    expect(mocks.updateLoginState).not.toHaveBeenCalled()
   })
 
   it('rejects authenticate() instead of succeeding when clear() invalidates it mid-flight', async () => {

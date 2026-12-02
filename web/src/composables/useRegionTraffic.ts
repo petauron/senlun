@@ -102,7 +102,7 @@ export function useRegionTraffic(nodes: Ref<NodeData[]>, mapName: Ref<string | u
     return regions.value.get(code) ?? { up: 0, down: 0, nodes: [] }
   }
   function formatRate(bytes: number) {
-    const { value, unit } = formatBytesPerSecondSplit(bytes, app.byteDecimals)
+    const { value, unit } = formatBytesPerSecondSplit(bytes)
     return `${value} ${unit}`
   }
 

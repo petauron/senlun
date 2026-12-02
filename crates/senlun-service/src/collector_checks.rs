@@ -1,16 +1,507 @@
-//! Public check state for the two family-specific Agent collectors.
+//! Shared lifecycle and public check state for family-specific Agent collectors.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 
-use rusqlite::Connection;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::HeaderMap,
+    routing::{get, post},
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::{control::unsigned, storage::StorageError};
+use crate::{
+    ApiError, AppState,
+    control::{NodeOptions, integer, unsigned},
+    storage::{Storage, StorageError},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     ReturnRoute,
     IpUnlock,
+}
+
+pub(crate) struct KindConfig {
+    pub kind: Kind,
+    pub route_segment: &'static str,
+    pub options_key: &'static str,
+    pub audit_start: &'static str,
+    pub audit_detected: &'static str,
+    pub audit_finish: &'static str,
+    pub schema_version: u16,
+    pub lease_ms: u64,
+    pub pending_ttl_ms: u64,
+    pub max_running: u32,
+    pub err_unavailable: &'static str,
+    pub err_address: &'static str,
+    pub err_busy: &'static str,
+    pub err_expired: &'static str,
+    pub err_collector: &'static str,
+    pub err_invalid_error: &'static str,
+    pub err_missing_result: &'static str,
+    pub err_mismatch: &'static str,
+    pub err_not_registered: &'static str,
+    pub err_stored_reports: &'static str,
+    pub allowed_errors: &'static [&'static str],
+    pub decorate: fn(&NodeOptions, &mut Value),
+}
+
+pub(crate) struct ClaimFields<'a> {
+    pub schema_version: u16,
+    pub agent_version: &'a str,
+    pub available: bool,
+}
+
+pub(crate) struct TaskFields {
+    pub id: String,
+    pub family: u8,
+    pub address: String,
+    pub expires_at_unix_ms: u64,
+}
+
+pub(crate) struct OutcomeFields<R> {
+    pub id: String,
+    pub report: Option<R>,
+    pub error: Option<String>,
+}
+
+pub(crate) trait CollectorKind: 'static {
+    type Report: Serialize + DeserializeOwned + Send + 'static;
+    type Claim;
+    type Task;
+    type Outcome: DeserializeOwned + Send + 'static;
+
+    const CONFIG: KindConfig;
+
+    fn claim_fields(claim: &Self::Claim) -> ClaimFields<'_>;
+    fn into_task(fields: TaskFields) -> Self::Task;
+    fn into_outcome_fields(outcome: Self::Outcome) -> OutcomeFields<Self::Report>;
+    fn report_family(report: &Self::Report) -> u8;
+    fn report_address(report: &Self::Report) -> &str;
+    fn report_checked_at(report: &Self::Report) -> u64;
+    fn validate_report(report: &Self::Report, now: u64) -> Result<IpAddr, StorageError>;
+}
+
+pub(crate) fn migrate(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    let prefix = kind.prefix();
+    db.execute_batch(&format!(
+        "CREATE TABLE {prefix}_collectors (
+            node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+            agent_version TEXT NOT NULL,
+            available INTEGER NOT NULL CHECK(available IN (0,1))
+        );
+        CREATE TABLE {prefix}_checks (
+            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            family INTEGER NOT NULL CHECK(family IN(4,6)),
+            id TEXT NOT NULL UNIQUE,
+            address TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN('pending','running','succeeded','failed')),
+            error TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL,
+            started_at_ms INTEGER NOT NULL DEFAULT 0,
+            finished_at_ms INTEGER NOT NULL DEFAULT 0,
+            expires_at_ms INTEGER NOT NULL,
+            PRIMARY KEY(node_id,family)
+        );"
+    ))
+}
+
+pub(crate) fn routes<K: CollectorKind>() -> Router<AppState> {
+    let seg = K::CONFIG.route_segment;
+    Router::new()
+        .route(&format!("/api/admin/nodes/{{id}}/{seg}"), get(status::<K>))
+        .route(
+            &format!("/api/admin/nodes/{{id}}/{seg}/check"),
+            post(start::<K>),
+        )
+        .route(&format!("/api/v1/agents/{seg}/result"), post(finish::<K>))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    family: u8,
+}
+
+async fn status<K: CollectorKind>(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let now = crate::current_time()?;
+    Ok(Json(
+        state
+            .database(move |storage| storage.collector_status::<K>(&id, now))
+            .await?,
+    ))
+}
+
+async fn start<K: CollectorKind>(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<StartInput>,
+) -> Result<Json<Value>, ApiError> {
+    let now = crate::current_time()?;
+    let offline = state.offline_after_seconds;
+    Ok(Json(
+        state
+            .database(move |storage| {
+                storage.start_collector_check::<K>(&id, input.family, now, offline)
+            })
+            .await?,
+    ))
+}
+
+async fn finish<K: CollectorKind>(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<K::Outcome>,
+) -> Result<Json<Value>, ApiError> {
+    let token = crate::bearer_token(&headers)?.to_owned();
+    let now = crate::current_time()?;
+    state
+        .database(move |storage| storage.finish_collector_check::<K>(&token, input, now))
+        .await?;
+    Ok(Json(json!({"accepted": true})))
+}
+
+fn address_key(family: u8) -> &'static str {
+    if family == 4 { "ipv4" } else { "ipv6" }
+}
+
+impl Storage {
+    pub(crate) fn collector_status<K: CollectorKind>(
+        &self,
+        node: &str,
+        now: u64,
+    ) -> Result<Value, StorageError> {
+        let cfg = &K::CONFIG;
+        let db = self.connection()?;
+        let mut value = json!({});
+        let raw: String = db
+            .query_row(
+                "SELECT data FROM node_options o JOIN nodes n ON n.id=o.node_id \
+                 WHERE node_id=?1 AND n.disabled_at_ms IS NULL",
+                [node],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound)?;
+        let options: NodeOptions = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
+        (cfg.decorate)(&options, &mut value);
+        cfg.kind
+            .load(&db, &json!([node]).to_string(), now)?
+            .decorate(node, &mut value);
+        Ok(value)
+    }
+
+    pub(crate) fn start_collector_check<K: CollectorKind>(
+        &self,
+        node: &str,
+        family: u8,
+        now: u64,
+        offline: u64,
+    ) -> Result<Value, StorageError> {
+        if !matches!(family, 4 | 6) {
+            return Err(StorageError::InvalidInput("invalid address family"));
+        }
+        let cfg = &K::CONFIG;
+        let prefix = cfg.kind.prefix();
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let offline_after_ms =
+            crate::control::effective_offline_ms(&tx, offline.max(60).saturating_mul(1_000))?;
+        let ready: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {prefix}_collectors c \
+                 JOIN nodes n ON n.id=c.node_id \
+                 JOIN metrics.node_state s ON s.node_id=n.id \
+                 WHERE n.id=?1 AND n.disabled_at_ms IS NULL AND c.available=1 \
+                 AND c.agent_version=n.agent_version AND s.last_seen_at_ms>=?2)"
+            ),
+            params![node, integer(now.saturating_sub(offline_after_ms))],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Err(StorageError::Conflict(cfg.err_unavailable));
+        }
+        let raw: String = tx
+            .query_row(
+                "SELECT data FROM node_options WHERE node_id=?1",
+                [node],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::InvalidInput(cfg.err_address))?;
+        let options: Value = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
+        let address = options[address_key(family)]
+            .as_str()
+            .and_then(|v| v.parse::<IpAddr>().ok())
+            .filter(|ip| ip.is_ipv4() == (family == 4) && crate::ip_info::public_ip(*ip))
+            .ok_or(StorageError::InvalidInput(cfg.err_address))?;
+        let busy: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {prefix}_checks \
+                 WHERE node_id=?1 AND state IN('pending','running') AND expires_at_ms>?2)"
+            ),
+            params![node, integer(now)],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Err(StorageError::Conflict(cfg.err_busy));
+        }
+        let limited: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {prefix}_checks \
+                 WHERE node_id=?1 AND family=?2 AND created_at_ms>?3) \
+                 OR (SELECT count(*) FROM {prefix}_checks \
+                     WHERE state IN('pending','running') AND expires_at_ms>?4)>=8"
+            ),
+            params![
+                node,
+                family,
+                integer(now.saturating_sub(60_000)),
+                integer(now)
+            ],
+            |r| r.get(0),
+        )?;
+        if limited {
+            return Err(StorageError::RateLimited);
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO {prefix}_checks(node_id,family,id,address,state,created_at_ms,\
+                 expires_at_ms) VALUES(?1,?2,?3,?4,'pending',?5,?6) \
+                 ON CONFLICT(node_id,family) DO UPDATE SET \
+                   id=excluded.id,address=excluded.address,state='pending',error='',\
+                   created_at_ms=excluded.created_at_ms,started_at_ms=0,finished_at_ms=0,\
+                   expires_at_ms=excluded.expires_at_ms"
+            ),
+            params![
+                node,
+                family,
+                Uuid::new_v4().to_string(),
+                address.to_string(),
+                integer(now),
+                integer(now.saturating_add(cfg.pending_ttl_ms))
+            ],
+        )?;
+        crate::control::configuration_audit(&tx, cfg.audit_start, node)?;
+        tx.commit()?;
+        drop(db);
+        self.collector_status::<K>(node, now)
+    }
+
+    pub(crate) fn validate_collector_claim<K: CollectorKind>(
+        input: &K::Claim,
+    ) -> Result<(), StorageError> {
+        let cfg = &K::CONFIG;
+        let fields = K::claim_fields(input);
+        if fields.schema_version != cfg.schema_version
+            || fields.agent_version.is_empty()
+            || fields.agent_version.len() > 64
+        {
+            return Err(StorageError::InvalidInput(cfg.err_collector));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_collector_check<K: CollectorKind>(
+        &self,
+        token: &str,
+        input: &K::Claim,
+        now: u64,
+    ) -> Result<Option<K::Task>, StorageError> {
+        Self::validate_collector_claim::<K>(input)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let node = crate::control::authenticated_node(&tx, token)?;
+        let task = Self::claim_collector_tx::<K>(&tx, &node, input, now)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub(crate) fn claim_collector_tx<K: CollectorKind>(
+        tx: &Connection,
+        node: &str,
+        input: &K::Claim,
+        now: u64,
+    ) -> Result<Option<K::Task>, StorageError> {
+        let cfg = &K::CONFIG;
+        let prefix = cfg.kind.prefix();
+        let fields = K::claim_fields(input);
+        tx.execute(
+            &format!(
+                "INSERT INTO {prefix}_collectors(node_id,agent_version,available) VALUES(?1,?2,?3) \
+                 ON CONFLICT(node_id) DO UPDATE SET \
+                   agent_version=excluded.agent_version,available=excluded.available \
+                 WHERE agent_version<>excluded.agent_version OR available<>excluded.available"
+            ),
+            params![node, fields.agent_version, fields.available],
+        )?;
+        let active: u32 = tx.query_row(
+            &format!(
+                "SELECT count(*) FROM {prefix}_checks WHERE state='running' AND expires_at_ms>?1"
+            ),
+            [integer(now)],
+            |r| r.get(0),
+        )?;
+        let task = if fields.available && active < cfg.max_running {
+            tx.query_row(
+                &format!(
+                    "SELECT id,family,address FROM {prefix}_checks \
+                     WHERE node_id=?1 AND state='pending' AND expires_at_ms>?2 \
+                     ORDER BY created_at_ms LIMIT 1"
+                ),
+                params![node, integer(now)],
+                |r| {
+                    Ok(TaskFields {
+                        id: r.get(0)?,
+                        family: r.get(1)?,
+                        address: r.get(2)?,
+                        expires_at_unix_ms: now.saturating_add(cfg.lease_ms),
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
+        if let Some(task) = &task {
+            tx.execute(
+                &format!(
+                    "UPDATE {prefix}_checks SET state='running',started_at_ms=?2,expires_at_ms=?3 \
+                     WHERE id=?1"
+                ),
+                params![task.id, integer(now), integer(task.expires_at_unix_ms)],
+            )?;
+        }
+        Ok(task.map(K::into_task))
+    }
+
+    pub(crate) fn finish_collector_check<K: CollectorKind>(
+        &self,
+        token: &str,
+        input: K::Outcome,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let cfg = &K::CONFIG;
+        let prefix = cfg.kind.prefix();
+        let outcome = K::into_outcome_fields(input);
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let node = crate::control::authenticated_node(&tx, token)?;
+        let job: Option<(u8, String, i64)> = tx
+            .query_row(
+                &format!(
+                    "SELECT family,address,started_at_ms FROM {prefix}_checks \
+                     WHERE id=?1 AND node_id=?2 AND state='running' AND expires_at_ms>?3"
+                ),
+                params![outcome.id, node, integer(now)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (family, address, started) = job.ok_or(StorageError::Conflict(cfg.err_expired))?;
+        let mut error = outcome.error.unwrap_or_default();
+        if !error.is_empty() && !cfg.allowed_errors.contains(&error.as_str()) {
+            return Err(StorageError::InvalidInput(cfg.err_invalid_error));
+        }
+        let raw: String = tx.query_row(
+            "SELECT data FROM node_options WHERE node_id=?1",
+            [&node],
+            |r| r.get(0),
+        )?;
+        let options: Value = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
+        if options[address_key(family)]
+            .as_str()
+            .and_then(|v| v.parse::<IpAddr>().ok())
+            .is_none_or(|ip| Some(ip) != address.parse::<IpAddr>().ok())
+        {
+            "address_changed".clone_into(&mut error);
+        }
+        if error.is_empty() {
+            let report = outcome
+                .report
+                .ok_or(StorageError::InvalidInput(cfg.err_missing_result))?;
+            if K::report_family(&report) != family
+                || K::report_address(&report) != address
+                || K::report_checked_at(&report).saturating_add(60_000) < unsigned(started)
+            {
+                return Err(StorageError::InvalidInput(cfg.err_mismatch));
+            }
+            Self::save_collector_report_tx::<K>(&tx, &node, report, now)?;
+        }
+        tx.execute(
+            &format!("UPDATE {prefix}_checks SET state=?2,error=?3,finished_at_ms=?4 WHERE id=?1"),
+            params![
+                outcome.id,
+                if error.is_empty() {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                error,
+                integer(now)
+            ],
+        )?;
+        crate::control::configuration_audit(&tx, cfg.audit_finish, &node)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_collector_report_tx<K: CollectorKind>(
+        tx: &Transaction<'_>,
+        id: &str,
+        report: K::Report,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let cfg = &K::CONFIG;
+        let address = K::validate_report(&report, now)?;
+        let family = K::report_family(&report);
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT o.data FROM node_options o JOIN nodes n ON n.id=o.node_id \
+                 WHERE o.node_id=?1 AND n.disabled_at_ms IS NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or(StorageError::InvalidInput(
+            "configure node public addresses before detecting",
+        ))?;
+        let mut options: Value = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid stored node options"))?;
+        if options[address_key(family)]
+            .as_str()
+            .and_then(|v| v.parse::<IpAddr>().ok())
+            != Some(address)
+        {
+            return Err(StorageError::InvalidInput(cfg.err_not_registered));
+        }
+        let mut reports: Vec<K::Report> = if options[cfg.options_key].is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_value(options[cfg.options_key].clone())
+                .map_err(|_| StorageError::InvalidInput(cfg.err_stored_reports))?
+        };
+        reports.retain(|old| K::report_family(old) != family);
+        reports.push(report);
+        reports.sort_by_key(K::report_family);
+        options[cfg.options_key] = json!(reports);
+        tx.execute(
+            "UPDATE node_options SET data=?2 WHERE node_id=?1",
+            params![id, options.to_string()],
+        )?;
+        crate::control::configuration_audit(tx, cfg.audit_detected, id)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn for_clients<'a>(

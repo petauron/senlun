@@ -1,3 +1,5 @@
+use std::{ffi::OsStr, path::Path};
+
 use axum::{
     body::Body,
     extract::State,
@@ -11,6 +13,30 @@ use crate::AppState;
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
 struct WebAssets;
+
+fn content_type(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json" | "map") => "application/json",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    }
+}
 
 pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Response {
     let requested_path = uri.path().trim_start_matches('/');
@@ -35,7 +61,7 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
             None => return StatusCode::NOT_FOUND.into_response(),
         },
     };
-    let mime = mime_guess::from_path(served_path).first_or_octet_stream();
+    let mime = content_type(served_path);
     let cache_control = if served_path == "index.html" {
         "no-cache"
     } else if served_path == "senlun-avatar.png"
@@ -57,7 +83,7 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache_control)
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")

@@ -1,7 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useNodesStore } from '@/stores/nodes'
-import { SenlunRpc } from '../rpc'
+import { RpcClient, SenlunRpc } from '../rpc'
 
 beforeEach(() => {
   vi.stubGlobal('window', {
@@ -11,14 +11,15 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
-describe('emerald projections', () => {
+describe('compact RPC projections', () => {
   it('restores bucket times and preserves offline traffic through a status update', async () => {
     const rpc = new SenlunRpc()
     const selected = { source: 'local', status: 'ready', used_bytes: 123 }
-    const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({
+    const call = vi.spyOn(RpcClient.prototype, 'call').mockResolvedValue({
       probe_window: { start: 100, width: 20 },
       clients: {
         a: {
@@ -37,7 +38,7 @@ describe('emerald projections', () => {
       statuses: {},
     })
     const { clients, statuses } = await rpc.getDashboard()
-    expect(call).toHaveBeenCalledWith('common:getDashboard', { view: 'emerald' }, undefined)
+    expect(call).toHaveBeenCalledWith('common:getDashboard', {}, undefined)
     expect(clients.a?.probes?.[0]?.points).toEqual([
       {
         bucket: 0,
@@ -64,40 +65,15 @@ describe('emerald projections', () => {
     expect(store.nodes[0]?.selected_traffic).toEqual(selected)
   })
 
-  it('accepts full probe objects and preserves their successful sample counts', async () => {
+  it('sends minimal params for scoped and bulk status reads and chart history', async () => {
     const rpc = new SenlunRpc()
-    const point = {
-      bucket: 0,
-      time: 700,
-      latency: 10,
-      loss: 0,
-      samples: 3,
-      successful_samples: 3,
-    }
-    const legacy = {
-      clients: {
-        a: {
-          probes: [
-            {
-              points: [point],
-            },
-          ],
-        },
-      },
-      statuses: {},
-    }
-    const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue(legacy)
-    expect(await rpc.getDashboard()).toBe(legacy)
-    call.mockResolvedValue({
-      ...legacy,
-      probe_window: { start: 0, width: 1 },
-    })
-    expect((await rpc.getDashboard()).clients.a?.probes?.[0]?.points).toEqual([point])
-  })
-
-  it('opts into compact scoped and bulk status reads and chart history', async () => {
-    const rpc = new SenlunRpc()
-    const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({})
+    const call = vi.spyOn(RpcClient.prototype, 'call')
+      .mockResolvedValueOnce({
+        probe_window: { start: 0, width: 60_000 },
+        clients: {},
+        statuses: {},
+      })
+      .mockResolvedValue({})
     const signal = new AbortController().signal
     await rpc.getDashboard({ uuid: 'a' }, signal)
     await rpc.getNodesLatestStatus(undefined, signal)
@@ -106,17 +82,17 @@ describe('emerald projections', () => {
     expect(call.mock.calls).toEqual([
       [
         'common:getDashboard',
-        { uuid: 'a', view: 'emerald' },
+        { uuid: 'a' },
         signal,
       ],
       [
         'common:getNodesLatestStatus',
-        { view: 'emerald' },
+        {},
         signal,
       ],
       [
         'common:getNodesLatestStatus',
-        { uuid: 'a', view: 'emerald' },
+        { uuid: 'a' },
         signal,
       ],
       [
@@ -126,7 +102,6 @@ describe('emerald projections', () => {
           uuid: 'a',
           hours: 4,
           max_count: 1000,
-          view: 'chart',
         },
         signal,
       ],

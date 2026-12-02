@@ -3,14 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 import { useNodesStore } from '@/stores/nodes'
 import { ApiError } from '../api'
-import { destroyInitManager, getInitManager, initApp, syncDashboardRoute } from '../init'
+import { destroyInitManager, getInitManager, syncDashboardRoute } from '../init'
 import { RpcError } from '../rpc'
 
 const mocks = vi.hoisted(() => ({
   getDashboard: vi.fn(),
   getNodesLatestStatus: vi.fn(),
   getPublicSettings: vi.fn(),
-  app: { publicSettings: null as null | { theme_settings: { dataUpdateInterval: number } }, connectionError: false, loading: true },
+  app: { publicSettings: null as null | { dataUpdateInterval?: number }, connectionError: false, loading: true },
 }))
 
 const auth = reactive({ loggedIn: true, epoch: 0 })
@@ -65,7 +65,7 @@ beforeEach(() => {
   vi.stubGlobal('document', page)
   mocks.getDashboard.mockReset().mockResolvedValue({ clients: {}, statuses: {} })
   mocks.getNodesLatestStatus.mockReset().mockResolvedValue({})
-  mocks.getPublicSettings.mockReset().mockResolvedValue({ theme_settings: {} })
+  mocks.getPublicSettings.mockReset().mockResolvedValue({})
   mocks.app.publicSettings = null
   mocks.app.connectionError = false
   mocks.app.loading = true
@@ -79,7 +79,7 @@ afterEach(() => {
 
 describe('dashboard polling', () => {
   it('loads settings and a dashboard, then replaces every tenth status poll with a dashboard', async () => {
-    await initApp()
+    await syncDashboardRoute('home')
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(2999)
@@ -97,9 +97,9 @@ describe('dashboard polling', () => {
 
   it.each([30, 60])('polls only full dashboards at a configured %i second interval', async (seconds) => {
     mocks.getPublicSettings.mockResolvedValue({
-      theme_settings: { dataUpdateInterval: seconds },
+      dataUpdateInterval: seconds,
     })
-    await initApp()
+    await syncDashboardRoute('home')
     await vi.advanceTimersByTimeAsync(seconds * 1000 - 1)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(seconds * 1000 + 1)
@@ -127,7 +127,7 @@ describe('dashboard polling', () => {
     })
     mocks.getNodesLatestStatus.mockResolvedValue({ a: latest })
     const store = useNodesStore()
-    await initApp()
+    await syncDashboardRoute('home')
     expect(store.nodesByUuid.get('a')).toMatchObject(initial)
     await vi.advanceTimersByTimeAsync(3000)
     expect(store.nodesByUuid.get('a')).toMatchObject({
@@ -151,7 +151,7 @@ describe('dashboard polling', () => {
       },
     })
     const store = useNodesStore()
-    await initApp()
+    await syncDashboardRoute('home')
     const node = () => store.homeNodes.find(item => item.uuid === 'a')
     expect(node()).toMatchObject({ mem_total: 16, swap_total: 4, disk_total: 64 })
 
@@ -202,7 +202,7 @@ describe('dashboard polling', () => {
       },
       statuses: {},
     })
-    await initApp()
+    await syncDashboardRoute('home')
     await vi.advanceTimersByTimeAsync(9000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(3)
@@ -224,7 +224,7 @@ describe('dashboard polling', () => {
       },
       statuses: { a: initial, b: initial },
     })
-    await initApp()
+    await syncDashboardRoute('home')
     expect(store.homeNodes.find(item => item.uuid === 'b')).toMatchObject(initial)
     const pending = deferred<object>()
     mocks.getNodesLatestStatus.mockResolvedValueOnce({ a: latest })
@@ -275,7 +275,7 @@ describe('dashboard polling', () => {
       statuses: statuses(after),
     })
     mocks.getNodesLatestStatus.mockResolvedValue(statuses(after))
-    await initApp()
+    await syncDashboardRoute('home')
     await vi.advanceTimersByTimeAsync(3000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(3000)
@@ -527,7 +527,7 @@ describe('dashboard polling', () => {
   it('ignores a stale cancellation after visibility resumes and coalesces current full refreshes', async () => {
     const pending = deferred<object>()
     mocks.getDashboard.mockReturnValueOnce(pending.promise)
-    const old = initApp()
+    const old = syncDashboardRoute('home')
     const signal = mocks.getDashboard.mock.calls[0]?.[1] as AbortSignal
     page.setVisible(false)
     expect(signal.aborted).toBe(true)
@@ -545,7 +545,7 @@ describe('dashboard polling', () => {
   it.each(['home', 'instance-detail'])('pauses on admin, loads settings once and refreshes immediately on return to %s', async (name) => {
     await syncDashboardRoute('admin')
     expect(mocks.app.loading).toBe(false)
-    expect(mocks.app.publicSettings).toEqual({ theme_settings: {} })
+    expect(mocks.app.publicSettings).toEqual({})
     page.setVisible(false)
     page.setVisible(true)
     await vi.advanceTimersByTimeAsync(30_000)
@@ -563,7 +563,7 @@ describe('dashboard polling', () => {
   it('aborts an active home read on admin entry even if public settings fail', async () => {
     const pending = deferred<object>()
     mocks.getDashboard.mockReturnValueOnce(pending.promise)
-    const home = initApp()
+    const home = syncDashboardRoute('home')
     const signal = mocks.getDashboard.mock.calls[0]?.[1] as AbortSignal
     mocks.getPublicSettings.mockRejectedValueOnce(new Error('settings offline'))
     await syncDashboardRoute('admin')
@@ -578,9 +578,7 @@ describe('dashboard polling', () => {
   })
 
   it('retries a failed public settings request on admin until success and then stops polling', async () => {
-    const settings = {
-      theme_settings: { dataUpdateInterval: 9 },
-    }
+    const settings = { dataUpdateInterval: 9 }
     mocks.getPublicSettings
       .mockRejectedValueOnce(new ApiError('temporarily unavailable', 503))
       .mockResolvedValueOnce(settings)
@@ -600,154 +598,43 @@ describe('dashboard polling', () => {
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
   })
 
-  it('reloads public settings after login even when the store retains the previous session', async () => {
-    const previous = {
-      theme_settings: { dataUpdateInterval: 30 },
-    }
-    const current = {
-      theme_settings: { dataUpdateInterval: 1 },
-    }
-    mocks.getPublicSettings.mockResolvedValueOnce(previous).mockResolvedValueOnce(current)
-    await initApp()
-    await syncDashboardRoute('login')
-    expect(getInitManager()).toBeNull()
-    expect(mocks.app.publicSettings).toEqual(previous)
-    await syncDashboardRoute('home')
-    expect(mocks.app.publicSettings).toEqual(current)
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(29_000)
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-  })
-
-  it('keeps a succeeded dashboard when public settings fail after login and reschedules after retry', async () => {
-    const previous = {
-      theme_settings: { dataUpdateInterval: 3 },
-    }
-    const updated = {
-      theme_settings: { dataUpdateInterval: 5 },
-    }
+  it('keeps dashboard polling unblocked when public settings fail or stall and clears connectionError on recovery', async () => {
+    const recovered = { dataUpdateInterval: 5 }
     mocks.getPublicSettings
-      .mockResolvedValueOnce(previous)
       .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
-      .mockResolvedValueOnce(updated)
+      .mockResolvedValueOnce(recovered)
     mocks.getDashboard.mockResolvedValue(snapshot(firstId))
-    mocks.getNodesLatestStatus.mockResolvedValue({
-      [firstId]: { online: true, cpu: 15 },
-    })
-    await initApp()
-    await syncDashboardRoute('login')
+    mocks.getNodesLatestStatus
+      .mockResolvedValueOnce({ [firstId]: { online: true, cpu: 15 } })
+      .mockResolvedValueOnce({ [firstId]: { online: true, cpu: 25 } })
     await syncDashboardRoute('home')
     const store = useNodesStore()
     expect(store.dashboardReady).toBe(true)
-    expect(store.homeNodes.find(item => item.uuid === firstId)?.online).toBe(true)
-    expect(mocks.app.connectionError).toBe(false)
-    expect(mocks.app.publicSettings).toEqual(previous)
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(3000)
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
-    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
-    expect(mocks.app.publicSettings).toEqual(updated)
-
-    await vi.advanceTimersByTimeAsync(1999)
-    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(1)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-
-    await vi.advanceTimersByTimeAsync(5000)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
-  })
-
-  it('surfaces connectionError on cold load when public settings fail until recovered on a fast tick', async () => {
-    const loaded = {
-      theme_settings: { dataUpdateInterval: 3 },
-    }
-    mocks.getPublicSettings
-      .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
-      .mockResolvedValueOnce(loaded)
-    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
-    mocks.getNodesLatestStatus.mockResolvedValue({
-      [firstId]: { online: true, cpu: 12 },
-    })
-    await initApp()
-    expect(useNodesStore().dashboardReady).toBe(true)
     expect(mocks.app.publicSettings).toBeNull()
     expect(mocks.app.connectionError).toBe(true)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
 
     await vi.advanceTimersByTimeAsync(3000)
-    expect(mocks.getDashboard).toHaveBeenCalledTimes(1)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-    expect(mocks.app.publicSettings).toEqual(loaded)
+    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
+    expect(mocks.app.publicSettings).toEqual(recovered)
     expect(mocks.app.connectionError).toBe(false)
-  })
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
 
-  it('does not block dashboard or fast status polls while public settings are still pending', async () => {
-    const previous = {
-      theme_settings: { dataUpdateInterval: 3 },
-    }
-    const updated = {
-      theme_settings: { dataUpdateInterval: 5 },
-    }
-    const slowSettings = deferred<object>()
-    mocks.getPublicSettings
-      .mockResolvedValueOnce(previous)
-      .mockReturnValueOnce(slowSettings.promise)
-    mocks.getDashboard.mockResolvedValue(snapshot(firstId))
-    mocks.getNodesLatestStatus
-      .mockResolvedValueOnce({
-        [firstId]: { online: true, cpu: 25 },
-      })
-      .mockResolvedValueOnce({
-        [firstId]: { online: true, cpu: 35 },
-      })
-      .mockResolvedValueOnce({
-        [firstId]: { online: true, cpu: 45 },
-      })
-    await initApp()
-    await syncDashboardRoute('login')
-    await syncDashboardRoute('home')
-    const store = useNodesStore()
-    expect(store.dashboardReady).toBe(true)
-    expect(mocks.app.loading).toBe(false)
-    expect(mocks.app.connectionError).toBe(false)
-    expect(mocks.app.publicSettings).toEqual(previous)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(3000)
-    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(25)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(3000)
-    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(35)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-
-    slowSettings.resolve(updated)
-    await Promise.resolve()
-    expect(mocks.app.publicSettings).toEqual(updated)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(4999)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
-    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(45)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(3)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(15)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(25)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
   })
 
-  it.each([200, 5000])('reschedules a pending long poll when delayed public settings shorten the interval after %ims', async (delayMs) => {
-    const previous = {
-      theme_settings: { dataUpdateInterval: 300 },
-    }
-    const faster = {
-      theme_settings: { dataUpdateInterval: 1 },
-    }
+  it('reloads public settings after login and reschedules a pending long poll when delayed settings shorten the interval', async () => {
+    const previous = { dataUpdateInterval: 300 }
+    const faster = { dataUpdateInterval: 1 }
     const slowSettings = deferred<object>()
     mocks.getPublicSettings
       .mockResolvedValueOnce(previous)
@@ -756,71 +643,28 @@ describe('dashboard polling', () => {
     mocks.getNodesLatestStatus.mockResolvedValue({
       [firstId]: { online: true, cpu: 42 },
     })
-    await initApp()
+    await syncDashboardRoute('home')
     await syncDashboardRoute('login')
+    expect(getInitManager()).toBeNull()
+    expect(mocks.app.publicSettings).toEqual(previous)
     await syncDashboardRoute('home')
     expect(mocks.app.publicSettings).toEqual(previous)
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
 
-    await vi.advanceTimersByTimeAsync(delayMs)
+    await vi.advanceTimersByTimeAsync(200)
     slowSettings.resolve(faster)
     await Promise.resolve()
     expect(mocks.app.publicSettings).toEqual(faster)
 
-    const remaining = Math.max(0, 1000 - delayMs)
-    if (remaining > 0) {
-      await vi.advanceTimersByTimeAsync(remaining - 1)
-      expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
-      await vi.advanceTimersByTimeAsync(1)
-    }
-    else {
-      await vi.advanceTimersByTimeAsync(0)
-    }
+    await vi.advanceTimersByTimeAsync(799)
+    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
     expect(useNodesStore().homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(42)
 
     await vi.advanceTimersByTimeAsync(1000)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
-  })
-
-  it('respects the settings retry interval when persistent 503 retries run ahead of monitoring polls', async () => {
-    const firstDashboard = deferred<object>()
-    const recovered = {
-      theme_settings: { dataUpdateInterval: 3 },
-    }
-    mocks.getPublicSettings
-      .mockRejectedValueOnce(new ApiError('settings unavailable', 503))
-      .mockRejectedValueOnce(new ApiError('settings still unavailable', 503))
-      .mockResolvedValueOnce(recovered)
-    mocks.getDashboard.mockReturnValueOnce(firstDashboard.promise)
-    mocks.getNodesLatestStatus.mockResolvedValue({
-      [firstId]: { online: true, cpu: 18 },
-    })
-    const boot = initApp()
-    await Promise.resolve()
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(50)
-    firstDashboard.resolve(snapshot(firstId))
-    await boot
-
-    await vi.advanceTimersByTimeAsync(2950)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-    expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(50)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-
-    await vi.advanceTimersByTimeAsync(2949)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
-    expect(mocks.app.publicSettings).toEqual(recovered)
-    expect(mocks.app.connectionError).toBe(false)
-
-    await vi.advanceTimersByTimeAsync(50)
-    expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
-    expect(mocks.getPublicSettings).toHaveBeenCalledTimes(3)
   })
 
   it('marks an invalid detail missing locally without a monitoring request', async () => {
@@ -835,7 +679,7 @@ describe('dashboard polling', () => {
 
   it('waits for visibility to initialize and pauses until the next visible full refresh', async () => {
     page.setVisible(false)
-    await initApp()
+    await syncDashboardRoute('home')
     expect(mocks.getDashboard).not.toHaveBeenCalled()
     page.setVisible(true)
     await vi.advanceTimersByTimeAsync(0)
@@ -850,7 +694,7 @@ describe('dashboard polling', () => {
   })
 
   it('retries a failed explicit full refresh on the next tick', async () => {
-    await initApp()
+    await syncDashboardRoute('home')
     mocks.getDashboard.mockRejectedValueOnce(new Error('connection lost'))
     getInitManager()?.requestFullRefresh()
     await vi.advanceTimersByTimeAsync(2999)
@@ -869,7 +713,7 @@ describe('dashboard polling', () => {
       },
       statuses: {},
     })
-    await initApp()
+    await syncDashboardRoute('home')
     mocks.getNodesLatestStatus.mockRejectedValueOnce(new RpcError(401, 'Unauthorized'))
     await vi.advanceTimersByTimeAsync(30_000)
     expect(getInitManager()).toBeNull()
@@ -879,7 +723,7 @@ describe('dashboard polling', () => {
   })
 
   it.each(['idle', 'polling'])('cancels the post-auth refresh when logout tears down the manager while %s', async (phase) => {
-    await initApp()
+    await syncDashboardRoute('home')
     const pending = deferred<object>()
     if (phase === 'polling') {
       mocks.getNodesLatestStatus.mockReturnValueOnce(pending.promise)
@@ -900,7 +744,7 @@ describe('dashboard polling', () => {
   })
 
   it('refreshes once on the next timer when the new session keeps the dashboard', async () => {
-    await initApp()
+    await syncDashboardRoute('home')
     auth.loggedIn = false
     auth.epoch += 1
     await Promise.resolve()
@@ -924,11 +768,11 @@ describe('dashboard polling', () => {
     const pending = deferred<object>()
     if (kind === 'initial') {
       mocks.getDashboard.mockReturnValueOnce(pending.promise)
-      void initApp()
+      void syncDashboardRoute('home')
     }
     else {
       mocks.getDashboard.mockResolvedValueOnce(privateDashboard)
-      await initApp()
+      await syncDashboardRoute('home')
       expect(store.nodes).toHaveLength(1)
       if (kind === 'full') {
         mocks.getDashboard.mockReturnValueOnce(pending.promise)

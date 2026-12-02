@@ -1,5 +1,6 @@
 import type { ManagedNode, SiteSettings } from './admin'
 import { nodeMetadata } from './admin'
+import { sameNumericValue } from './adminEditing'
 
 export interface NodeDraftSnapshot {
   draft: ManagedNode
@@ -42,18 +43,6 @@ export function createNodeDraftSnapshot(node: ManagedNode): NodeDraftSnapshot {
 
 function sameText(a: string | undefined, b: string | undefined): boolean {
   return (a ?? '') === (b ?? '')
-}
-
-function sameNumericValue(a: number | string | undefined, b: number | string | undefined): boolean {
-  const sa = String(a ?? '').trim()
-  const sb = String(b ?? '').trim()
-  if (sa === sb)
-    return true
-  if (!sa || !sb)
-    return false
-  const na = Number(sa)
-  const nb = Number(sb)
-  return Number.isFinite(na) && Number.isFinite(nb) && na === nb
 }
 
 export function isNodeDraftDirty(

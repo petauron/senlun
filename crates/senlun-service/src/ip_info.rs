@@ -463,10 +463,9 @@ pub(crate) async fn projected_client(
     headers: &HeaderMap,
     id: &str,
 ) -> Result<Value, ApiError> {
-    let ids = vec![id.to_owned()];
-    let config = crate::control::DashboardProbeConfig::default();
+    let target = id.to_owned();
     let mut projection = state
-        .database(move |db| db.emerald_clients(90, 100, &config, Some(&ids)))
+        .database(move |db| db.emerald_dashboard(90, 100, Some(&target)))
         .await?;
     enrich_projection(state, headers, &mut projection).await?;
     Ok(projection.clients.remove(id).unwrap())
@@ -661,11 +660,7 @@ fn normalize_latency(raw: &Value, ip: IpAddr) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use axum::{
-        body::{Body, to_bytes},
-        http::{Request, StatusCode, header},
-    };
-    use tower::ServiceExt;
+    use axum::http::header;
 
     use super::*;
 
@@ -712,60 +707,9 @@ mod tests {
     }
 
     async fn admin_headers(state: &AppState) -> HeaderMap {
-        let status_response = crate::router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/auth/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let cookie = status_response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let body = to_bytes(status_response.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let status: Value = serde_json::from_slice(&body).unwrap();
-        let setup_body = json!({
-            "username": "admin",
-            "password": "example-test-password-please-change"
-        });
-        let setup_response = crate::router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/auth/setup")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ORIGIN, "http://127.0.0.1:8080")
-                    .header(header::COOKIE, cookie)
-                    .header("X-CSRF-Token", status["csrf_token"].as_str().unwrap())
-                    .body(Body::from(setup_body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(setup_response.status(), StatusCode::OK);
-        let session_cookie = setup_response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let (cookie, _) = crate::tests::initialize_admin(state).await;
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, session_cookie.parse().unwrap());
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
         headers
     }
 

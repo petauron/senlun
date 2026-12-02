@@ -4,7 +4,7 @@ The Service collects snapshot and probe requests into bounded SQLite group
 commits. Sampling intervals, source timestamps, traffic-period accounting and
 the released HTTP request protocol are unchanged. Exact history now lives in
 a ten-minute memory window; durable history uses minute summaries. See
-[Monitoring storage](METRICS-STORAGE.md) for retention, migration and bounds.
+[Monitoring storage](METRICS-STORAGE.md) for retention and bounds.
 
 ## Bounds and acknowledgement
 
@@ -38,20 +38,5 @@ sent. Completed minutes flush transactionally; retention pruning is separate.
 Every accepted unique sample contributes to its minute summary. Traffic counters are processed in queue
 order using the existing per-direction deltas and reset rules, within the same
 transaction as their samples. No latest-only replacement, averaging or dropped
-samples is used to calculate traffic. Display history is aggregated; the
-backed-up forward migration is described in the monitoring-storage document.
-
-## Verification
-
-Focused tests cover exact samples and traffic deltas, duplicate and too-frequent
-reports, counter resets, invalid probe isolation, commit failure, acknowledgement
-ordering, caller cancellation, credential revocation, queue draining and overload.
-Run the Service tests and Clippy using the repository's documented toolchain.
-
-For I/O comparisons use isolated synthetic data and identical binaries/settings
-apart from this change. Include warm-up and WAL checkpoint/shutdown writes,
-verify accepted/stored counts and traffic totals, and report acknowledgement
-latency as well as write volume. Fresh-database comparisons with Komari do not
-establish equal crash durability: Komari may acknowledge an in-memory queue,
-whereas Senlun waits for the SQLite commit. Historical-store tests must compare
-the same Senlun database pair and preserve both runtime durability settings.
+samples is used to calculate traffic. Display history is aggregated as described
+in [Monitoring storage](METRICS-STORAGE.md).

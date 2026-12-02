@@ -311,7 +311,6 @@ async fn cancelled_caller_is_committed_and_retry_is_not_counted_twice() {
         .send(Pending {
             input: request,
             reply,
-            _lease: None,
         })
         .await
         .ok()
@@ -341,7 +340,6 @@ async fn credential_revoked_while_queued_is_rechecked_before_writing() {
         .try_send(Pending {
             input: input(&node.agent_token, now, 1, 2),
             reply,
-            _lease: None,
         })
         .ok()
         .unwrap();
@@ -364,7 +362,6 @@ async fn closing_queue_drains_partial_batch_and_saturated_queue_fails_explicitly
         .try_send(Pending {
             input: input(&node.agent_token, unix_time_ms().unwrap(), 1, 2),
             reply,
-            _lease: None,
         })
         .ok()
         .unwrap();
@@ -378,7 +375,6 @@ async fn closing_queue_drains_partial_batch_and_saturated_queue_fails_explicitly
         .try_send(Pending {
             input: input(&node.agent_token, unix_time_ms().unwrap(), 1, 2),
             reply,
-            _lease: None,
         })
         .ok()
         .unwrap();

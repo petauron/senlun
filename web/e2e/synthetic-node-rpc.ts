@@ -4,7 +4,7 @@ import type { NodeStatus, WireClient, WireDashboard } from '../src/utils/rpc'
 interface RpcRequest {
   id?: number
   method?: string
-  params?: { uuid?: string, view?: 'emerald' | 'full' }
+  params?: { uuid?: string }
 }
 
 export function createSyntheticNodeRpc(
@@ -24,10 +24,7 @@ export function createSyntheticNodeRpc(
     if (source) {
       for (const node of overrides) {
         if (!uuid || uuid === node.uuid) {
-          const status = source.client
-            ? { ...source, client: node.uuid }
-            : source
-          statuses[node.uuid] = projectStatus?.(node.uuid, status, latest) ?? status
+          statuses[node.uuid] = projectStatus?.(node.uuid, source, latest) ?? source
         }
       }
     }
@@ -43,13 +40,13 @@ export function createSyntheticNodeRpc(
       return
     }
 
-    // Synthetic IDs share one real node. Ask for the same wire projection as the caller.
+    // Synthetic IDs share one real node.
     const response = await route.fetch({
       postData: {
         jsonrpc: '2.0',
         id: body.id,
         method: body.method,
-        params: { view: body.params?.view },
+        params: {},
       },
     })
     if (!response.ok()) {

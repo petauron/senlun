@@ -1,15 +1,6 @@
-<script setup lang="ts">
-import { computed } from 'vue'
-import { useAppStore } from '@/stores/app'
-
-const appStore = useAppStore()
-const isDark = computed(() => appStore.isDark)
-</script>
-
 <template>
   <div
-    class="loading-cover fixed inset-0 z-20 flex items-center justify-center"
-    :class="[isDark ? 'bg-black/50' : 'bg-white/80']"
+    class="loading-cover fixed inset-0 z-20 flex items-center justify-center bg-white/80 dark:bg-black/50"
   >
     <div class="flex flex-col items-center gap-3 text-foreground">
       <span

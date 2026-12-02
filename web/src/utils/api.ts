@@ -17,15 +17,15 @@ interface ApiResponse<T> {
   data: T
 }
 
+export type EarthViewMode = 'maps' | 'cards' | 'hide'
+
 export interface PublicSettings {
-  oauth_enable: boolean
-  oauth_provider: string | null
-  ping_record_preserve_time: number
-  private_site: boolean
-  record_preserve_time: number
   sitename: string
   version?: string
-  theme_settings?: Record<string, unknown> | null
+  ping_record_preserve_time: number
+  dataUpdateInterval?: number
+  earthViewMode?: EarthViewMode
+  dailyExchangeRates?: boolean
 }
 
 export class ApiError extends Error {
@@ -117,11 +117,10 @@ export class SenlunApi {
       if (!response.ok) {
         if (response.status === 401 && !signal?.aborted && !path.startsWith('auth/'))
           requireLogin(generation)
-        const failure = payload as { error?: string | { message?: string }, message?: string } | null
-        const message = typeof failure?.error === 'string'
+        const failure = payload as { error?: string | { message?: string } } | null
+        const detail = typeof failure?.error === 'string'
           ? failure.error
           : failure?.error?.message
-        const detail = message || failure?.message
         const unreadableServerError = response.status >= 500 && !detail
         throw new ApiError(detail || `请求失败（HTTP ${response.status}）`, response.status, unreadableServerError)
       }

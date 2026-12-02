@@ -1,7 +1,7 @@
 import type { NodeProbe } from '../rpc'
 import type { NodeData } from '@/stores/nodes'
 import { describe, expect, it } from 'vitest'
-import { getPriceTags, getProbeToneColor, selectHomeProbes } from '../nodeHelpers'
+import { getPriceTags, selectHomeProbes } from '../nodeHelpers'
 import { summarizeNodeCapacity } from '../nodeSummary'
 import { parseTags } from '../tagHelper'
 
@@ -10,7 +10,6 @@ function probe(id: string, name = id): NodeProbe {
     id,
     name,
     kind: 'tcp',
-    interval_seconds: 60,
     samples: 0,
     avg_latency_ms: null,
     loss_percent: null,
@@ -59,24 +58,6 @@ describe('node helpers', () => {
     expect(getPriceTags({ ...freeNode, price: 10 })).toEqual([
       { text: '¥10/月' },
     ])
-  })
-
-  it('maps latency and loss boundaries to tone colors', () => {
-    expect([60, 100, 160, 200, 201].map(value => getProbeToneColor('latency', value))).toEqual([
-      '#5EEAA6',
-      '#47B592',
-      '#A3E635',
-      '#FACC15',
-      '#F43F5E',
-    ])
-    expect([1, 3, 6, 9, 10].map(value => getProbeToneColor('loss', value))).toEqual([
-      '#5EEAA6',
-      '#47B592',
-      '#A3E635',
-      '#FACC15',
-      '#F43F5E',
-    ])
-    expect(getProbeToneColor('latency', null)).toBeUndefined()
   })
 
   it('excludes retained offline samples from current capacity usage', () => {

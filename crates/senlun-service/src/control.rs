@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
-use crate::storage::{DashboardView, Storage, StorageError, hash_token};
+use crate::storage::{Storage, StorageError, hash_token};
 
 const MAX_CONFIG_ROWS: usize = 128;
 const MAX_CHANNELS: usize = 16;
@@ -28,28 +28,14 @@ pub(crate) const PROBE_BUCKET_COUNT_SQL: &str = "SELECT
         WHERE node_id=?1 AND task_id=?2
         AND received_at_ms>=?3 AND received_at_ms<?3+60000 AND persisted=0)";
 
-#[derive(Clone)]
-pub(crate) struct DashboardProbeConfig {
-    pub hours: u32,
-    pub row_count: usize,
-    pub tasks_by_node: HashMap<String, Vec<String>>,
-}
+pub(crate) const DASHBOARD_PROBE_WINDOW_MS: u64 = 3_600_000;
+pub(crate) const DASHBOARD_PROBE_ROW_COUNT: usize = 6;
 
-impl DashboardProbeConfig {
-    pub(crate) fn window(&self, now: u64) -> (u64, u64) {
-        let range_ms = u64::from(self.hours) * 3_600_000;
-        (now.saturating_sub(range_ms), range_ms.div_ceil(10).max(1))
-    }
-}
-
-impl Default for DashboardProbeConfig {
-    fn default() -> Self {
-        Self {
-            hours: 1,
-            row_count: 6,
-            tasks_by_node: HashMap::new(),
-        }
-    }
+pub(crate) fn dashboard_probe_window(now: u64) -> (u64, u64) {
+    (
+        now.saturating_sub(DASHBOARD_PROBE_WINDOW_MS),
+        DASHBOARD_PROBE_WINDOW_MS / 10,
+    )
 }
 
 /// A current-cycle correction anchored to the provider-interface counters.
@@ -233,7 +219,7 @@ fn encode<T: Serialize>(value: &T) -> Result<String, StorageError> {
     serde_json::to_string(value).map_err(|_| StorageError::InvalidInput("invalid configuration"))
 }
 
-fn decode<T: DeserializeOwned>(value: &str) -> Result<T, StorageError> {
+pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> Result<T, StorageError> {
     serde_json::from_str(value)
         .map_err(|_| StorageError::InvalidInput("stored configuration is invalid"))
 }
@@ -272,7 +258,7 @@ fn list<T: DeserializeOwned>(
     rows.map(|row| decode(&row?)).collect()
 }
 
-fn list_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
+pub(crate) fn list_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
     let mut statement =
         db.prepare_cached("SELECT rowid,data FROM probe_tasks ORDER BY rowid LIMIT ?1")?;
     let rows = statement.query_map([i64::try_from(MAX_CONFIG_ROWS).unwrap_or(128)], |row| {
@@ -1346,23 +1332,12 @@ fn select_traffic(options: Option<&NodeOptions>, local: Option<(u64, u64)>) -> S
     result
 }
 
-fn selected_tasks<'a>(
-    node: &str,
-    tasks: &'a [ProbeDefinition],
-    config: &DashboardProbeConfig,
-) -> Vec<&'a ProbeDefinition> {
-    let available: Vec<_> = tasks
+fn selected_tasks<'a>(node: &str, tasks: &'a [ProbeDefinition]) -> Vec<&'a ProbeDefinition> {
+    tasks
         .iter()
         .filter(|t| t.enabled && (t.node_ids.is_empty() || t.node_ids.iter().any(|id| id == node)))
-        .collect();
-    if let Some(ids) = config.tasks_by_node.get(node) {
-        ids.iter()
-            .take(config.row_count)
-            .filter_map(|id| available.iter().find(|t| t.id == *id).copied())
-            .collect()
-    } else {
-        available.into_iter().take(config.row_count).collect()
-    }
+        .take(DASHBOARD_PROBE_ROW_COUNT)
+        .collect()
 }
 
 pub(crate) fn dashboard_probes<'a>(
@@ -1370,16 +1345,14 @@ pub(crate) fn dashboard_probes<'a>(
     nodes: impl Iterator<Item = &'a str>,
     tasks: &[ProbeDefinition],
     now: u64,
-    config: &DashboardProbeConfig,
-    view: DashboardView,
 ) -> Result<HashMap<&'a str, Vec<Value>>, StorageError> {
-    let (start, width) = config.window(now);
+    let (start, width) = dashboard_probe_window(now);
     let mut pairs = Vec::new();
     let mut selections = Vec::new();
     for node in nodes {
         let mut indices = HashMap::new();
         let mut selected = Vec::new();
-        for task in selected_tasks(node, tasks, config) {
+        for task in selected_tasks(node, tasks) {
             let index = *indices.entry(task.id.as_str()).or_insert_with(|| {
                 let index = pairs.len();
                 pairs.push((node, task.id.as_str()));
@@ -1395,57 +1368,28 @@ pub(crate) fn dashboard_probes<'a>(
         .map(|(node, selected)| {
             let values = selected
                 .into_iter()
-                .map(|(task, index)| probe_preview(task, &windows[index], start, width, view))
+                .map(|(task, index)| probe_preview(task, &windows[index]))
                 .collect();
             (node, values)
         })
         .collect())
 }
 
-fn probe_preview(
-    task: &ProbeDefinition,
-    window: &crate::storage::rollups::ProbeWindow,
-    start: u64,
-    width: u64,
-    view: DashboardView,
-) -> Value {
-    let crate::storage::rollups::ProbeWindow {
-        total,
-        hour,
-        buckets,
-    } = window;
+fn probe_preview(task: &ProbeDefinition, window: &crate::storage::rollups::ProbeWindow) -> Value {
+    let crate::storage::rollups::ProbeWindow { total, buckets } = window;
     let points: Vec<_> = buckets
         .iter()
-        .enumerate()
-        .map(|(index, bucket)| {
-            if view == DashboardView::Emerald {
-                let loss = bucket.loss().unwrap_or(0.0);
-                return json!([bucket.average(), loss, bucket.samples]);
-            }
-            json!({
-                "time": start.saturating_add((index as u64).saturating_mul(width)),
-                "latency": bucket.average(),
-                "loss": bucket.loss().unwrap_or(0.0),
-                "samples": bucket.samples,
-                "successful_samples": bucket.successful,
-                "bucket": index,
-            })
-        })
+        .map(|bucket| json!([bucket.average(), bucket.loss().unwrap_or(0.0), bucket.samples]))
         .collect();
-    let mut result = json!({
-        "id": task.id, "name": task.name, "kind": task.kind,
-        "samples": total.samples, "avg_latency_ms": total.average(),
-        "loss_percent": total.loss(), "points": points,
-    });
-    if view == DashboardView::Full {
-        result["interval_seconds"] = json!(task.interval_seconds);
-        result["hour_loss_percent"] = json!(if hour.samples >= 2 { hour.loss() } else { None });
-    }
-    result
-}
-
-pub(crate) fn dashboard_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefinition>, StorageError> {
-    list_probe_tasks(db)
+    json!({
+        "id": task.id,
+        "name": task.name,
+        "kind": task.kind,
+        "samples": total.samples,
+        "avg_latency_ms": total.average(),
+        "loss_percent": total.loss(),
+        "points": points,
+    })
 }
 
 pub(crate) struct NodeMetadata {
@@ -1558,26 +1502,16 @@ impl NodeMetadata {
         }
     }
 
-    pub(crate) fn decorate_status(
-        &self,
-        value: &mut Value,
-        extensions: &Value,
-        view: DashboardView,
-    ) {
+    pub(crate) fn decorate_status(&self, value: &mut Value, extensions: &Value) {
         let (up, down) = self.local.unwrap_or_default();
         value["net_total_up"] = json!(up);
         value["net_total_down"] = json!(down);
         value["selected_traffic"] = json!(self.selected);
-        apply_extensions(extensions, value, view == DashboardView::Full);
+        apply_extensions(extensions, value);
     }
 }
 
-pub(crate) fn apply_extensions(data: &Value, value: &mut Value, full: bool) {
-    if full {
-        value["tcp_connection_count"] = data["tcp_connection_count"].clone();
-        value["udp_connection_count"] = data["udp_connection_count"].clone();
-        value["gpus"] = data["gpus"].clone();
-    }
+pub(crate) fn apply_extensions(data: &Value, value: &mut Value) {
     value["connections"] = data["tcp_connection_count"].clone();
     value["connections_udp"] = data["udp_connection_count"].clone();
     value["gpu"] = data["gpu"].clone();

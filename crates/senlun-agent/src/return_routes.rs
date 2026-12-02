@@ -21,7 +21,6 @@ const REVISION: &str = "db52fc60523320fc4a34b5c369f28be38df21d13";
 const AVAILABILITY_REFRESH: Duration = Duration::from_mins(1);
 const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const EGRESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_EGRESS_BODY: usize = 128;
 const MAX_RESPONSE: usize = 16 * 1024;
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(410);
 const MAX_SCRIPT_TIMEOUT_SECONDS: u64 = 390;
@@ -122,19 +121,14 @@ pub(crate) async fn execute(
     ))
 }
 
-fn parse_egress_ip(body: &[u8], expected: IpAddr) -> Result<(), &'static str> {
-    let text = std::str::from_utf8(body).map_err(|_| "collection_failed")?;
-    let actual: IpAddr = text.trim().parse().map_err(|_| "collection_failed")?;
-    if actual != expected {
-        return Err("collection_failed");
-    }
-    Ok(())
-}
-
-async fn verify_egress(family: u8, expected: IpAddr) -> Result<(), &'static str> {
-    let (bind, url) = match family {
-        4 => (IpAddr::V4(Ipv4Addr::UNSPECIFIED), "https://api.ipify.org"),
-        6 => (IpAddr::V6(Ipv6Addr::UNSPECIFIED), "https://api6.ipify.org"),
+async fn verify_egress_by(
+    family: u8,
+    expected: IpAddr,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let bind = match family {
+        4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         _ => return Err("invalid_task"),
     };
     let client = Client::builder()
@@ -146,35 +140,14 @@ async fn verify_egress(family: u8, expected: IpAddr) -> Result<(), &'static str>
         .connect_timeout(EGRESS_CONNECT_TIMEOUT)
         .timeout(EGRESS_REQUEST_TIMEOUT)
         .pool_max_idle_per_host(0)
-        .user_agent(concat!("senlun-agent/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| "unavailable")?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| "collection_failed")?;
-    if !response.status().is_success() {
-        return Err("collection_failed");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "collection_failed")? {
-        if body.len().saturating_add(chunk.len()) > MAX_EGRESS_BODY {
-            return Err("collection_failed");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    parse_egress_ip(&body, expected)
-}
-
-async fn verify_egress_by(
-    family: u8,
-    expected: IpAddr,
-    deadline: Instant,
-) -> Result<(), &'static str> {
-    tokio::time::timeout_at(deadline.into(), verify_egress(family, expected))
-        .await
-        .map_err(|_| "timeout")?
+    tokio::time::timeout_at(
+        deadline.into(),
+        crate::task_lease::verify_egress_ip(&client, family, expected, "collection_failed"),
+    )
+    .await
+    .map_err(|_| "timeout")?
 }
 
 fn script_timeout_seconds(remaining: Duration) -> Option<u64> {
@@ -446,19 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn egress_ip_comparison_canonicalizes_ipv6_and_rejects_mismatch() {
-        let expected_v6: IpAddr = "2001:db8::1".parse().unwrap();
-        let expanded_v6 = b"2001:0DB8:0000:0000:0000:0000:0000:0001\n";
-        assert!(parse_egress_ip(expanded_v6, expected_v6).is_ok());
-        assert!(parse_egress_ip(b"2001:db8::2\n", expected_v6).is_err());
-        assert!(parse_egress_ip(b"not-an-ip", expected_v6).is_err());
-
-        let expected_v4: IpAddr = "198.51.100.10".parse().unwrap();
-        assert!(parse_egress_ip(b"198.51.100.10\n", expected_v4).is_ok());
-        assert!(parse_egress_ip(b"198.51.100.11", expected_v4).is_err());
-    }
-
-    #[test]
     fn parse_matches_service_target_and_label_validation() {
         let task = ReturnRouteTask {
             id: uuid::Uuid::new_v4().to_string(),
@@ -523,10 +483,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn spawn_hanging_subtree(
-        dir: &Path,
-        inner_timeout: &str,
-    ) -> Option<(ChildProcessGroup, u32)> {
+    async fn spawn_hanging_subtree(dir: &Path) -> Option<(ChildProcessGroup, u32)> {
         let bash = ["/usr/bin/bash", "/bin/bash"]
             .into_iter()
             .find(|p| Path::new(p).is_file())?;
@@ -534,29 +491,17 @@ mod tests {
             .into_iter()
             .find(|p| Path::new(p).is_file())?;
         let pid_file = dir.join("grandchild.pid");
-        let script = dir.join("hang.sh");
-        let body = format!(
-            "set -eu\n\
-             kill_managed_group() {{\n\
-               [ \"${{SENLUN_DEDICATED_PGID:-0}}\" = 1 ] && [ -r /proc/self/stat ] || return 0\n\
-               IFS= read -r stat < /proc/self/stat || return 0\n\
-               IFS=' ' read -r _ ppid pgrp _ <<< \"${{stat##*) }}\"\n\
-               case \"$pgrp\" in ''|*[!0-9]*) return 0 ;; esac\n\
-               [ \"$pgrp\" = \"$ppid\" ] && [ \"$pgrp\" -gt 1 ] || return 0\n\
-               kill -KILL -- -\"$pgrp\" 2>/dev/null || true\n\
-             }}\n\
-             {timeout_bin} --foreground -k 1s {inner_timeout} \
-             {bash} -c 'sleep 30 & printf \"%s\\n\" \"$!\" > \"$1\"; wait' _ \"$1\" || {{\n\
-               kill_managed_group\n\
-               exit 4\n\
-             }}\n"
-        );
-        tokio::fs::write(&script, body).await.unwrap();
-
         let mut command = Command::new(timeout_bin);
         command
-            .args(["-k", "1s", "30s", bash])
-            .arg(&script)
+            .args([
+                "-k",
+                "1s",
+                "30s",
+                bash,
+                "-c",
+                "sleep 30 & printf \"%s\\n\" \"$!\" > \"$1\"; wait",
+                "_",
+            ])
             .arg(&pid_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -579,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn process_group_drop_cleans_up_hanging_subtree_on_cancellation() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((guard, pid)) = spawn_hanging_subtree(dir.path(), "30s").await else {
+        let Some((guard, pid)) = spawn_hanging_subtree(dir.path()).await else {
             return;
         };
         assert!(is_pid_running(pid));
@@ -594,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn process_group_terminate_cleans_up_hanging_subtree_on_timeout_or_error() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((mut guard, pid)) = spawn_hanging_subtree(dir.path(), "30s").await else {
+        let Some((mut guard, pid)) = spawn_hanging_subtree(dir.path()).await else {
             return;
         };
         assert!(is_pid_running(pid));
@@ -602,25 +547,6 @@ mod tests {
         assert!(
             wait_for_pid_exit(pid).await,
             "grandchild should exit when ChildProcessGroup::terminate runs"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn inner_foreground_timeout_cleans_up_hanging_grandchild() {
-        let dir = tempfile::tempdir().unwrap();
-        let Some((mut guard, pid)) = spawn_hanging_subtree(dir.path(), "1s").await else {
-            return;
-        };
-        assert!(is_pid_running(pid));
-        let status = tokio::time::timeout(Duration::from_secs(5), guard.wait())
-            .await
-            .expect("inner timeout should terminate hanging script")
-            .unwrap();
-        assert!(!status.success());
-        assert!(
-            wait_for_pid_exit(pid).await,
-            "inner timeout handler should terminate hanging grandchild"
         );
     }
 }

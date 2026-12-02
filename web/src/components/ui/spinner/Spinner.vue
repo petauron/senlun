@@ -3,8 +3,6 @@ import type { HTMLAttributes } from 'vue'
 import { cn } from '@/lib/utils'
 
 interface Props {
-  size?: number | string
-  stroke?: number | string
   show?: boolean
   description?: string
   contentClass?: HTMLAttributes['class']
@@ -12,16 +10,8 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  size: 24,
-  stroke: 2,
   show: true,
 })
-
-function toSize(v: number | string) {
-  return typeof v === 'number'
-    ? `${v}px`
-    : v
-}
 </script>
 
 <template>
@@ -35,17 +25,11 @@ function toSize(v: number | string) {
       )"
     >
       <span
-        class="inline-block animate-spin rounded-full border-solid"
-        :style="{
-          width: toSize(size),
-          height: toSize(size),
-          borderWidth: toSize(stroke),
-          borderColor: 'color-mix(in srgb, currentColor 18%, transparent)',
-          borderTopColor: 'currentColor',
-        }"
+        class="inline-block size-6 animate-spin rounded-full border-2 border-solid"
+        style="border-color: color-mix(in srgb, currentColor 18%, transparent); border-top-color: currentColor;"
       />
-      <span v-if="description || $slots.description" class="text-sm text-muted-foreground">
-        <slot name="description">{{ description }}</slot>
+      <span v-if="description" class="text-sm text-muted-foreground">
+        {{ description }}
       </span>
     </div>
   </div>
