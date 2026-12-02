@@ -930,7 +930,10 @@ fn dashboard_status_and_extensions_survive_minute_only_restart() {
     storage
         .ingest(&hash_token(&node.agent_token), &sample(now, 100, 200), now)
         .unwrap();
-    let before = storage.emerald_dashboard(90, 100, None).unwrap().dashboard();
+    let before = storage
+        .emerald_dashboard(90, 100, None)
+        .unwrap()
+        .dashboard();
     storage.flush_monitoring(now, true).unwrap();
     drop(storage);
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();

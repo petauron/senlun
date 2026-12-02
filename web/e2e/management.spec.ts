@@ -12,7 +12,12 @@ test('private monitoring, setup lockout, administrator CSRF, and logout enforce 
   await expect.poll(async () => (await (await request.get('/api/auth/status')).json()).initialized).toBe(true)
   expect(status.logged_in).toBe(false)
   const unauthDashboard = await request.post('/api/rpc2', {
-    data: { jsonrpc: '2.0', id: 1, method: 'common:getDashboard', params: {} },
+    data: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'common:getDashboard',
+      params: {},
+    },
   })
   expect(unauthDashboard.status()).toBe(401)
   expect((await request.get('/api/admin/state')).status()).toBe(401)
@@ -107,7 +112,12 @@ test('public mode still hides hidden nodes and never exposes administrator write
     await page.getByRole('button', { name: '保存设置' }).click()
     await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
     const publicDashboard = await request.post('/api/rpc2', {
-      data: { jsonrpc: '2.0', id: 1, method: 'common:getDashboard', params: {} },
+      data: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'common:getDashboard',
+        params: {},
+      },
     })
     expect(publicDashboard.status()).toBe(200)
 

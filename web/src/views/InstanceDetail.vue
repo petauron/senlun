@@ -24,8 +24,8 @@ import {
 } from '@/utils/detailTabs'
 import { getStoredFinanceCurrency } from '@/utils/financeHelper'
 import {
-  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatBytesWithConfig as formatBytes,
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatDateTime,
   formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,

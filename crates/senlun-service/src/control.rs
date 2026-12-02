@@ -1379,7 +1379,13 @@ fn probe_preview(task: &ProbeDefinition, window: &crate::storage::rollups::Probe
     let crate::storage::rollups::ProbeWindow { total, buckets } = window;
     let points: Vec<_> = buckets
         .iter()
-        .map(|bucket| json!([bucket.average(), bucket.loss().unwrap_or(0.0), bucket.samples]))
+        .map(|bucket| {
+            json!([
+                bucket.average(),
+                bucket.loss().unwrap_or(0.0),
+                bucket.samples
+            ])
+        })
         .collect();
     json!({
         "id": task.id,

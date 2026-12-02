@@ -605,8 +605,12 @@ describe('dashboard polling', () => {
       .mockResolvedValueOnce(recovered)
     mocks.getDashboard.mockResolvedValue(snapshot(firstId))
     mocks.getNodesLatestStatus
-      .mockResolvedValueOnce({ [firstId]: { online: true, cpu: 15 } })
-      .mockResolvedValueOnce({ [firstId]: { online: true, cpu: 25 } })
+      .mockResolvedValueOnce({
+        [firstId]: { online: true, cpu: 15 },
+      })
+      .mockResolvedValueOnce({
+        [firstId]: { online: true, cpu: 25 },
+      })
     await syncDashboardRoute('home')
     const store = useNodesStore()
     expect(store.dashboardReady).toBe(true)

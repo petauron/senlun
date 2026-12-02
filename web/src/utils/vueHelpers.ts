@@ -133,10 +133,17 @@ export function useLocalStorage<T>(key: string, initialValue: T): Ref<T> {
   const state = ref(read()) as Ref<T>
   watch(state, (value) => {
     try {
-      if (value == null)
+      if (value == null) {
         localStorage.removeItem(key)
-      else
-        localStorage.setItem(key, isJson ? JSON.stringify(value) : String(value))
+      }
+      else {
+        localStorage.setItem(
+          key,
+          isJson
+            ? JSON.stringify(value)
+            : String(value),
+        )
+      }
     }
     catch { /* Storage may be disabled in private browsing. */ }
   }, { flush: 'sync', deep: isJson })

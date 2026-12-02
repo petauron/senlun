@@ -13,8 +13,8 @@ import { CardX } from '@/components/ui/card-x'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
 import {
-  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatBytesWithConfig as formatBytes,
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatDateTime,
   formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,

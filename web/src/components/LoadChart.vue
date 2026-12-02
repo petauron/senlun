@@ -304,7 +304,12 @@ function formatTime(time: string, showDate: boolean): string {
 }
 
 function formatTimeForTooltip(time: string, hours: number): string {
-  return formatDate(time, hours < 24 ? 'HH:mm:ss' : 'MM/DD HH:mm')
+  return formatDate(
+    time,
+    hours < 24
+      ? 'HH:mm:ss'
+      : 'MM/DD HH:mm',
+  )
 }
 
 interface TooltipParam {
@@ -412,10 +417,24 @@ const cpuChartOption = computed(() => ({
     ...baseTooltipConfig.value,
     formatter: (params: unknown) => renderTooltip(params, items =>
       items.flatMap((item) => {
-        if (item.seriesName === 'CPU')
-          return [{ color: item.color, label: 'CPU', value: `${item.value?.toFixed(1) ?? '-'}%` }]
-        if (item.seriesName === '负载')
-          return [{ color: item.color, label: '系统负载', value: item.value?.toFixed(2) ?? '-' }]
+        if (item.seriesName === 'CPU') {
+          return [
+            {
+              color: item.color,
+              label: 'CPU',
+              value: `${item.value?.toFixed(1) ?? '-'}%`,
+            },
+          ]
+        }
+        if (item.seriesName === '负载') {
+          return [
+            {
+              color: item.color,
+              label: '系统负载',
+              value: item.value?.toFixed(2) ?? '-',
+            },
+          ]
+        }
         return []
       })),
   },
@@ -478,10 +497,16 @@ const memoryChartOption = computed(() => ({
       const ramValue = formatUsedWithPercent(record.ram, record.ram_total ?? nodeInfo.value?.mem_total ?? null)
       const swapValue = formatUsedWithPercent(record.swap, record.swap_total ?? nodeInfo.value?.swap_total ?? null)
       return items.flatMap((item) => {
-        if (item.seriesName === 'RAM')
-          return [{ color: item.color, label: 'RAM', value: ramValue }]
-        if (item.seriesName === 'Swap')
-          return [{ color: item.color, label: 'Swap', value: swapValue }]
+        if (item.seriesName === 'RAM') {
+          return [
+            { color: item.color, label: 'RAM', value: ramValue },
+          ]
+        }
+        if (item.seriesName === 'Swap') {
+          return [
+            { color: item.color, label: 'Swap', value: swapValue },
+          ]
+        }
         return []
       })
     }),
@@ -528,11 +553,13 @@ const diskChartOption = computed(() => ({
   color: [chartColors.tertiary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => renderTooltip(params, (items, record) => [{
-      color: items[0]!.color,
-      label: '磁盘已用',
-      value: formatUsedWithPercent(record.disk, record.disk_total ?? nodeInfo.value?.disk_total ?? null),
-    }]),
+    formatter: (params: unknown) => renderTooltip(params, (items, record) => [
+      {
+        color: items[0]!.color,
+        label: '磁盘已用',
+        value: formatUsedWithPercent(record.disk, record.disk_total ?? nodeInfo.value?.disk_total ?? null),
+      },
+    ]),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,
@@ -570,8 +597,12 @@ const networkChartOption = computed(() => ({
     formatter: (params: unknown) => renderTooltip(params, items =>
       items.map(item => ({
         color: item.color,
-        label: item.seriesName === '下载' ? '↓ 下载' : '↑ 上传',
-        value: item.value == null ? '-' : `${formatBytes(item.value)}/s`,
+        label: item.seriesName === '下载'
+          ? '↓ 下载'
+          : '↑ 上传',
+        value: item.value == null
+          ? '-'
+          : `${formatBytes(item.value)}/s`,
       }))),
   },
   legend: {
@@ -628,7 +659,9 @@ const connectionsChartOption = computed(() => ({
       items.map(item => ({
         color: item.color,
         label: item.seriesName,
-        value: item.value != null ? String(Math.round(item.value)) : '-',
+        value: item.value != null
+          ? String(Math.round(item.value))
+          : '-',
       }))),
   },
   legend: {
@@ -682,11 +715,15 @@ const processChartOption = computed(() => ({
   color: [chartColors.quaternary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => renderTooltip(params, items => [{
-      color: items[0]!.color,
-      label: '进程数',
-      value: items[0]!.value != null ? String(Math.round(items[0]!.value)) : '-',
-    }]),
+    formatter: (params: unknown) => renderTooltip(params, items => [
+      {
+        color: items[0]!.color,
+        label: '进程数',
+        value: items[0]!.value != null
+          ? String(Math.round(items[0]!.value))
+          : '-',
+      },
+    ]),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,

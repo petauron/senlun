@@ -974,8 +974,7 @@ fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
     })
 }
 
-const LATEST_STATUSES_SQL: &str =
-    "SELECT s.node_id, s.received_at_ms, s.uptime_seconds,
+const LATEST_STATUSES_SQL: &str = "SELECT s.node_id, s.received_at_ms, s.uptime_seconds,
                 s.cpu_usage_percent, s.load_one, s.load_five, s.load_fifteen,
                 s.memory_total_bytes, s.memory_used_bytes, s.swap_total_bytes,
                 s.swap_used_bytes, s.disk_total_bytes, s.disk_used_bytes,
@@ -1623,10 +1622,8 @@ mod tests {
             .unwrap();
         let token = hash_token(&credentials.agent_token);
         assert_eq!(
-            storage
-                .emerald_dashboard(90, 10, None)
-                .unwrap()
-                .dashboard()["clients"][&credentials.node_id]["region"],
+            storage.emerald_dashboard(90, 10, None).unwrap().dashboard()["clients"]
+                [&credentials.node_id]["region"],
             ""
         );
 
@@ -1640,10 +1637,7 @@ mod tests {
                     20_000 + u64::try_from(index).unwrap() * 5_000,
                 )
                 .unwrap();
-            let dashboard = storage
-                .emerald_dashboard(90, 10, None)
-                .unwrap()
-                .dashboard();
+            let dashboard = storage.emerald_dashboard(90, 10, None).unwrap().dashboard();
             assert_eq!(dashboard["clients"].as_object().unwrap().len(), 1);
             assert_eq!(dashboard["clients"][&credentials.node_id]["region"], region);
         }
@@ -1925,7 +1919,10 @@ mod tests {
         assert!(unused.node_id.is_none() && !unused.node_active);
         storage.revoke_enrollment(&revoked.id, 3_000).unwrap();
         assert_eq!(
-            storage.inspect_enrollment(&revoked.id).unwrap().expires_at_unix_ms,
+            storage
+                .inspect_enrollment(&revoked.id)
+                .unwrap()
+                .expires_at_unix_ms,
             3_000
         );
         assert!(matches!(

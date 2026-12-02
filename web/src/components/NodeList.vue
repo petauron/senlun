@@ -12,8 +12,8 @@ import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
 import {
-  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatBytesWithConfig as formatBytes,
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,
   getStatus,
