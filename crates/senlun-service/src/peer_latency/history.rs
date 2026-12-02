@@ -114,6 +114,7 @@ pub(crate) fn prune(
     // Prefer the older tiers, and leave further cleanup to the next batch.
     let mut remaining = MAINTENANCE_BATCH as usize;
     for resolution in [HOUR, QUARTER, FINE] {
+        let limit = u32::try_from(remaining).expect("remaining rows cannot exceed the batch");
         remaining -= db.execute(
             "DELETE FROM metrics.peer_probe_buckets
              WHERE (source_id,target_id,resolution_ms,bucket_ms,kind,family) IN (
@@ -121,7 +122,7 @@ pub(crate) fn prune(
                  FROM metrics.peer_probe_buckets
                  WHERE resolution_ms=?1 ORDER BY bucket_ms LIMIT ?2
              )",
-            params![integer(resolution), remaining],
+            params![integer(resolution), limit],
         )?;
         if remaining == 0 {
             break;
