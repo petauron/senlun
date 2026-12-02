@@ -158,7 +158,7 @@ describe('dashboard polling', () => {
     })
     const store = useNodesStore()
     await initApp()
-    const node = () => store.homeNodesByUuid.get('a')
+    const node = () => store.homeNodes.find(item => item.uuid === 'a')
     expect(node()).toMatchObject({ mem_total: 16, swap_total: 4, disk_total: 64 })
 
     mocks.getNodesLatestStatus.mockResolvedValueOnce({
@@ -231,7 +231,7 @@ describe('dashboard polling', () => {
       statuses: { a: initial, b: initial },
     })
     await initApp()
-    expect(store.homeNodesByUuid.get('b')).toMatchObject(initial)
+    expect(store.homeNodes.find(item => item.uuid === 'b')).toMatchObject(initial)
     const pending = deferred<object>()
     mocks.getNodesLatestStatus.mockResolvedValueOnce({ a: latest })
     mocks.getDashboard.mockReturnValueOnce(pending.promise)
@@ -243,15 +243,15 @@ describe('dashboard polling', () => {
       net_out: 0,
       selected_traffic: undefined,
     }
-    expect(store.homeNodesByUuid.get('b')).toMatchObject(cleared)
-    expect(store.homeNodesByUuid.get('a')).toMatchObject(latest)
+    expect(store.homeNodes.find(item => item.uuid === 'b')).toMatchObject(cleared)
+    expect(store.homeNodes.find(item => item.uuid === 'a')).toMatchObject(latest)
     expect(store.homeNodeIds).toEqual(['b', 'a'])
 
     pending.reject(new Error('dashboard unavailable'))
     await vi.advanceTimersByTimeAsync(0)
     expect(mocks.app.connectionError).toBe(true)
-    expect(store.homeNodesByUuid.get('b')).toMatchObject(cleared)
-    expect(store.homeNodesByUuid.get('a')).toMatchObject(latest)
+    expect(store.homeNodes.find(item => item.uuid === 'b')).toMatchObject(cleared)
+    expect(store.homeNodes.find(item => item.uuid === 'a')).toMatchObject(latest)
   })
 
   it.each([
@@ -507,7 +507,7 @@ describe('dashboard polling', () => {
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(9)
     expect(store.detailState?.status).toBe('missing')
     expect(store.nodes).toEqual([])
-    expect(store.homeNodesByUuid.size).toBe(0)
+    expect(store.homeNodes).toHaveLength(0)
   })
 
   it('aborts detail status on logout before accepting a guest response for the same UUID', async () => {
@@ -649,7 +649,7 @@ describe('dashboard polling', () => {
     await syncDashboardRoute('home')
     const store = useNodesStore()
     expect(store.dashboardReady).toBe(true)
-    expect(store.homeNodesByUuid.get(firstId)?.online).toBe(true)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.online).toBe(true)
     expect(mocks.app.connectionError).toBe(false)
     expect(mocks.app.publicSettings).toEqual(previous)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
@@ -727,12 +727,12 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
 
     await vi.advanceTimersByTimeAsync(3000)
-    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(25)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(25)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
 
     await vi.advanceTimersByTimeAsync(3000)
-    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(35)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(35)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
 
@@ -744,7 +744,7 @@ describe('dashboard polling', () => {
     await vi.advanceTimersByTimeAsync(4999)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(1)
-    expect(store.homeNodesByUuid.get(firstId)?.cpu).toBe(45)
+    expect(store.homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(45)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(3)
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
   })
@@ -785,7 +785,7 @@ describe('dashboard polling', () => {
       await vi.advanceTimersByTimeAsync(0)
     }
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
-    expect(useNodesStore().homeNodesByUuid.get(firstId)?.cpu).toBe(42)
+    expect(useNodesStore().homeNodes.find(item => item.uuid === firstId)?.cpu).toBe(42)
 
     await vi.advanceTimersByTimeAsync(1000)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(2)
@@ -951,7 +951,7 @@ describe('dashboard polling', () => {
     auth.loggedIn = false
     auth.epoch += 1
     expect(store.nodes).toHaveLength(0)
-    expect(store.homeNodesByUuid.size).toBe(0)
+    expect(store.homeNodes).toHaveLength(0)
     pending.resolve(kind === 'status'
       ? privateDashboard.statuses
       : privateDashboard)

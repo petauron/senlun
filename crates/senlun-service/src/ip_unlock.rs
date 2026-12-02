@@ -612,7 +612,6 @@ mod tests {
              );
              DROP TABLE metrics.snapshot_rollups;
              DROP TABLE metrics.probe_rollups;
-             DROP TABLE metrics.peer_probe_buckets;
              PRAGMA metrics.user_version=2;
              PRAGMA main.user_version=9;",
         )

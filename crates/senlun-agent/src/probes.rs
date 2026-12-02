@@ -34,7 +34,6 @@ const MAX_PROBE_LATENCY_MS: f64 = 30_000.0;
 pub struct ProbeRunner {
     pub interval: watch::Receiver<Duration>,
     worker: JoinHandle<()>,
-    peer_worker: JoinHandle<()>,
 }
 
 impl ProbeRunner {
@@ -46,11 +45,6 @@ impl ProbeRunner {
     ) -> Result<Self, reqwest::Error> {
         let target_client = target_client()?;
         let (sender, interval) = watch::channel(initial_interval);
-        let peer_worker = tokio::spawn(crate::peer_latency::run(
-            service_client.clone(),
-            service_url.clone(),
-            token.clone(),
-        ));
         let worker = tokio::spawn(run_worker(
             service_client,
             target_client,
@@ -58,18 +52,13 @@ impl ProbeRunner {
             token,
             sender,
         ));
-        Ok(Self {
-            interval,
-            worker,
-            peer_worker,
-        })
+        Ok(Self { interval, worker })
     }
 }
 
 impl Drop for ProbeRunner {
     fn drop(&mut self) {
         self.worker.abort();
-        self.peer_worker.abort();
     }
 }
 
@@ -978,7 +967,7 @@ async fn run_tcp_probe(target: &str, total_timeout: Duration) -> Result<f64, &'s
     .await
 }
 
-pub(crate) fn parse_ping_latency(output: &[u8]) -> Option<f64> {
+fn parse_ping_latency(output: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(output).ok()?;
     for line in text.lines() {
         let value = line

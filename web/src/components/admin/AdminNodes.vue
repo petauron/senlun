@@ -2,7 +2,7 @@
 import type { ComponentPublicInstance } from 'vue'
 import type { RouteLocationNormalized } from 'vue-router'
 import type { ManagedNode } from '@/utils/admin'
-import type { NodeDraftForm, NodeDraftSnapshot } from '@/utils/adminDraft'
+import type { NodeDraftSnapshot } from '@/utils/adminDraft'
 import type { NodeListFilter, NodeRegionFilter } from '@/utils/adminNodes'
 import type { NodeDangerActionKind, PendingUncertainDangerLock } from '@/utils/adminUncertain'
 import type { TagColor } from '@/utils/tagHelper'
@@ -20,7 +20,6 @@ import { useAdminAction } from '@/composables/useAdminAction'
 import { ADMIN_DRAFT_REGISTRY_KEY, useAdminDraftGuard } from '@/composables/useAdminDraftGuard'
 import { useAuthStore } from '@/stores/auth'
 import {
-  cloneNodeDraft,
   createNodeDraftSnapshot,
   formatNodeDraftBackup,
   isNodeDraftDirty,
@@ -31,7 +30,6 @@ import {
   buildNodeRegionFilterOptions,
   filterManagedNodes,
   formatActiveNodeFilterCriteria,
-  formatNodePeerProbeSummary,
   formatNodeQuotaSummary,
   formatNodeRegionBadge,
   hasNodeRegion,
@@ -227,7 +225,7 @@ const isSelectedFilteredOut = computed(() => {
 const showNodeList = computed(() => isDesktop.value || selection.value.mode === 'list')
 const showEditorPane = computed(() => isDesktop.value || selection.value.mode !== 'list')
 
-const draft = ref<NodeDraftForm | null>(null)
+const draft = ref<ManagedNode | null>(null)
 const savedBaseline = ref<NodeDraftSnapshot | null>(null)
 const loadedNodeId = ref<string | null>(null)
 const removedNodeLabel = ref<{ id: string, name: string } | null>(null)
@@ -661,9 +659,9 @@ function clearFiltersAndFocusSearch(): void {
 }
 
 function loadDraftFromSnapshot(nodeId: string, snapshot: NodeDraftSnapshot): void {
-  draft.value = cloneNodeDraft(snapshot.draft)
+  draft.value = { ...snapshot.draft }
   savedBaseline.value = {
-    draft: cloneNodeDraft(snapshot.draft),
+    draft: { ...snapshot.draft },
     expires: snapshot.expires,
     quotaGiB: snapshot.quotaGiB,
   }
@@ -1365,8 +1363,8 @@ async function save(): Promise<void> {
     return
   }
   const billingOffset = unchangedExpiry?.draft.billing_utc_offset_minutes
-  const node: NodeDraftForm = {
-    ...cloneNodeDraft(draft.value),
+  const node: ManagedNode = {
+    ...draft.value,
     public_remark: normalizedRemark,
     expired_at_unix_ms: expiry,
     billing_utc_offset_minutes: draft.value.auto_extend_expiry && expiry != null && !unchangedExpiry?.draft.auto_extend_expiry
@@ -1376,7 +1374,7 @@ async function save(): Promise<void> {
   }
   const submittedExpires = expires.value
   const submittedSnapshot: NodeDraftSnapshot = {
-    draft: cloneNodeDraft(node),
+    draft: { ...node },
     expires: submittedExpires,
     quotaGiB: numericQuota,
   }
@@ -1401,7 +1399,7 @@ async function save(): Promise<void> {
       newTagText.value = ''
       tagError.value = ''
       savedBaseline.value = {
-        draft: cloneNodeDraft(draft.value),
+        draft: { ...draft.value },
         expires: submittedExpires,
         quotaGiB: numericQuota,
       }
@@ -2075,14 +2073,6 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                   {{ summaryNode.public_remark }}
                 </dd>
               </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                <dt class="text-muted-foreground">
-                  节点互测
-                </dt>
-                <dd class="font-medium text-foreground">
-                  {{ formatNodePeerProbeSummary(summaryNode) }}
-                </dd>
-              </div>
               <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
                   本地周期额度
@@ -2296,34 +2286,24 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       />
                       高级配置
                     </span>
-                    <span class="text-xs text-muted-foreground">公网 IP · 互测 · 费用 · 流量校正</span>
+                    <span class="text-xs text-muted-foreground">公网 IP · 费用 · 流量校正</span>
                   </button>
                 </div>
 
                 <div v-show="isDesktop || advancedExpanded" id="node-advanced-panel" class="divide-y divide-border/70">
                   <fieldset :disabled="isNodeConfigLocked" class="m-0 space-y-3 border-0 p-4">
                     <legend class="sr-only">
-                      网络与互测
+                      公网 IP
                     </legend>
                     <h3 class="text-sm font-semibold">
-                      网络与互测
+                      公网 IP
                     </h3>
                     <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                       <label class="grid gap-1.5 text-sm">公网 IPv4（可选）<Input v-model="draft.ipv4" class="h-11" maxlength="15" aria-describedby="node-ip-privacy" /></label>
                       <label class="grid gap-1.5 text-sm">公网 IPv6（可选）<Input v-model="draft.ipv6" class="h-11" maxlength="45" aria-describedby="node-ip-privacy" /></label>
                       <p id="node-ip-privacy" class="text-xs text-muted-foreground sm:col-span-2 lg:col-span-3">
-                        登记地址用于节点互测，启用 IP 信息查询后也用于 Net.Coffee。探测 Agent 仅接收分配的地址，互测面板不显示地址。
+                        启用 IP 信息查询后，登记地址将用于 Net.Coffee 查询。
                       </p>
-                      <label class="grid gap-1.5 text-sm">节点互测协议
-                        <SelectControl v-model="draft.peer_probe.kind" aria-label="节点互测协议" :disabled="isNodeConfigLocked || draft.peer_probe.disabled" :options="[{ value: 'tcp', label: 'TCP 443' }, { value: 'icmp', label: 'ICMP Ping' }]" />
-                      </label>
-                      <label class="grid gap-1.5 text-sm">节点互测地址族
-                        <SelectControl v-model="draft.peer_probe.family" aria-label="节点互测地址族" :disabled="isNodeConfigLocked || draft.peer_probe.disabled" :options="[{ value: 'auto', label: '自动（优先 IPv4）' }, { value: 'ipv4', label: 'IPv4' }, { value: 'ipv6', label: 'IPv6' }]" />
-                      </label>
-                      <label class="flex min-h-11 items-center gap-2 text-sm">
-                        <input v-model="draft.peer_probe.disabled" type="checkbox" class="size-4 accent-primary">
-                        停用此节点的入向互测
-                      </label>
                     </div>
                   </fieldset>
 

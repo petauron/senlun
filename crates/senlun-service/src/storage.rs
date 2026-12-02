@@ -36,7 +36,7 @@ pub(crate) enum DashboardView {
     Emerald,
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 14;
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
 const SNAPSHOT_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
@@ -103,7 +103,6 @@ impl From<rusqlite::Error> for StorageError {
 
 pub(crate) struct Storage {
     connection: Mutex<Connection>,
-    pub(crate) peer_directory: Mutex<Option<crate::peer_latency::CachedDirectory>>,
     path: PathBuf,
 }
 
@@ -247,18 +246,16 @@ impl Storage {
             if version < 13 {
                 migrate_v12_to_v13(&transaction)?;
             }
-            if version < 14 {
-                crate::peer_latency::migrate_history(&transaction)?;
+            if version < 15 {
+                migrate_to_v15(&transaction)?;
             }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             metrics::configure_runtime(&connection)?;
         }
         rollups::initialize_hot(&connection)?;
-        crate::peer_latency::initialize(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
-            peer_directory: Mutex::default(),
             path: path.to_path_buf(),
         })
     }
@@ -522,7 +519,6 @@ impl Storage {
             |row| row.get(0),
         )?;
         transaction.commit()?;
-        crate::peer_latency::invalidate_node(&connection, &node_id);
         Ok(NodeRetirementRecord {
             node_id,
             disabled_at_unix_ms: from_i64(disabled_at),
@@ -536,7 +532,6 @@ impl Storage {
             return Err(StorageError::NotFound);
         }
         transaction.commit()?;
-        crate::peer_latency::invalidate_node(&connection, node_id);
         Ok(())
     }
 
@@ -571,7 +566,6 @@ impl Storage {
         }
         insert_audit_transaction(&transaction, now_ms, "node.delete", node_id)?;
         transaction.commit()?;
-        crate::peer_latency::invalidate_node(&connection, node_id);
         // Control-plane deletion is durable first. Startup retries interrupted
         // metric cleanup, since WAL commits are not atomic across both files.
         metrics::delete_node(&mut connection, node_id)?;
@@ -626,16 +620,11 @@ impl Storage {
         let probe_removed=transaction.execute("DELETE FROM probe_minutes WHERE id IN
             (SELECT id FROM probe_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
         let archived_removed = rollups::tiers::prune(&transaction, cutoff_ms)?;
-        let peer_removed = crate::peer_latency::prune_history(&transaction, now_ms, cutoff_ms)?;
         rollups::flush(&transaction, now_ms, false)?;
         transaction.commit()?;
-        if let Err(error) = crate::peer_latency::prune(&connection, now_ms) {
-            tracing::warn!(%error, "could not prune peer latency cache");
-        }
         Ok(removed
             .saturating_add(probe_removed)
             .saturating_add(archived_removed)
-            .saturating_add(peer_removed)
             .saturating_add(hot_snapshots)
             .saturating_add(hot_probes))
     }
@@ -644,9 +633,8 @@ impl Storage {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let moved = rollups::tiers::compact(&transaction, now_ms)?;
-        let peers_moved = crate::peer_latency::compact_history(&transaction, now_ms)?;
         transaction.commit()?;
-        Ok(moved || peers_moved)
+        Ok(moved)
     }
 
     pub(crate) fn flush_monitoring(
@@ -730,7 +718,7 @@ impl Storage {
         let mut connection = self.connection()?;
         let db = connection.transaction()?;
         let page = query_page(&db, offset, limit, None, PageView::Native, |row| {
-            Ok((client_row(row)?, row.get::<_, u32>(19)?))
+            Ok((client_row(row)?, row.get::<_, u32>(18)?))
         })?;
         let Some(((_, total), _)) = page.first() else {
             let total = db
@@ -863,8 +851,8 @@ impl Storage {
         }
         projection.scores_enabled = clock.scores_enabled;
         let nodes = || page.iter().map(|(client, _)| client.id.as_str());
-        let keys = json!(nodes().collect::<Vec<_>>()).to_string();
         let statuses = if status_view.is_some() {
+            let keys = json!(nodes().collect::<Vec<_>>()).to_string();
             query_latest_statuses(&db, &keys, &clock)?
         } else {
             HashMap::new()
@@ -872,21 +860,6 @@ impl Storage {
         let tasks = crate::control::dashboard_probe_tasks(&db)?;
         let mut probes =
             crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now, config, view)?;
-        let mut peers =
-            crate::peer_latency::load_directory(&db, clock.now, clock.offline_ms, Some(&keys))?;
-        for (client, options) in &page {
-            let online = client
-                .last_seen_at_ms
-                .is_some_and(|seen| clock.now.saturating_sub(seen) <= clock.offline_ms);
-            let peer = crate::peer_latency::PeerNode::from_options(
-                &client.id,
-                client.peer_name.clone(),
-                online,
-                options.as_ref(),
-            );
-            peers.insert(client.id.clone(), peer);
-        }
-        let mut best = crate::peer_latency::best_by_source(&db, &peers, nodes(), clock.now)?;
         let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
             &db,
             page.iter()
@@ -922,7 +895,6 @@ impl Storage {
                 projection.statuses.insert(id.clone(), value);
             }
             value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
-            value["peer_latency"] = json!(best.remove(id));
             projection.addresses.insert(
                 id.clone(),
                 options
@@ -1174,7 +1146,7 @@ const CLIENT_COLUMNS: &str =
     "n.id,n.name,n.agent_version,n.operating_system,n.kernel_version,n.architecture,
     n.cpu_name,n.cpu_cores,n.virtualization,n.region,n.node_group,n.memory_total_bytes,
     n.swap_total_bytes,n.disk_total_bytes,n.created_at_ms,n.updated_at_ms,
-    (SELECT last_seen_at_ms FROM node_state WHERE node_id=n.id),coalesce(json_extract(p.data,'$.name'),n.name)";
+    (SELECT last_seen_at_ms FROM node_state WHERE node_id=n.id)";
 
 fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
     Ok(DashboardClient {
@@ -1195,7 +1167,6 @@ fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
         created_at_ms: from_i64(row.get(15)?),
         updated_at_ms: from_i64(row.get(16)?),
         last_seen_at_ms: row.get::<_, Option<i64>>(17)?.map(from_i64),
-        peer_name: row.get(18)?,
     })
 }
 
@@ -1453,6 +1424,20 @@ fn migrate_v12_to_v13(transaction: &Transaction<'_>) -> Result<(), StorageError>
          UPDATE node_options
          SET data=json_remove(data,'$.traffic_source')
          WHERE json_type(data,'$.traffic_source') IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn migrate_to_v15(transaction: &Transaction<'_>) -> Result<(), StorageError> {
+    transaction.execute_batch(
+        "DROP TABLE IF EXISTS metrics.peer_probe_buckets;
+         UPDATE main.node_options
+         SET data=json_remove(data,'$.peer_probe')
+         WHERE json_type(data,'$.peer_probe') IS NOT NULL;
+         UPDATE main.monitoring_settings
+         SET data=json_remove(data,'$.peer_probe_interval_seconds')
+         WHERE json_type(data,'$.peer_probe_interval_seconds') IS NOT NULL;
+         PRAGMA metrics.user_version=5;",
     )?;
     Ok(())
 }
@@ -1754,8 +1739,6 @@ pub(crate) struct DashboardClient {
     created_at_ms: u64,
     updated_at_ms: u64,
     last_seen_at_ms: Option<u64>,
-    #[serde(skip)]
-    peer_name: String,
 }
 
 impl DashboardClient {

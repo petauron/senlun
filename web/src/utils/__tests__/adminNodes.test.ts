@@ -4,7 +4,6 @@ import {
   buildNodeRegionFilterOptions,
   filterManagedNodes,
   formatActiveNodeFilterCriteria,
-  formatNodePeerProbeSummary,
   formatNodeQuotaSummary,
   formatNodeRegionBadge,
   hasNodeRegion,
@@ -201,23 +200,7 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     expect(NODE_DANGER_ACTIONS.revoke.description('Alpha SG')).toContain('不会因重新注册恢复')
   })
 
-  it('formats node peer probe and traffic quota summaries from ManagedNode fields', () => {
-    expect(formatNodePeerProbeSummary(makeNode())).toBe('TCP 443 · 自动（优先 IPv4）')
-    expect(formatNodePeerProbeSummary(makeNode({
-      peer_probe: {
-        kind: 'icmp',
-        family: 'ipv6',
-        disabled: false,
-      },
-    }))).toBe('ICMP Ping · IPv6')
-    expect(formatNodePeerProbeSummary(makeNode({
-      peer_probe: {
-        kind: 'tcp',
-        family: 'ipv4',
-        disabled: true,
-      },
-    }))).toBe('已停用')
-
+  it('formats node traffic quota summaries from ManagedNode fields', () => {
     expect(formatNodeQuotaSummary(makeNode({
       traffic_limit_bytes: 0,
       traffic_reset_day: 1,

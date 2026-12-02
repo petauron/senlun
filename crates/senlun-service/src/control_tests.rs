@@ -1499,7 +1499,6 @@ fn slow_reporting_extends_the_offline_window_consistently() {
             site_name: "Senlun".into(),
             private_site: true,
             agent_interval_seconds: 300,
-            peer_probe_interval_seconds: None,
             ip_info_enabled: false,
             daily_exchange_rates: false,
             earth_view_mode: crate::control::EarthViewMode::Earth,
@@ -1851,7 +1850,6 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
             "created_at_unix_ms": 15, "finished_at_unix_ms": 0
         }])
     );
-    assert!(client["peer_latency"].is_null());
     for node in [&first, &second] {
         let ids = std::slice::from_ref(&node.node_id);
         let singleton = storage

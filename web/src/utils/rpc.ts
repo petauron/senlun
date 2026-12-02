@@ -76,34 +76,6 @@ export interface ReturnRouteCheck {
   finished_at_unix_ms: number
 }
 
-export interface PeerLatency {
-  node_id: string
-  name: string
-  kind: 'tcp' | 'icmp' | null
-  family: 4 | 6 | null
-  status: 'ready' | 'pending' | 'offline' | 'stale' | 'unconfigured' | 'unsupported_family' | 'timeout' | 'unavailable' | 'failed'
-  latency_ms: number | null
-  expires_at_unix_ms: number | null
-}
-
-export interface PeerHistoryPoint {
-  bucket_unix_ms: number
-  family: 4 | 6
-  kind: 'tcp' | 'icmp'
-  latency_ms: number | null
-  successes: number
-  timeouts: number
-  failures: number
-  unavailable: number
-}
-
-export interface PeerHistory {
-  start_unix_ms: number
-  end_unix_ms: number
-  bucket_ms: number
-  points: PeerHistoryPoint[]
-}
-
 export interface GoogleUnlockStatus {
   status: 'normal' | 'china' | 'captcha' | 'unknown'
   region?: string | null
@@ -133,7 +105,6 @@ export interface IpUnlockCheck {
 }
 
 export interface Client {
-  peer_latency?: PeerLatency | null
   ip_unlock_checks?: IpUnlockCheck[]
   ip_unlock_capability?: 'ready' | 'unavailable' | 'upgrade_required'
   ip_unlocks?: IpUnlockReport[]

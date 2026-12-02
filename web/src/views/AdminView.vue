@@ -42,7 +42,6 @@ const settings = ref<SiteSettings>(normalizeSiteSettings({
   site_name: 'Senlun',
   private_site: true,
   agent_interval_seconds: 3,
-  peer_probe_interval_seconds: 60,
   earth_view_mode: 'maps',
 }))
 const savedSettings = ref<SiteSettings | null>(null)
@@ -476,27 +475,6 @@ async function logout(): Promise<void> {
                       step="1"
                       class="h-10"
                       aria-describedby="site-agent-interval-hint"
-                      required
-                    />
-                  </div>
-                  <div class="grid gap-2 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_13rem] sm:items-center sm:gap-4">
-                    <div class="space-y-0.5">
-                      <label for="site-peer-interval" class="block text-sm font-medium">
-                        节点互测间隔（秒）
-                      </label>
-                      <p id="site-peer-interval-hint" class="text-xs text-muted-foreground">
-                        范围 5–300 秒
-                      </p>
-                    </div>
-                    <Input
-                      id="site-peer-interval"
-                      v-model="settings.peer_probe_interval_seconds"
-                      type="number"
-                      min="5"
-                      max="300"
-                      step="1"
-                      class="h-10"
-                      aria-describedby="site-peer-interval-hint"
                       required
                     />
                   </div>
