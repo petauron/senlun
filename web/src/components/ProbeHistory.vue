@@ -13,6 +13,7 @@ import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { fetchProbeHistory } from '@/utils/admin'
 import {
+  DETAIL_HISTORY_HOURS,
   DETAIL_RANGE_TAB_PILL,
   DETAIL_RANGE_TAB_TRIGGER,
   DETAIL_RANGE_TABS_LIST_BLUR,
@@ -35,9 +36,8 @@ const props = withDefaults(defineProps<{
 })
 const app = useAppStore()
 const { pickSurfaceClass } = useBackgroundSurface()
-const presetRanges = [1, 6, 12, 24, 72, 168]
 const configuredHours = app.publicSettings?.theme_settings?.pingChartDefaultHours
-const defaultHours = typeof configuredHours === 'number' && presetRanges.includes(configuredHours)
+const defaultHours = typeof configuredHours === 'number' && DETAIL_HISTORY_HOURS.includes(configuredHours)
   ? configuredHours
   : 1
 const hours = ref(props.selectedHours ?? defaultHours)
@@ -59,7 +59,7 @@ const filenameUnsafeChars = /[^\w-]/g
 const spreadsheetFormulaPrefix = /^\s*[-=+@]/
 const availableRanges = computed(() => {
   const max = app.publicSettings?.ping_record_preserve_time ?? 168
-  const presets = presetRanges.filter(range => range <= max)
+  const presets = DETAIL_HISTORY_HOURS.filter(range => range <= max)
   if (max > 1 && !presets.includes(max))
     presets.push(max)
   return presets
@@ -72,6 +72,12 @@ const refreshIntervalSeconds = computed(() => {
 })
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 const data = shallowRef<ProbeHistory | null>(null)
+const chartStart = computed(() => {
+  const history = data.value
+  if (!history || props.selectedHours === undefined)
+    return history?.range_start_unix_ms
+  return Math.min(history.range_start_unix_ms, history.range_end_unix_ms - props.selectedHours * 3_600_000)
+})
 const loading = ref(false)
 const error = ref('')
 let controller: AbortController | null = null
@@ -816,7 +822,7 @@ function chartOption(mode: 'combined' | 'latency' | 'failure'): EChartsOption {
     },
     xAxis: {
       type: 'time',
-      min: data.value?.range_start_unix_ms,
+      min: chartStart.value,
       max: data.value?.range_end_unix_ms,
       axisLabel: { fontSize: 11, color: secondary, margin: 12 },
       axisLine: {
@@ -1167,7 +1173,7 @@ function exportPng(): void {
             </details>
           </section>
         </div>
-        <details v-if="recent.length" class="relative rounded-md border p-3 bg-background/50">
+        <details v-if="!detailInteractions && recent.length" class="relative rounded-md border p-3 bg-background/50">
           <summary class="cursor-pointer text-sm font-medium">
             查看最近 {{ recent.length }} 条记录
           </summary>

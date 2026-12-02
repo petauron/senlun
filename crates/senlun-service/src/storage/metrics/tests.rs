@@ -268,6 +268,43 @@ fn newer_version_of_either_file_fails_closed() {
 }
 
 #[test]
+fn migrating_the_v13_pair_preserves_the_previous_schema_in_its_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let control = directory.path().join("senlun.db");
+    let maximum_size = 64 * 1024 * 1024;
+    let storage = super::super::Storage::open(&control, maximum_size).unwrap();
+    {
+        let db = storage.connection().unwrap();
+        db.execute_batch(
+            "DROP TABLE metrics.peer_probe_buckets;
+             PRAGMA main.user_version=13;
+             PRAGMA metrics.user_version=3;",
+        )
+        .unwrap();
+    }
+    drop(storage);
+
+    let storage = super::super::Storage::open(&control, maximum_size).unwrap();
+    let db = storage.connection().unwrap();
+    validate_pair(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM metrics.peer_probe_buckets", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0,
+    );
+    let backup = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|entry| entry.is_dir() && entry.join("manifest.json").is_file())
+        .expect("paired migration backup");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(backup.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["control_schema"], 13);
+    assert_eq!(manifest["metrics_schema"], 3);
+}
+
+#[test]
 fn interrupted_delete_cleanup_removes_all_node_metrics() {
     let (_directory, _path, mut db) = legacy_store();
     split(&mut db).unwrap();

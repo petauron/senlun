@@ -48,7 +48,6 @@ impl ProbeRunner {
         let (sender, interval) = watch::channel(initial_interval);
         let peer_worker = tokio::spawn(crate::peer_latency::run(
             service_client.clone(),
-            target_client.clone(),
             service_url.clone(),
             token.clone(),
         ));
@@ -914,7 +913,7 @@ where
     .unwrap_or(Err("timeout"))
 }
 
-pub(crate) async fn measure_tcp(target: &str, timeout: Duration) -> Result<f64, &'static str> {
+async fn measure_tcp(target: &str, timeout: Duration) -> Result<f64, &'static str> {
     let (host, port) = parse_tcp_target(target)?;
     // Match Komari's first-address choice and exclude name resolution from
     // the measured latency. Bound DNS and connect together per attempt.
@@ -979,7 +978,7 @@ async fn run_tcp_probe(target: &str, total_timeout: Duration) -> Result<f64, &'s
     .await
 }
 
-fn parse_ping_latency(output: &[u8]) -> Option<f64> {
+pub(crate) fn parse_ping_latency(output: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(output).ok()?;
     for line in text.lines() {
         let value = line

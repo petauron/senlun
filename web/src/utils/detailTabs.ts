@@ -1,3 +1,5 @@
+export const DETAIL_HISTORY_HOURS = [1, 6, 12, 24, 72, 168]
+
 export const DETAIL_RANGE_TABS_LIST_BASE = 'relative isolate inline-flex h-auto w-max min-w-fit items-center gap-0.5 rounded-md bg-transparent p-0 group-data-horizontal/tabs:h-auto before:pointer-events-none before:absolute before:inset-x-0 before:top-1/2 before:-z-10 before:h-9 before:-translate-y-1/2 before:rounded-md sm:gap-0 sm:p-[3px] sm:before:hidden sm:group-data-horizontal/tabs:h-8'
 
 export const DETAIL_RANGE_TABS_LIST_PLAIN = `${DETAIL_RANGE_TABS_LIST_BASE} before:bg-background/60 sm:bg-background/60`

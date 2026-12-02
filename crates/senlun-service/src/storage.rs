@@ -36,7 +36,7 @@ pub(crate) enum DashboardView {
     Emerald,
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
 const SNAPSHOT_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
@@ -246,6 +246,9 @@ impl Storage {
             }
             if version < 13 {
                 migrate_v12_to_v13(&transaction)?;
+            }
+            if version < 14 {
+                crate::peer_latency::migrate_history(&transaction)?;
             }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
@@ -623,6 +626,7 @@ impl Storage {
         let probe_removed=transaction.execute("DELETE FROM probe_minutes WHERE id IN
             (SELECT id FROM probe_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
         let archived_removed = rollups::tiers::prune(&transaction, cutoff_ms)?;
+        let peer_removed = crate::peer_latency::prune_history(&transaction, now_ms, cutoff_ms)?;
         rollups::flush(&transaction, now_ms, false)?;
         transaction.commit()?;
         if let Err(error) = crate::peer_latency::prune(&connection, now_ms) {
@@ -631,6 +635,7 @@ impl Storage {
         Ok(removed
             .saturating_add(probe_removed)
             .saturating_add(archived_removed)
+            .saturating_add(peer_removed)
             .saturating_add(hot_snapshots)
             .saturating_add(hot_probes))
     }
@@ -639,8 +644,9 @@ impl Storage {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let moved = rollups::tiers::compact(&transaction, now_ms)?;
+        let peers_moved = crate::peer_latency::compact_history(&transaction, now_ms)?;
         transaction.commit()?;
-        Ok(moved)
+        Ok(moved || peers_moved)
     }
 
     pub(crate) fn flush_monitoring(

@@ -1,6 +1,6 @@
 import type { RecordFormat } from '../recordHelper'
 import { describe, expect, it } from 'vitest'
-import { alignRecordsToTimeWindow, cutPeakValues } from '../recordHelper'
+import { alignRecordsToTimeWindow, cutPeakValues, historyResolutionLabel } from '../recordHelper'
 
 const minute = 60_000
 const start = Date.parse('2026-01-01T00:00:00.000Z')
@@ -32,6 +32,10 @@ function record(minuteOffset: number, cpu: number | null): RecordFormat {
 }
 
 const emptyRecord = record(0, null)
+
+it('labels the width of a fifteen-minute history bucket', () => {
+  expect(historyResolutionLabel(15 * minute)).toBe('15 分钟')
+})
 
 describe('alignRecordsToTimeWindow', () => {
   it('keeps the offline tail as null through the requested end', () => {

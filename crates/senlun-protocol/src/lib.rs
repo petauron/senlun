@@ -282,7 +282,8 @@ pub struct AgentTaskBatch {
     pub ip_unlock: Option<IpUnlockTask>,
 }
 
-pub const PEER_PROBE_SCHEMA_VERSION: u16 = 1;
+pub const LEGACY_PEER_PROBE_SCHEMA_VERSION: u16 = 1;
+pub const PEER_PROBE_SCHEMA_VERSION: u16 = 2;
 pub const MAX_PEER_PROBE_BATCH: usize = 32;
 pub const MAX_PEER_PROBE_TARGETS: usize = 99;
 pub const DEFAULT_PEER_PROBE_INTERVAL_SECONDS: u64 = 60;
@@ -297,6 +298,46 @@ pub enum PeerProbeKind {
     Icmp,
 }
 
+/// Address families the source can route to in its current network context.
+/// Advertised on the plan request without changing the plan or batch schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerProbeFamilies {
+    None,
+    Ipv4,
+    Ipv6,
+    Both,
+}
+
+impl PeerProbeFamilies {
+    pub fn from_routes(ipv4: bool, ipv6: bool) -> Self {
+        match (ipv4, ipv6) {
+            (false, false) => Self::None,
+            (true, false) => Self::Ipv4,
+            (false, true) => Self::Ipv6,
+            (true, true) => Self::Both,
+        }
+    }
+
+    pub fn as_query(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn supports(self, address: std::net::IpAddr) -> bool {
+        match self {
+            Self::None => false,
+            Self::Ipv4 => address.is_ipv4(),
+            Self::Ipv6 => address.is_ipv6(),
+            Self::Both => true,
+        }
+    }
+}
+
 /// The Service resolves registered numeric addresses. Agents never choose a
 /// hostname or port for this probe class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +348,23 @@ pub struct PeerProbeTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_address: Option<std::net::IpAddr>,
     pub kind: PeerProbeKind,
+}
+
+impl PeerProbeTarget {
+    pub fn supports_families(&self, families: PeerProbeFamilies) -> bool {
+        families.supports(self.address)
+            || self
+                .fallback_address
+                .is_some_and(|ip| families.supports(ip))
+    }
+
+    pub fn with_families(mut self, families: PeerProbeFamilies) -> Option<Self> {
+        self.fallback_address = self.fallback_address.filter(|&ip| families.supports(ip));
+        if !families.supports(self.address) {
+            self.address = self.fallback_address.take()?;
+        }
+        Some(self)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -334,6 +392,27 @@ pub struct PeerProbeSample {
     pub node_id: String,
     pub address: std::net::IpAddr,
     pub kind: PeerProbeKind,
+    pub status: PeerProbeStatus,
+    pub latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate: Option<PeerProbeObservation>,
+}
+
+impl PeerProbeSample {
+    pub fn observation(&self) -> PeerProbeObservation {
+        PeerProbeObservation {
+            address: self.address,
+            status: self.status,
+            latency_ms: self.latency_ms,
+        }
+    }
+}
+
+/// The other attempted family. The main sample remains the current result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerProbeObservation {
+    pub address: std::net::IpAddr,
     pub status: PeerProbeStatus,
     pub latency_ms: Option<f64>,
 }
