@@ -8,10 +8,8 @@ import { RpcError } from '../rpc'
 
 const mocks = vi.hoisted(() => ({
   getDashboard: vi.fn(),
-  getNodes: vi.fn(),
   getNodesLatestStatus: vi.fn(),
   getPublicSettings: vi.fn(),
-  close: vi.fn(),
   app: { publicSettings: null as null | { theme_settings: { dataUpdateInterval: number } }, connectionError: false, loading: true },
 }))
 
@@ -35,9 +33,7 @@ vi.mock('@/utils/rpc', () => ({
   },
   getSharedRpc: () => ({
     getDashboard: mocks.getDashboard,
-    getNodes: mocks.getNodes,
     getNodesLatestStatus: mocks.getNodesLatestStatus,
-    close: mocks.close,
   }),
 }))
 
@@ -68,10 +64,8 @@ beforeEach(() => {
   page = new FakeDocument()
   vi.stubGlobal('document', page)
   mocks.getDashboard.mockReset().mockResolvedValue({ clients: {}, statuses: {} })
-  mocks.getNodes.mockReset().mockResolvedValue(null)
   mocks.getNodesLatestStatus.mockReset().mockResolvedValue({})
   mocks.getPublicSettings.mockReset().mockResolvedValue({ theme_settings: {} })
-  mocks.close.mockReset()
   mocks.app.publicSettings = null
   mocks.app.connectionError = false
   mocks.app.loading = true
@@ -333,7 +327,6 @@ describe('dashboard polling', () => {
     expect(mocks.getDashboard).toHaveBeenCalledTimes(2)
     await vi.advanceTimersByTimeAsync(3000)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(3)
-    expect(mocks.getNodes).not.toHaveBeenCalled()
   })
 
   it('rebuilds equal-weight home membership in response order after direct detail', async () => {
@@ -526,7 +519,7 @@ describe('dashboard polling', () => {
     expect(store.detailState?.status).toBe('missing')
     pending.reject(new RpcError(401, 'old session'))
     await vi.advanceTimersByTimeAsync(0)
-    expect(mocks.close).not.toHaveBeenCalled()
+    expect(getInitManager()).not.toBeNull()
     expect(mocks.app.connectionError).toBe(false)
     expect(store.nodes).toEqual([])
   })
@@ -605,7 +598,6 @@ describe('dashboard polling', () => {
     expect(mocks.getPublicSettings).toHaveBeenCalledTimes(2)
     expect(mocks.getDashboard).not.toHaveBeenCalled()
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
-    expect(mocks.getNodes).not.toHaveBeenCalled()
   })
 
   it('reloads public settings after login even when the store retains the previous session', async () => {
@@ -880,7 +872,7 @@ describe('dashboard polling', () => {
     await initApp()
     mocks.getNodesLatestStatus.mockRejectedValueOnce(new RpcError(401, 'Unauthorized'))
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(mocks.close).toHaveBeenCalledTimes(1)
+    expect(getInitManager()).toBeNull()
     expect(useNodesStore().nodes).toHaveLength(0)
     expect(mocks.getNodesLatestStatus).toHaveBeenCalledTimes(1)
     expect(mocks.getDashboard).toHaveBeenCalledTimes(1)

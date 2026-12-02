@@ -38,8 +38,7 @@ export function createSyntheticNodeRpc(
     const uuid = body?.params?.uuid
     const dashboard = body?.method === 'common:getDashboard'
     const latest = body?.method === 'common:getNodesLatestStatus'
-    const singleClient = body?.method === 'common:getNodes' && Boolean(uuid)
-    if (!body || (!dashboard && !latest && !singleClient) || (uuid && !overrides.some(node => node.uuid === uuid))) {
+    if (!body || (!dashboard && !latest) || (uuid && !overrides.some(node => node.uuid === uuid))) {
       await route.continue()
       return
     }
@@ -49,7 +48,7 @@ export function createSyntheticNodeRpc(
       postData: {
         jsonrpc: '2.0',
         id: body.id,
-        method: singleClient ? 'common:getDashboard' : body.method,
+        method: body.method,
         params: { view: body.params?.view },
       },
     })
@@ -98,12 +97,9 @@ export function createSyntheticNodeRpc(
       }
     }
     const statuses = projectStatuses(original.statuses, uuid)
-    const result = singleClient && uuid
-      ? clients[uuid] ?? null
-      : { ...original, clients, statuses }
     await route.fulfill({
       response,
-      json: { ...payload, result },
+      json: { ...payload, result: { ...original, clients, statuses } },
     })
   }
 }

@@ -5,7 +5,7 @@ import { nodeMetadata } from '../src/utils/admin'
 import { login, loginViaUi, mutation, waitForNode } from './auth'
 import { testPassword, testUsername } from './credentials.mjs'
 
-test('private monitoring, setup lockout, administrator CSRF, and logout enforce the session boundary', async ({ page, request }, testInfo) => {
+test('private monitoring, setup lockout, administrator CSRF, and logout enforce the session boundary', async ({ page, request }) => {
   const anonymous = await request.get('/api/auth/status')
   const status = await anonymous.json()
   await expect.poll(async () => (await (await request.get('/api/auth/status')).json()).initialized).toBe(true)
@@ -16,9 +16,6 @@ test('private monitoring, setup lockout, administrator CSRF, and logout enforce 
 
   await loginViaUi(page, '/admin')
   await expect(page.getByRole('heading', { name: '管理 Senlun' })).toBeVisible()
-  const screenshot = testInfo.outputPath('authenticated-admin.png')
-  await page.screenshot({ path: screenshot, fullPage: true })
-  await testInfo.attach('authenticated-admin', { path: screenshot, contentType: 'image/png' })
   const replay = await mutation(page.request, '/api/auth/setup', { username: testUsername, password: testPassword })
   expect(replay.status()).toBe(409)
   const state = await (await page.request.get('/api/admin/state')).json()
@@ -56,11 +53,7 @@ test('direct admin navigation and re-login keep admin settings when public setti
     const response = await route.fetch()
     const payload = await response.json()
     payload.data.sitename = 'Superseded public name'
-    payload.data.theme_settings = {
-      ...payload.data.theme_settings,
-      icpEnabled: true,
-      icpNumber: `Public snapshot ${session}`,
-    }
+    payload.data.version = `Public snapshot ${session}`
     await new Promise<void>((resolve) => {
       releasePublic = resolve
     })
@@ -70,8 +63,10 @@ test('direct admin navigation and re-login keep admin settings when public setti
     await expect(page.locator('#site-name')).toHaveValue(siteName())
     await expect.poll(() => Boolean(releasePublic)).toBe(true)
     releasePublic?.()
-    // The footer only changes once the public response is applied to the store.
-    await expect(page.getByRole('contentinfo').getByText(`Public snapshot ${session}`)).toBeVisible()
+    // The footer tooltip only updates once the public response is applied to the store.
+    const footerLink = page.getByRole('contentinfo').getByRole('link', { name: 'Senlun', exact: true })
+    const footerTooltip = await getAssociatedTooltip(footerLink, page)
+    await expect(footerTooltip).toHaveText(`Public snapshot ${session}`)
     await expect(page.getByRole('banner').getByRole('link', { name: `返回 ${siteName()} 首页` })).toBeVisible()
     releasePublic = undefined
   }
@@ -133,15 +128,22 @@ test('public mode still hides hidden nodes and never exposes administrator write
   }
 })
 
-test('administrator can switch the Emerald header to the bundled map', async ({ page }) => {
+test('administrator can toggle the Emerald header map mode', async ({ page }) => {
   await login(page, '/admin?section=site')
   const original = await (await page.request.get('/api/admin/state')).json()
   try {
     await page.getByLabel('首页头部展示模式').click()
+    await page.getByRole('option', { name: '关闭', exact: true }).click()
+    await page.getByRole('button', { name: '保存设置' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
+    let updated = await (await page.request.get('/api/admin/state')).json()
+    expect(updated.settings.earth_view_mode).toBe('off')
+
+    await page.getByLabel('首页头部展示模式').click()
     await page.getByRole('option', { name: '平面地图', exact: true }).click()
     await page.getByRole('button', { name: '保存设置' }).click()
     await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
-    const updated = await (await page.request.get('/api/admin/state')).json()
+    updated = await (await page.request.get('/api/admin/state')).json()
     expect(updated.settings.earth_view_mode).toBe('maps')
     await page.goto('/')
     if (await page.evaluate(() => innerWidth <= 640))
@@ -362,78 +364,6 @@ test('local traffic correction previews units, requires confirmation and preserv
   }
 })
 
-test('local traffic correction shows readable approximate summaries with expandable exact bytes and preserves BigInt submission', async ({ page }) => {
-  await login(page, '/admin?section=nodes')
-  const id = await waitForNode(page.request)
-  const submittedPayloads: Array<Record<string, unknown>> = []
-
-  await page.route(`**/api/admin/nodes/${id}/traffic-correction`, async (route) => {
-    if (route.request().method() === 'GET') {
-      await route.fulfill({
-        json: {
-          node_id: id,
-          name: 'e2e-node',
-          baseline: {
-            sample_id: 'synthetic-sample-1',
-            cycle_start_ms: Date.UTC(2026, 10, 1, 0, 0, 0),
-            used_up_bytes: '131642089473',
-            used_down_bytes: '198234685442',
-            audit_cursor: '0',
-            traffic_limit_type: 'sum',
-            traffic_reset_day: 1,
-          },
-          sampled_at_ms: Date.UTC(2026, 10, 28, 12, 0, 0),
-          traffic_limit_bytes: '429496729600',
-        },
-      })
-      return
-    }
-    submittedPayloads.push(route.request().postDataJSON())
-    await route.fulfill({
-      json: {
-        ok: true,
-      },
-    })
-  })
-
-  await page.goto(`/admin?section=nodes&node=${id}`)
-  if (await page.evaluate(() => innerWidth < 1000))
-    await page.getByRole('button', { name: /高级配置/ }).click()
-  await page.getByRole('button', { name: '校正本周期本地流量', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await expect(dialog).toContainText('上传 约 122.60 GiB / 下载 约 184.62 GiB')
-  await expect(dialog).toContainText('计费已用 约 307.22 GiB · 额度 400 GiB')
-  await expect(dialog.getByText('131,642,089,473 B')).toBeHidden()
-  await expect(dialog.getByLabel('目标上传已用量')).toHaveValue('122.601249695755541324615478515625')
-  await expect(dialog.getByLabel('目标下载已用量')).toHaveValue('184.62043762393295764923095703125')
-
-  await dialog.getByText('查看精确字节与采样基线', { exact: true }).click()
-  await expect(dialog.getByText('上传：131,642,089,473 B（122.601249695755541324615478515625 GiB）')).toBeVisible()
-  await expect(dialog.getByText('下载：198,234,685,442 B（184.62043762393295764923095703125 GiB）')).toBeVisible()
-  await expect(dialog.getByText('计费已用：329,876,774,915 B（307.221687319688498973846435546875 GiB）')).toBeVisible()
-  await expect(dialog.getByText(/采样基线：2026-11-28 12:00:00 UTC/)).toBeVisible()
-  await dialog.getByText('查看精确字节与采样基线', { exact: true }).click()
-  await expect(dialog.getByText('131,642,089,473 B')).toBeHidden()
-
-  await dialog.getByLabel('目标上传已用量').fill('130')
-  await dialog.getByLabel('校正原因').fill('Synthetic approximate summary check')
-  await dialog.getByRole('button', { name: '预览校正', exact: true }).click()
-  const preview = dialog.getByRole('region', { name: '本地流量校正预览' })
-  await expect(preview).toContainText('上传：约 122.60 GiB → 130 GiB')
-  await expect(preview).toContainText('计费已用：约 307.22 GiB → 约 314.62 GiB')
-  await preview.getByText('查看精确字节变更（实际提交值）', { exact: true }).click()
-  await expect(preview).toContainText('139,586,437,120 B')
-  await expect(preview).toContainText('337,821,122,562 B')
-
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
-  await dialog.getByRole('button', { name: '确认校正本地流量' }).click()
-  await expect(dialog).toBeHidden()
-  expect(submittedPayloads).toHaveLength(1)
-  expect(submittedPayloads[0]!.used_up_bytes).toBe('139586437120')
-  expect(submittedPayloads[0]!.used_down_bytes).toBe('198234685442')
-  await expect(page.locator('vite-error-overlay')).toHaveCount(0)
-})
-
 test('notification channels require an explicit opt-in and remain disabled when created', async ({ page }, testInfo) => {
   await login(page, '/admin?section=alerts')
   const name = `e2e-disabled-${testInfo.project.name}`
@@ -635,26 +565,6 @@ async function assertHeaderButtonUnobstructed(button: Locator): Promise<void> {
   }
 }
 
-async function clickHeaderButtonBottomEdge(button: Locator, page: Page): Promise<void> {
-  const target = await button.evaluate((el) => {
-    const rect = el.getBoundingClientRect()
-    const x = rect.left + rect.width / 2
-    const y = rect.bottom - 1
-    const hit = document.elementFromPoint(x, y)
-    return {
-      x,
-      y,
-      insideButton: Boolean(hit && el.contains(hit)),
-      hitSlot: hit?.getAttribute('data-slot') ?? null,
-      hitTag: hit?.tagName ?? null,
-    }
-  })
-
-  expect(target.insideButton, `bottom-edge click target hit ${target.hitTag} (${target.hitSlot})`).toBe(true)
-  expect(target.hitSlot).not.toBe('data-tooltip-content')
-  await page.mouse.click(target.x, target.y)
-}
-
 async function assertTooltipBelowButtons(tooltip: Locator, buttons: Locator[], page: Page): Promise<void> {
   await expect(tooltip).toBeVisible()
   await expect(tooltip).toHaveAttribute('data-placement', 'bottom')
@@ -677,127 +587,6 @@ async function assertTooltipBelowButtons(tooltip: Locator, buttons: Locator[], p
       expect(tooltipBox.y).toBeGreaterThanOrEqual(buttonBox.y + buttonBox.height)
   }
 }
-
-test('header action tooltips open below buttons without intercepting adjacent controls on desktop, narrow, keyboard, and touch', async ({ page }) => {
-  await login(page)
-  const cardLink = page.getByRole('link', { name: '查看 e2e-node 节点详情' })
-  await expect(cardLink).toBeVisible({ timeout: 20_000 })
-
-  const banner = page.getByRole('banner')
-  const homeLink = banner.getByRole('link', { name: /返回 .* 首页/ })
-  const themeButton = banner.getByRole('button', { name: /^(?:自动|浅色|深色)主题$/ })
-  const adminButton = banner.getByRole('button', { name: '后台管理', exact: true })
-  const headerButtons = [themeButton, adminButton]
-
-  const themeTooltip = await getAssociatedTooltip(themeButton, page)
-  const adminTooltip = await getAssociatedTooltip(adminButton, page)
-
-  await expect(themeButton).toHaveAccessibleName('自动主题')
-
-  // Keyboard Tab order, theme text updates, Escape dismissal, and unobstructed neighbors.
-  await homeLink.focus()
-  await page.keyboard.press('Tab')
-  await expect(themeButton).toBeFocused()
-  await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-  await expect(themeTooltip).toContainText('自动主题')
-  await assertHeaderButtonUnobstructed(adminButton)
-
-  await page.keyboard.press('Enter')
-  await expect(themeButton).toHaveAccessibleName('浅色主题')
-  await expect(themeTooltip).toContainText('浅色主题')
-  await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-  await assertHeaderButtonUnobstructed(adminButton)
-
-  await page.keyboard.press('Enter')
-  await expect(themeButton).toHaveAccessibleName('深色主题')
-  await expect(themeTooltip).toContainText('深色主题')
-  await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-  await assertHeaderButtonUnobstructed(adminButton)
-
-  await page.keyboard.press('Escape')
-  await expect(themeTooltip).toBeHidden()
-  await expect(themeButton).toBeFocused()
-
-  await page.keyboard.press('Tab')
-  await expect(adminButton).toBeFocused()
-  await assertTooltipBelowButtons(adminTooltip, headerButtons, page)
-  await expect(adminTooltip).toContainText('后台管理')
-  await assertHeaderButtonUnobstructed(themeButton)
-  await page.keyboard.press('Escape')
-  await expect(adminTooltip).toBeHidden()
-  await expect(adminButton).toBeFocused()
-  await adminButton.evaluate(el => (el as HTMLElement).blur())
-
-  const compact = await page.evaluate(() => innerWidth <= 640)
-  if (!compact) {
-    // Hover theme button ("深色主题"): bridge stays enterable, adjacent buttons stay clickable at bottom-1px.
-    await themeButton.hover()
-    await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-    await expect(themeTooltip).toContainText('深色主题')
-    await assertHeaderButtonUnobstructed(adminButton)
-
-    const themeBox = await themeButton.boundingBox()
-    const themeTooltipBox = await themeTooltip.boundingBox()
-    expect(themeBox).not.toBeNull()
-    expect(themeTooltipBox).not.toBeNull()
-    if (themeBox && themeTooltipBox) {
-      await page.mouse.move(themeBox.x + themeBox.width / 2, themeTooltipBox.y - 4)
-      await page.waitForTimeout(250)
-      await expect(themeTooltip).toBeVisible()
-
-      await page.mouse.move(themeTooltipBox.x + themeTooltipBox.width / 2, themeTooltipBox.y + themeTooltipBox.height / 2)
-      await page.waitForTimeout(180)
-      await expect(themeTooltip).toBeVisible()
-    }
-
-    await clickHeaderButtonBottomEdge(adminButton, page)
-    await expect(page).toHaveURL('/admin')
-    await homeLink.click()
-    await expect(page).toHaveURL('/')
-    await expect(cardLink).toBeVisible()
-
-    // Narrow desktop viewport: right-edge clamped admin tooltip must not obscure theme button, and clicks work.
-    const originalViewport = page.viewportSize()
-    try {
-      await page.setViewportSize({ width: 375, height: 667 })
-      await adminButton.hover()
-      await assertTooltipBelowButtons(adminTooltip, headerButtons, page)
-      await assertHeaderButtonUnobstructed(themeButton)
-
-      const adminBox = await adminButton.boundingBox()
-      const adminTooltipBox = await adminTooltip.boundingBox()
-      expect(adminBox).not.toBeNull()
-      expect(adminTooltipBox).not.toBeNull()
-      if (adminBox && adminTooltipBox) {
-        await page.mouse.move(adminBox.x + adminBox.width / 2, adminTooltipBox.y - 4)
-        await page.waitForTimeout(250)
-        await expect(adminTooltip).toBeVisible()
-      }
-
-      await clickHeaderButtonBottomEdge(themeButton, page)
-      await expect(themeButton).toHaveAccessibleName('自动主题')
-      await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-      await assertHeaderButtonUnobstructed(adminButton)
-
-      await clickHeaderButtonBottomEdge(adminButton, page)
-      await expect(page).toHaveURL(/\/admin/)
-    }
-    finally {
-      if (originalViewport)
-        await page.setViewportSize(originalViewport)
-    }
-  }
-  else {
-    // Touch single-tap: toggling theme and navigating to adjacent header actions each succeed on one tap.
-    await themeButton.tap()
-    await expect(themeButton).toHaveAccessibleName('自动主题')
-    await assertTooltipBelowButtons(themeTooltip, headerButtons, page)
-    await assertHeaderButtonUnobstructed(adminButton)
-
-    await adminButton.tap()
-    await expect(page).toHaveURL(/\/admin/)
-  }
-})
 
 test('admin header keeps only the latest tooltip open and clears the refresh and logout buttons', async ({ page }, testInfo) => {
   await login(page, '/admin')

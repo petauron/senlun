@@ -1,7 +1,7 @@
 import type { AuthStatus } from '../auth'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { decideTrafficDeparture, resolveOAuthTotpViewState, unmountLeaveResult } from '@/utils/authFlow'
+import { resolveOAuthTotpViewState } from '@/utils/authFlow'
 import { useAuthStore } from '../auth'
 
 const mocks = vi.hoisted(() => {
@@ -255,36 +255,7 @@ describe('auth store session lifecycle', () => {
   })
 })
 
-describe('traffic draft guard and OAuth TOTP recovery helpers', () => {
-  it('protects unsaved drafts and busy saves during an active session, but allows logout and 401 exits', () => {
-    expect(decideTrafficDeparture({
-      loggedIn: true,
-      stayingOnTrafficSection: false,
-      hasUnsavedChanges: true,
-      busy: false,
-    })).toBe('confirm')
-    expect(decideTrafficDeparture({
-      loggedIn: true,
-      stayingOnTrafficSection: false,
-      hasUnsavedChanges: true,
-      busy: true,
-    })).toBe('block')
-    expect(decideTrafficDeparture({
-      loggedIn: true,
-      stayingOnTrafficSection: false,
-      hasUnsavedChanges: false,
-      busy: false,
-    })).toBe('allow')
-    expect(decideTrafficDeparture({
-      loggedIn: false,
-      stayingOnTrafficSection: false,
-      hasUnsavedChanges: true,
-      busy: true,
-    })).toBe('allow')
-    expect(unmountLeaveResult(true)).toBe(false)
-    expect(unmountLeaveResult(false)).toBe(true)
-  })
-
+describe('OAuth TOTP recovery helper', () => {
   it('recovers to standard login when oauth_totp=required is stale after server expiry', () => {
     expect(resolveOAuthTotpViewState('required', null, false)).toEqual({
       active: true,

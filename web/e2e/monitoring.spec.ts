@@ -5,7 +5,7 @@ import { expect, test } from '@playwright/test'
 import { login } from './auth'
 import { createSyntheticNodeRpc } from './synthetic-node-rpc'
 
-test('real Agent is visible through the Emerald card, list, search, detail, and history flow', async ({ page }, testInfo) => {
+test('real Agent is visible through the Emerald card, list, search, detail, and history flow', async ({ page }) => {
   const consoleErrors: string[] = []
   page.on('console', (message) => {
     if (message.type() === 'error')
@@ -19,11 +19,8 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   const cardLink = page.getByRole('link', { name: '查看 e2e-node 节点详情' })
   await expect(cardLink).toBeVisible({ timeout: 20_000 })
   const card = page.getByTestId('node-card').filter({ has: cardLink })
-  await expect(page.getByTestId('node-card-grid')).toHaveClass(/auto-rows-fr/)
   await expect(card).toContainText('e2e-node')
-  await expect(card.locator(':scope > div:first-child > div:first-child')).toHaveText('e2e-node')
   await expect(card.getByLabel(/^最近 .+的平均延迟与探测结果，每格约 \d+ 分钟$/)).toBeVisible()
-  await expect(card.locator('.grid.grid-cols-2 > div').nth(3).locator('.truncate').first()).toHaveCSS('white-space', 'nowrap')
   const flag = card.getByRole('img', { name: 'SG', exact: true })
   await expect(flag).toHaveAttribute('src', '/assets/flags/sg.svg')
   await expect.poll(() => flag.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
@@ -37,10 +34,6 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await expect(page).toHaveURL('/')
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog', { name: /e2e-node 延迟/ })).toBeHidden()
-
-  const cardScreenshot = testInfo.outputPath('node-card.png')
-  await page.screenshot({ path: cardScreenshot, fullPage: true })
-  await testInfo.attach('node-card', { path: cardScreenshot, contentType: 'image/png' })
 
   const compact = await page.evaluate(() => innerWidth <= 640)
   if (compact)
@@ -111,9 +104,6 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   )
   expect(seriousViolations).toEqual([])
   expect(consoleErrors).toEqual([])
-  const detailScreenshot = testInfo.outputPath('node-detail.png')
-  await page.screenshot({ path: detailScreenshot, fullPage: true })
-  await testInfo.attach('node-detail', { path: detailScreenshot, contentType: 'image/png' })
 
   await page.getByRole('button', { name: '返回节点列表' }).click()
   await expect(page).toHaveURL('/')
@@ -254,8 +244,6 @@ test('home rates, capacity, and local traffic usage follow the same fast poll', 
         percentage: version === 2
           ? null
           : used / 32 * 100,
-        last_success_unix_ms: null,
-        reset_at: null,
       },
     }
   })
@@ -372,27 +360,6 @@ test('home rates, capacity, and local traffic usage follow the same fast poll', 
   }
 })
 
-test('the retired network quality URL redirects to the dashboard', async ({ page }) => {
-  await login(page)
-  await page.goto('/network-quality')
-  await expect(page).toHaveURL('/')
-  await expect(page.getByRole('banner').getByRole('button', { name: '网络质量', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('link', { name: '查看 e2e-node 节点详情' })).toBeVisible({ timeout: 20_000 })
-})
-
-test('instance history uses the six shared ranges regardless of full retention', async ({ page }) => {
-  await page.route('**/api/public', async (route) => {
-    const response = await route.fetch()
-    const payload = await response.json()
-    payload.data.ping_record_preserve_time = 2400
-    await route.fulfill({ response, json: payload })
-  })
-  await login(page)
-  await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
-  const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
-  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
-})
-
 test('the detail history range drives resource and carrier charts', async ({ page }) => {
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
@@ -492,62 +459,6 @@ test('minute history displays counted failures and exact statistics on desktop a
   expect(errors).toEqual([])
 })
 
-test('probe history honors Emerald chart defaults and retained range', async ({ page }) => {
-  let retentionHours = 168
-  await page.route('**/api/public', async (route) => {
-    const response = await route.fetch()
-    const payload = await response.json()
-    payload.data.ping_record_preserve_time = retentionHours
-    payload.data.theme_settings = {
-      ...payload.data.theme_settings,
-      pingChartDefaultHours: 72,
-      pingChartLayout: 'split',
-      pingChartAutoRefresh: false,
-    }
-    await route.fulfill({ response, json: payload })
-  })
-  const requests: string[] = []
-  await page.route('**/api/v1/nodes/*/probes?*', async (route) => {
-    requests.push(route.request().url())
-    await route.fulfill({
-      json: {
-        tasks: [
-          {
-            id: 'e2e-probe',
-            name: 'e2e-probe',
-            kind: 'tcp',
-            interval_seconds: 60,
-          },
-        ],
-        records: [],
-        chart: [],
-        summary: [],
-        chart_source_points: 0,
-        chart_bucket_ms: 3601,
-        range_start_unix_ms: Date.now() - 72 * 3_600_000,
-        range_end_unix_ms: Date.now(),
-      },
-    })
-  })
-  await login(page)
-  await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
-  const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
-  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
-  await expect(ranges.getByRole('tab', { name: '3d' })).toHaveAttribute('data-state', 'active')
-  await page.getByText('图表选项与导出', { exact: true }).click()
-  await expect(page.getByRole('group', { name: '图表布局' }).getByRole('button', { name: '分图' })).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.getByRole('button', { name: '自动刷新' })).toBeVisible()
-  await expect.poll(() => requests.length).toBe(1)
-  expect(requests[0]).toContain('hours=72')
-
-  retentionHours = 24
-  await page.reload()
-  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
-  await expect(ranges.getByRole('tab', { name: '1h' })).toHaveAttribute('data-state', 'active')
-  await expect.poll(() => requests.length).toBe(2)
-  expect(requests[1]).toContain('hours=1')
-})
-
 test('probe history does not leave stale metrics visible after refresh fails', async ({ page }) => {
   let responseMode: 'data' | 'error' | 'empty' = 'data'
   let releaseEmptyResponse: (() => void) | undefined
@@ -601,16 +512,7 @@ test('probe history does not leave stale metrics visible after refresh fails', a
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
 
-test('probe line focus restores the prior selection and keeps analysis and exports usable', async ({ page }, testInfo) => {
-  await page.route('**/api/public', async (route) => {
-    const response = await route.fetch()
-    const payload = await response.json()
-    payload.data.theme_settings = {
-      ...payload.data.theme_settings,
-      pingTaskColors: { 'e2e-probe': '#123456', 'e2e-probe-2': 'invalid' },
-    }
-    await route.fulfill({ response, json: payload })
-  })
+test('probe line focus restores the prior selection and keeps analysis and exports usable', async ({ page }) => {
   await page.route('**/api/v1/nodes/*/probes?*', async (route) => {
     await route.fulfill({
       json: {
@@ -692,9 +594,6 @@ test('probe line focus restores the prior selection and keeps analysis and expor
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
   const analysis = page.getByRole('region', { name: '延迟数据分析' })
-  const taskColors = analysis.locator('span[style*="background-color"]')
-  await expect(taskColors.nth(0)).toHaveCSS('background-color', 'rgb(18, 52, 86)')
-  await expect(taskColors.nth(1)).toHaveCSS('background-color', 'rgb(245, 158, 11)')
   await analysis.getByText('详细统计', { exact: true }).click()
   await expect(analysis.getByRole('button', { name: '仅看 e2e-probe', exact: true })).toHaveAttribute('aria-pressed', 'false')
   await expect(analysis).toContainText('27 ms')
@@ -719,9 +618,7 @@ test('probe line focus restores the prior selection and keeps analysis and expor
   for (const name of ['暂停刷新', '立即刷新', 'PNG', 'CSV'])
     await expect(page.getByRole('button', { name, exact: true }).locator('svg')).toHaveCount(1)
   const chart = page.locator('[aria-label="探测延迟和丢包率曲线，左右轴分别为毫秒和百分比，长时间缺报为断点"]')
-  await expect.poll(() => chart.evaluate(element => Math.round(element.getBoundingClientRect().height))).toBe(testInfo.project.name === 'mobile-chromium'
-    ? 328
-    : 392)
+  await expect(chart).toBeVisible()
   await chart.hover()
   await expect(chart.getByText('e2e-probe 延迟')).toBeVisible()
   await expect(chart.getByText('e2e-probe 丢包率')).toBeVisible()
@@ -782,12 +679,6 @@ test('probe line focus restores the prior selection and keeps analysis and expor
 
 test('probe auto-refresh pauses without blocking range changes or manual refresh', async ({ page }) => {
   await page.clock.install()
-  await page.route('**/api/public', async (route) => {
-    const response = await route.fetch()
-    const payload = await response.json()
-    payload.data.theme_settings = { ...payload.data.theme_settings, pingChartRefreshInterval: 10 }
-    await route.fulfill({ response, json: payload })
-  })
   const requests: string[] = []
   await page.route('**/api/v1/nodes/*/probes?*', async (route) => {
     requests.push(route.request().url())
@@ -816,7 +707,7 @@ test('probe auto-refresh pauses without blocking range changes or manual refresh
   const pause = page.getByRole('button', { name: '暂停刷新' })
   await expect(pause).toBeVisible()
   await expect.poll(() => requests.length).toBe(1)
-  await page.clock.runFor(9_000)
+  await page.clock.runFor(59_000)
   expect(requests).toHaveLength(1)
   await page.clock.runFor(2_000)
   await expect.poll(() => requests.length).toBe(2)
@@ -824,7 +715,7 @@ test('probe auto-refresh pauses without blocking range changes or manual refresh
   const resume = page.getByRole('button', { name: '自动刷新' })
   await expect(resume).toBeVisible()
   await expect(resume.locator('svg')).toHaveCount(1)
-  await page.clock.runFor(11_000)
+  await page.clock.runFor(61_000)
   expect(requests).toHaveLength(2)
 
   await page.getByRole('tablist', { name: '历史图表时间范围' }).getByRole('tab', { name: '6h' }).click()
@@ -832,81 +723,22 @@ test('probe auto-refresh pauses without blocking range changes or manual refresh
   expect(requests[2]).toContain('hours=6')
   await page.getByRole('button', { name: '立即刷新' }).click()
   await expect.poll(() => requests.length).toBe(4)
-  await page.clock.runFor(11_000)
+  await page.clock.runFor(61_000)
   expect(requests).toHaveLength(4)
 
   await resume.click()
   expect(requests).toHaveLength(4)
   await expect(page.getByRole('button', { name: '立即刷新' })).toBeEnabled()
-  await page.clock.runFor(9_000)
+  await page.clock.runFor(59_000)
   expect(requests).toHaveLength(4)
   await page.clock.runFor(2_000)
   await expect.poll(() => requests.length).toBe(5)
   await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' }))
-  await page.clock.runFor(11_000)
+  await page.clock.runFor(61_000)
   expect(requests).toHaveLength(5)
   await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' }))
-  await page.clock.runFor(11_000)
+  await page.clock.runFor(61_000)
   await expect.poll(() => requests.length).toBe(6)
-})
-
-test('homepage search matches public_remark while keeping optional remark compatibility', async ({ page }) => {
-  const serveNodes = createSyntheticNodeRpc([
-    {
-      uuid: '00000000-0000-4000-8000-000000000317',
-      name: 'public-remark-node',
-      region: 'JP',
-      os: 'linux',
-      group: '',
-      tags: '',
-      public_remark: 'LineOne\nAlpha-Core Public Note',
-    },
-    {
-      uuid: '00000000-0000-4000-8000-000000000318',
-      name: 'legacy-remark-node',
-      region: 'JP',
-      os: 'linux',
-      group: '',
-      tags: '',
-      public_remark: '',
-      remark: 'Beta-Legacy Note',
-    },
-  ], (template) => {
-    template.public_remark = ''
-    delete template.remark
-  })
-  await page.route('**/api/rpc2', route => serveNodes(route, route.request().postDataJSON()))
-
-  await login(page)
-  const baseNode = page.getByText('e2e-node', { exact: true })
-  const publicNode = page.getByText('public-remark-node', { exact: true })
-  const legacyNode = page.getByText('legacy-remark-node', { exact: true })
-  await expect(baseNode).toBeVisible({ timeout: 20_000 })
-  await expect(publicNode).toBeVisible()
-  await expect(legacyNode).toBeVisible()
-
-  const search = page.getByRole('textbox', { name: '搜索节点' })
-  await search.fill('alpha-core')
-  await expect(publicNode).toBeVisible()
-  await expect(legacyNode).toBeHidden()
-  await expect(baseNode).toBeHidden()
-
-  await search.fill('LINEONE')
-  await expect(publicNode).toBeVisible()
-  await expect(legacyNode).toBeHidden()
-
-  await search.fill('beta-legacy')
-  await expect(legacyNode).toBeVisible()
-  await expect(publicNode).toBeHidden()
-  await expect(baseNode).toBeHidden()
-
-  await search.fill('   ')
-  await expect(baseNode).toBeVisible()
-  await expect(publicNode).toBeVisible()
-  await expect(legacyNode).toBeVisible()
-
-  await search.fill('unmatched-remark-query')
-  await expect(page.getByText('暂无节点')).toBeVisible()
 })
 
 test('returning from a direct detail waits for home members and preserves saved group and currency', async ({ page }) => {

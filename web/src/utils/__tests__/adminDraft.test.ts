@@ -1,8 +1,8 @@
 import type { ManagedNode, SiteSettings } from '../admin'
 import { describe, expect, it } from 'vitest'
+import { nodeMetadata } from '../admin'
 import {
   createNodeDraftSnapshot,
-  formatNodeDraftBackup,
   isNodeDraftDirty,
   isSiteSettingsDirty,
   normalizeSiteSettings,
@@ -86,30 +86,24 @@ describe('admin draft comparison and server sync helpers', () => {
     }, snapshot)).toBe(true)
   })
 
-  it('formats a complete read-only backup snapshot including billing, expiry, traffic, IP, remark, and unadded tag text', () => {
-    const snapshot = createNodeDraftSnapshot(nodeFixture({
-      ipv4: '203.0.113.10',
-      ipv6: '2001:db8::1',
-      price: 88.5,
-      currency: 'EUR',
-      billing_cycle_days: 90,
-      auto_renewal: true,
-    }))
-    const backup = formatNodeDraftBackup({
-      draft: snapshot.draft,
-      expires: '2026-12-31T23:59',
-      quotaGiB: '512',
-      newTagText: 'PendingTag',
-    }, 'violet')
-    expect(backup).toContain('名称：Node One')
-    expect(backup).toContain('待添加标签（尚未点击添加）：PendingTag<violet>')
-    expect(backup).toContain('公网 IPv4：203.0.113.10')
-    expect(backup).toContain('公网 IPv6：2001:db8::1')
-    expect(backup).toContain('费用与周期：88.5 EUR / 90 天')
-    expect(backup).toContain('到期时间（本地时间）：2026-12-31T23:59')
-    expect(backup).toContain('自动续费标记：是')
-    expect(backup).toContain('每周期额度（GiB）：512')
-    expect(backup).toContain('公开备注：Line 1\nLine 2')
+  it('excludes read-only counters from the strict nodeMetadata write contract', () => {
+    const metadata: ManagedNode = nodeFixture({
+      auto_extend_expiry: true,
+      billing_utc_offset_minutes: 480,
+      traffic_limit_bytes: 1024,
+    })
+    const stateNode = {
+      ...metadata,
+      traffic_used_up: 42,
+      traffic_used_down: 100,
+      disabled_at_ms: null,
+      traffic_next_reset_unix_ms: 1_800_000_000_000,
+      estimated_expiry_unix_ms: 1_800_000_000_000,
+    }
+    expect(nodeMetadata(stateNode)).toEqual(metadata)
+    expect(nodeMetadata(stateNode)).not.toHaveProperty('traffic_used_up')
+    expect(nodeMetadata(stateNode)).not.toHaveProperty('estimated_expiry_unix_ms')
+    expect(nodeMetadata({ ...stateNode, traffic_reset_day: 29 }).traffic_reset_day).toBe(29)
   })
 
   it('preserves dirty drafts on background refreshes of the same node but syncs on switch or explicit reset', () => {
@@ -142,15 +136,16 @@ describe('admin draft comparison and server sync helpers', () => {
     })).toBe(true)
   })
 
-  it('normalizes legacy earth_view_mode and optional booleans for site settings dirty checks', () => {
+  it('normalizes optional booleans for site settings dirty checks', () => {
     const raw: SiteSettings = {
       site_name: 'Senlun',
       private_site: true,
       agent_interval_seconds: 3,
-      earth_view_mode: 'earth',
+      earth_view_mode: 'maps',
     }
     const baseline = normalizeSiteSettings(raw)
     expect(baseline.earth_view_mode).toBe('maps')
+    expect(baseline.daily_exchange_rates).toBe(false)
     expect(isSiteSettingsDirty({ ...baseline }, baseline)).toBe(false)
     expect(isSiteSettingsDirty({
       ...baseline,

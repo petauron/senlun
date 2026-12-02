@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { probeChartSeries, probeFailureSeries } from '../probeChart'
+import { failureRateLabel, failureRateLabelForKinds } from '../probeLabels'
 
 const start = Date.parse('2026-01-01T00:00:00.000Z')
 const minute = 60_000
@@ -92,5 +93,17 @@ describe('probeFailureSeries', () => {
     expect(probeFailureSeries([
       failurePoint(0, 0, 1),
     ], start, start + 100_000 * minute, minute)).toEqual([])
+  })
+})
+
+describe('probe failure labels', () => {
+  it('uses ping-loss labels for ICMP and TCP while keeping HTTP failures distinct', () => {
+    expect(failureRateLabel('icmp')).toBe('丢包率')
+    expect(failureRateLabel('tcp')).toBe('丢包率')
+    expect(failureRateLabel('tcp', true)).toBe('丢包')
+    expect(failureRateLabel('http', true)).toBe('失败')
+    expect(failureRateLabelForKinds(['icmp', 'tcp'])).toBe('丢包率')
+    expect(failureRateLabelForKinds(['tcp', 'http'], true)).toBe('丢包 / 失败')
+    expect(failureRateLabelForKinds([])).toBe('丢包率 / 失败率')
   })
 })
