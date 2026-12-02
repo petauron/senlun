@@ -32,9 +32,7 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 async fn admin_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        state.database(crate::storage::Storage::admin_state).await?,
-    ))
+    Ok(Json(state.admin_state().await?))
 }
 async fn settings(
     State(state): State<AppState>,

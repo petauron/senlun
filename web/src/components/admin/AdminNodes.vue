@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
 import { useAdminAction } from '@/composables/useAdminAction'
 import { ADMIN_DRAFT_REGISTRY_KEY, useAdminDraftGuard } from '@/composables/useAdminDraftGuard'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import {
   createNodeDraftSnapshot,
@@ -49,6 +50,7 @@ import {
 } from '@/utils/adminUncertain'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { trafficSelectionDetails } from '@/utils/nodeHelpers'
+import { getFlagSrc } from '@/utils/regionHelper'
 import { getSessionGeneration } from '@/utils/session'
 import { parseTags } from '@/utils/tagHelper'
 
@@ -86,6 +88,7 @@ const emit = defineEmits<{ nodeDeleted: [id: string] }>()
 const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
+const app = useAppStore()
 const auth = useAuthStore()
 const mountSessionGen = getSessionGeneration()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
@@ -201,6 +204,7 @@ const filteredNodes = computed(() => filterManagedNodes(
   searchQuery.value,
   statusFilter.value,
   regionFilter.value,
+  app.offlineNodesLast,
 ))
 
 const hasActiveFilter = computed(() =>
@@ -1896,13 +1900,23 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                 >
                   <div class="flex w-full min-w-0 items-center justify-between gap-2">
                     <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ node.name }}</span>
-                    <span
-                      class="max-w-24 shrink-0 truncate text-xs"
-                      :class="hasNodeRegion(node.region)
-                        ? 'rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-medium text-foreground/80'
-                        : (isNodeHighlighted(node.id) ? 'text-foreground/80' : 'text-muted-foreground')"
-                    >
-                      {{ formatNodeRegionBadge(node.region) }}
+                    <span class="inline-flex max-w-24 shrink-0 items-center gap-1">
+                      <img
+                        v-if="hasNodeRegion(node.region)"
+                        :src="getFlagSrc(node.region)"
+                        alt=""
+                        width="20"
+                        height="20"
+                        class="size-5 shrink-0 rounded-sm"
+                      >
+                      <span
+                        class="min-w-0 truncate text-xs"
+                        :class="hasNodeRegion(node.region)
+                          ? 'rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-medium text-foreground/80'
+                          : (isNodeHighlighted(node.id) ? 'text-foreground/80' : 'text-muted-foreground')"
+                      >
+                        {{ formatNodeRegionBadge(node.region) }}
+                      </span>
                     </span>
                   </div>
                   <div v-if="hasNodeRowStatuses(node)" class="flex w-full flex-wrap items-center gap-1.5 text-xs">

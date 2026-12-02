@@ -1017,7 +1017,9 @@ mod tests {
         storage
             .save_node_options(&node.node_id, &mut options)
             .unwrap();
-        let state = storage.admin_state().unwrap();
+        let state = storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap();
         let boundary = state["nodes"][0]["traffic_next_reset_unix_ms"]
             .as_u64()
             .unwrap();

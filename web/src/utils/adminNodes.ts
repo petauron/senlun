@@ -1,5 +1,6 @@
 import type { ManagedNode } from './admin'
 import type { NodeDangerActionKind } from './adminUncertain'
+import { compareNodeAvailability, compareNodeWeight } from './nodeHelpers'
 import { emojiToRegionMap } from './regionHelper'
 
 export type NodeListFilter = 'all' | 'hidden' | 'disabled'
@@ -208,12 +209,20 @@ export function filterManagedNodes(
   query: string,
   filter: NodeListFilter,
   regionFilter: NodeRegionFilter = NODE_REGION_FILTER_ALL,
+  offlineNodesLast = false,
 ): ManagedNode[] {
-  return nodes.filter(node =>
+  const filtered = nodes.filter(node =>
     matchesNodeFilter(node, filter)
     && matchesNodeRegion(node, regionFilter)
     && matchesNodeSearch(node, query),
   )
+  // Equal weights on the dashboard keep the order of the UUID-keyed client response.
+  return filtered.sort((a, b) => {
+    const availability = offlineNodesLast
+      ? compareNodeAvailability(a, b)
+      : 0
+    return availability || compareNodeWeight(a, b) || a.id.localeCompare(b.id)
+  })
 }
 
 export function buildNodeRegionFilterOptions(

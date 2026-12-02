@@ -461,11 +461,16 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn admin_state(&self) -> Result<Value, StorageError> {
+    pub(crate) fn admin_state(&self, offline_after_seconds: u64) -> Result<Value, StorageError> {
         let now = crate::storage::unix_time_ms()?;
         let settings = self.settings()?;
+        let offline_ms = settings.offline_ms(offline_after_seconds.saturating_mul(1000));
         let db = self.connection()?;
-        let mut statement = db.prepare("SELECT id,name,region,node_group,disabled_at_ms FROM nodes ORDER BY created_at_ms LIMIT 10000")?;
+        let mut statement = db.prepare(
+            "SELECT n.id,n.name,n.region,n.node_group,n.disabled_at_ms,s.last_seen_at_ms
+             FROM nodes n LEFT JOIN metrics.node_state s ON s.node_id=n.id
+             ORDER BY n.created_at_ms LIMIT 10000",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -473,11 +478,12 @@ impl Storage {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
             ))
         })?;
         let mut nodes = Vec::new();
         for row in rows {
-            let (id, name, region, group, disabled) = row?;
+            let (id, name, region, group, disabled, last_seen) = row?;
             let options = options_or_none(&db, &id)?.unwrap_or(NodeOptions {
                 id: id.clone(),
                 name,
@@ -491,6 +497,11 @@ impl Storage {
             let mut value = serde_json::to_value(&options)
                 .map_err(|_| StorageError::InvalidInput("invalid node metadata"))?;
             value["disabled"] = json!(disabled.is_some());
+            value["online"] = json!(
+                disabled.is_none()
+                    && last_seen
+                        .is_some_and(|seen| now.saturating_sub(unsigned(seen)) <= offline_ms)
+            );
             let metadata = NodeMetadata::admin(&db, &id, &options, now)?;
             let (up, down) = metadata.local.unwrap_or_default();
             value["traffic_used_up"] = json!(up);

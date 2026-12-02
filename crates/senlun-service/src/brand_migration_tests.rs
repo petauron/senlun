@@ -381,7 +381,9 @@ fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
             .unwrap();
         assert_eq!(remaining_deliveries, vec!["del-local"]);
     }
-    let state = migrated.admin_state().unwrap();
+    let state = migrated
+        .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+        .unwrap();
     let provider_node = state["nodes"]
         .as_array()
         .unwrap()

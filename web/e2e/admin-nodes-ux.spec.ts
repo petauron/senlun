@@ -106,9 +106,14 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.getByRole('option', { name: '凭据已撤销', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
 
+  const list = page.getByRole('list', { name: '可管理节点' })
+  const alpha = list.getByRole('button', { name: /Alpha SG/ })
+  await expect(alpha.locator('img')).toHaveAttribute('src', '/assets/flags/sg.svg')
+  await expect(alpha.locator('img')).toHaveAttribute('alt', '')
+  await expect(alpha.getByText('SG', { exact: true })).toBeVisible()
+
   // Clearing search must return focus to the search input instead of dropping focus to body.
   await searchInput.fill('cc7788')
-  const list = page.getByRole('list', { name: '可管理节点' })
   await expect(list.getByRole('button')).toHaveCount(1)
   await expect(list.getByRole('button', { name: /Gamma US/ })).toBeVisible()
   await page.getByRole('button', { name: '清空', exact: true }).click()

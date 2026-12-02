@@ -79,6 +79,52 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     expect(filterManagedNodes(nodes, '', 'disabled').map(n => n.id)).toEqual([nodes[2]!.id])
   })
 
+  it('keeps dashboard weight order through filters and optionally puts offline nodes last', () => {
+    const fleet = [
+      makeNode({
+        id: 'c',
+        name: 'Edge SG C',
+        weight: 10,
+        online: true,
+      }),
+      makeNode({
+        id: 'b',
+        name: 'Edge SG B',
+        weight: -5,
+        online: false,
+      }),
+      makeNode({
+        id: 'a',
+        name: 'Edge SG A',
+        weight: 10,
+        online: true,
+      }),
+      makeNode({
+        id: 'd',
+        name: 'Edge JP',
+        region: 'JP',
+        weight: 0,
+        online: true,
+      }),
+      makeNode({
+        id: 'e',
+        name: 'Edge SG E',
+        weight: 0,
+        hidden: true,
+        online: true,
+      }),
+      makeNode({
+        id: 'f',
+        name: 'Edge SG F',
+        weight: -1,
+        disabled: true,
+      }),
+    ]
+    expect(filterManagedNodes(fleet, '', 'all').map(node => node.id)).toEqual(['b', 'f', 'd', 'e', 'a', 'c'])
+    expect(filterManagedNodes(fleet, 'edge', 'all', 'region:SG', true).map(node => node.id)).toEqual(['e', 'a', 'c', 'b', 'f'])
+    expect(fleet.map(node => node.id)).toEqual(['c', 'b', 'a', 'd', 'e', 'f'])
+  })
+
   it('searches across name, group, region, public_remark, and id prefix case-insensitively', () => {
     expect(filterManagedNodes(nodes, 'beta', 'all').map(n => n.id)).toEqual([nodes[1]!.id])
     expect(filterManagedNodes(nodes, 'americas', 'all').map(n => n.id)).toEqual([nodes[2]!.id])

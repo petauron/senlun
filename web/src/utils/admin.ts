@@ -35,6 +35,7 @@ export interface ManagedNode {
   traffic_reset_day: number
   traffic_next_reset_unix_ms?: number | null
   disabled?: boolean
+  online?: boolean
 }
 
 export interface ProbeTask {
