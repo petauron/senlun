@@ -22,7 +22,11 @@ The Service and Agent are independently versioned Release Please components.
 The Service and internal protocol retain `workspace.package.version`; Web
 versions follow the Service. The Agent has its own literal Cargo package
 version, `crates/senlun-agent/version.txt`, manifest entry and component release
-tag. Bootstrap its manifest at the latest already-published combined version;
+tag. New Agent releases include one `senlun-agent-vVERSION-linux-ARCH.tar.gz`
+per architecture (`amd64` and `arm64`). The archive holds the Agent, its
+license material and a complete file manifest. The release job creates these
+assets only when the Agent has its own release and attests them against the
+same checked source as the Service. Bootstrap its manifest at the latest already-published combined version;
 do not create a historical tag or change an existing release. Both components
 use the pinned built-in `simple` strategy and TOML/JSON extra-file updaters.
 The root Cargo.lock selectors update only the corresponding local packages.
