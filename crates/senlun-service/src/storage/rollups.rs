@@ -8,19 +8,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod migration;
 mod queries;
 #[cfg(test)]
 mod tests;
 pub(super) mod tiers;
-pub(crate) use queries::{
-    ProbeWindow, dashboard_probe_windows, history, probe_history, probe_overview,
-};
+pub(crate) use queries::{ProbeWindow, dashboard_probe_windows, history, probe_history};
 
 pub(crate) const MINUTE: u64 = 60_000;
 const HOT_WINDOW: u64 = 10 * MINUTE;
 const FLUSH_ROWS: i64 = 4096;
 const HOT_BYTES: u64 = 64 * 1024 * 1024;
+
+const HOT_SCHEMA: &str = "
+CREATE TABLE hot.snapshots (
+ id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, sample_id TEXT NOT NULL,
+ collected_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL,
+ uptime_seconds INTEGER NOT NULL, cpu_usage_percent REAL NOT NULL,
+ load_one REAL NOT NULL,load_five REAL NOT NULL,load_fifteen REAL NOT NULL,
+ memory_total_bytes INTEGER NOT NULL,memory_used_bytes INTEGER NOT NULL,
+ swap_total_bytes INTEGER NOT NULL,swap_used_bytes INTEGER NOT NULL,
+ disk_total_bytes INTEGER NOT NULL,disk_used_bytes INTEGER NOT NULL,
+ network_receive_bytes_per_second INTEGER NOT NULL,
+ network_transmit_bytes_per_second INTEGER NOT NULL,
+ network_total_received_bytes INTEGER NOT NULL,
+ network_total_transmitted_bytes INTEGER NOT NULL,
+ process_count INTEGER,extensions TEXT NOT NULL DEFAULT '{}',
+ persisted INTEGER NOT NULL DEFAULT 0,UNIQUE(node_id,sample_id)
+);
+CREATE INDEX hot.snapshots_node_received ON snapshots(node_id,received_at_ms DESC,id DESC);
+CREATE INDEX hot.snapshots_pending ON snapshots(persisted,received_at_ms,id);
+CREATE TABLE hot.probe_results (
+ id INTEGER PRIMARY KEY,node_id TEXT NOT NULL,task_id TEXT NOT NULL,
+ sample_id TEXT NOT NULL,collected_at_ms INTEGER NOT NULL,
+ received_at_ms INTEGER NOT NULL,latency_ms REAL,success INTEGER NOT NULL,
+ error TEXT,persisted INTEGER NOT NULL DEFAULT 0,UNIQUE(node_id,sample_id)
+);
+CREATE INDEX hot.probe_node_task_time ON probe_results(node_id,task_id,received_at_ms DESC,id DESC);
+CREATE INDEX hot.probe_node_time ON probe_results(node_id,received_at_ms DESC,id DESC);
+CREATE INDEX hot.probe_pending ON probe_results(persisted,received_at_ms,id);
+";
 
 fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
@@ -33,8 +59,6 @@ fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     })
 }
 
-pub(super) use migration::migrate;
-
 pub(crate) const SNAPSHOT_COLUMNS: &str = "node_id,received_at_ms,collected_at_ms,cpu_usage_percent,
  memory_used_bytes,memory_total_bytes,swap_used_bytes,swap_total_bytes,
  load_one,load_five,load_fifteen,disk_used_bytes,disk_total_bytes,
@@ -45,7 +69,6 @@ pub(crate) const SNAPSHOT_COLUMNS: &str = "node_id,received_at_ms,collected_at_m
 pub(crate) struct Statistic {
     pub count: u64,
     pub sum: f64,
-    pub min: f64,
     pub max: f64,
 }
 impl Statistic {
@@ -53,14 +76,12 @@ impl Statistic {
         Self {
             count: 1,
             sum: value,
-            min: value,
             max: value,
         }
     }
     fn merge(&mut self, other: &Self) {
         self.count += other.count;
         self.sum += other.sum;
-        self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
     }
 }
@@ -263,12 +284,9 @@ pub(crate) struct ProbeMinute {
     pub samples: u64,
     pub successful: u64,
     pub latency_sum: f64,
-    // Each contribution holds at most 32 samples. Legacy buckets may contain
-    // multiple contributions. Counted sorted values preserve exact linear
-    // percentiles without adding a sketch dependency or inventing precision.
+    // Each contribution holds at most 32 samples. Counted sorted values
+    // preserve exact linear percentiles without adding a sketch dependency.
     pub latencies: Vec<(f64, u64)>,
-    pub errors: BTreeMap<String, u64>,
-    pub first_received: u64,
     pub last_received: u64,
     pub last_collected: u64,
     pub last_latency: Option<f64>,
@@ -318,10 +336,6 @@ impl ReadProbeMinute {
 impl ProbeMinute {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let p = ReadProbeMinute::from_row(row)?;
-        let mut errors = BTreeMap::new();
-        if let Some(error) = &p.last_error {
-            errors.insert(error.clone(), 1);
-        }
         Ok(Self {
             node: p.node,
             task: p.task,
@@ -329,8 +343,6 @@ impl ProbeMinute {
             successful: p.successful,
             latency_sum: p.latency_sum,
             latencies: p.last_latency.map(|v| vec![(v, 1)]).unwrap_or_default(),
-            errors,
-            first_received: p.last_received,
             last_received: p.last_received,
             last_collected: p.last_collected,
             last_latency: p.last_latency,
@@ -344,10 +356,6 @@ impl ProbeMinute {
         self.recent_ids.extend(other.recent_ids.iter().cloned());
         self.successful += other.successful;
         self.latency_sum += other.latency_sum;
-        self.first_received = self.first_received.min(other.first_received);
-        for (error, count) in &other.errors {
-            *self.errors.entry(error.clone()).or_default() += count;
-        }
         if self.latencies.len() <= 32 && other.latencies.len() <= 32 {
             // Keep the minute merge in place on the ingestion path.
             for &(value, count) in &other.latencies {
@@ -397,12 +405,8 @@ pub(super) fn initialize_hot(db: &Connection) -> Result<(), StorageError> {
     db.execute_batch("ATTACH DATABASE ':memory:' AS hot;")?;
     super::metrics::configure_limit(db, "hot", HOT_BYTES)
         .map_err(|_| StorageError::InvalidInput("cannot bound hot metrics database"))?;
-    // The released raw schemas are used solely for the exact in-memory window.
-    // There is one raw implementation; persistent raw tables are removed by v7.
     db.execute_batch(&format!(
-        "{}\n{}",
-        migration::HOT_SCHEMA,
-        "PRAGMA hot.journal_mode=MEMORY; PRAGMA hot.synchronous=OFF; PRAGMA hot.cache_size=-4096;"
+        "{HOT_SCHEMA}\nPRAGMA hot.journal_mode=MEMORY; PRAGMA hot.synchronous=OFF; PRAGMA hot.cache_size=-4096;"
     ))?;
     Ok(())
 }
@@ -498,12 +502,7 @@ fn save_snapshot(
     if summary.samples == 0
         || summary.samples > 64
         || summary.metrics.values().any(|v| {
-            v.count == 0
-                || v.count > summary.samples
-                || !v.sum.is_finite()
-                || !v.min.is_finite()
-                || !v.max.is_finite()
-                || v.min > v.max
+            v.count == 0 || v.count > summary.samples || !v.sum.is_finite() || !v.max.is_finite()
         })
     {
         return Err(StorageError::InvalidInput(
@@ -596,8 +595,8 @@ pub(crate) fn flush(db: &Connection, now: u64, include_open: bool) -> Result<(),
     } else {
         to_i64(now / MINUTE * MINUTE)?
     };
-    while flush_snapshots(db, "hot.snapshots", cutoff, true)? > 0 {}
-    while flush_probes(db, "hot.probe_results", cutoff, true)? > 0 {}
+    while flush_snapshots(db, cutoff)? > 0 {}
+    while flush_probes(db, cutoff)? > 0 {}
     let before = to_i64(now.saturating_sub(HOT_WINDOW))?;
     db.execute(
         "DELETE FROM hot.snapshots WHERE persisted=1 AND received_at_ms<?1",
@@ -614,15 +613,9 @@ pub(crate) fn flush(db: &Connection, now: u64, include_open: bool) -> Result<(),
     Ok(())
 }
 
-fn flush_snapshots(
-    db: &Connection,
-    table: &str,
-    cutoff: i64,
-    hot: bool,
-) -> Result<usize, StorageError> {
-    let predicate = if hot { "AND persisted=0" } else { "" };
+fn flush_snapshots(db: &Connection, cutoff: i64) -> Result<usize, StorageError> {
     let sql = format!(
-        "SELECT {SNAPSHOT_COLUMNS},id,sample_id FROM {table} WHERE received_at_ms<?1 {predicate} ORDER BY id LIMIT {FLUSH_ROWS}"
+        "SELECT {SNAPSHOT_COLUMNS},id,sample_id FROM hot.snapshots WHERE received_at_ms<?1 AND persisted=0 ORDER BY id LIMIT {FLUSH_ROWS}"
     );
     let mut statement = db.prepare(&sql)?;
     let mut rows = statement.query([cutoff])?;
@@ -634,9 +627,7 @@ fn flush_snapshots(
         let node: String = row.get(0)?;
         let received = read_u64(row, 1)?;
         let mut summary = SnapshotMinute::one(record, received);
-        if hot || received >= super::unix_time_ms()?.saturating_sub(HOT_WINDOW) {
-            summary.recent_ids.insert(row.get(21)?);
-        }
+        summary.recent_ids.insert(row.get(21)?);
         let contributions = groups
             .entry((node, received / MINUTE * MINUTE))
             .or_default();
@@ -656,34 +647,24 @@ fn flush_snapshots(
         }
     }
     if count > 0 {
-        if hot {
-            db.execute("UPDATE hot.snapshots SET persisted=1 WHERE id<=?1 AND received_at_ms<?2 AND persisted=0",params![last_id,cutoff])?;
-        } else {
-            db.execute(
-                "DELETE FROM metrics.snapshots WHERE id<=?1 AND received_at_ms<?2",
-                params![last_id, cutoff],
-            )?;
-        }
+        db.execute(
+            "UPDATE hot.snapshots SET persisted=1 WHERE id<=?1 AND received_at_ms<?2 AND persisted=0",
+            params![last_id, cutoff],
+        )?;
     }
     Ok(count)
 }
-fn flush_probes(
-    db: &Connection,
-    table: &str,
-    cutoff: i64,
-    hot: bool,
-) -> Result<usize, StorageError> {
-    let predicate = if hot { "AND persisted=0" } else { "" };
-    let mut statement=db.prepare(&format!("SELECT node_id,task_id,collected_at_ms,received_at_ms,latency_ms,success,error,id,sample_id FROM {table} WHERE received_at_ms<?1 {predicate} ORDER BY id LIMIT {FLUSH_ROWS}"))?;
+fn flush_probes(db: &Connection, cutoff: i64) -> Result<usize, StorageError> {
+    let mut statement = db.prepare(&format!(
+        "SELECT node_id,task_id,collected_at_ms,received_at_ms,latency_ms,success,error,id,sample_id FROM hot.probe_results WHERE received_at_ms<?1 AND persisted=0 ORDER BY id LIMIT {FLUSH_ROWS}"
+    ))?;
     let mut rows = statement.query([cutoff])?;
     let mut groups: BTreeMap<(String, String, u64), Vec<ProbeMinute>> = BTreeMap::new();
     let mut last_id = 0;
     let mut count = 0;
     while let Some(row) = rows.next()? {
         let mut summary = ProbeMinute::from_row(row)?;
-        if hot || summary.last_received >= super::unix_time_ms()?.saturating_sub(HOT_WINDOW) {
-            summary.recent_ids.insert(row.get(8)?);
-        }
+        summary.recent_ids.insert(row.get(8)?);
         let contributions = groups
             .entry((
                 summary.node.clone(),
@@ -707,14 +688,10 @@ fn flush_probes(
         }
     }
     if count > 0 {
-        if hot {
-            db.execute("UPDATE hot.probe_results SET persisted=1 WHERE id<=?1 AND received_at_ms<?2 AND persisted=0",params![last_id,cutoff])?;
-        } else {
-            db.execute(
-                "DELETE FROM metrics.probe_results WHERE id<=?1 AND received_at_ms<?2",
-                params![last_id, cutoff],
-            )?;
-        }
+        db.execute(
+            "UPDATE hot.probe_results SET persisted=1 WHERE id<=?1 AND received_at_ms<?2 AND persisted=0",
+            params![last_id, cutoff],
+        )?;
     }
     Ok(count)
 }

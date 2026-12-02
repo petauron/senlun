@@ -409,14 +409,4 @@ mod tests {
         assert!(serde_json::from_str::<AgentTaskClaim>(r#"{"extra":1}"#).is_err());
         assert!(serde_json::from_str::<AgentTaskBatch>(r#"{"extra":1}"#).is_err());
     }
-
-    #[test]
-    fn probe_kinds_form_a_closed_set() {
-        assert_eq!(
-            serde_json::from_str::<ProbeKind>("\"icmp\"").unwrap(),
-            ProbeKind::Icmp
-        );
-        assert!(serde_json::from_str::<ProbeKind>("\"exec\"").is_err());
-        assert!(serde_json::from_str::<ProbeKind>("\"shell\"").is_err());
-    }
 }

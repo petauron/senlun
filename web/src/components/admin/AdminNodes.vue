@@ -18,7 +18,6 @@ import { Input } from '@/components/ui/input'
 import SelectControl from '@/components/ui/SelectControl.vue'
 import { useAdminAction } from '@/composables/useAdminAction'
 import { ADMIN_DRAFT_REGISTRY_KEY, useAdminDraftGuard } from '@/composables/useAdminDraftGuard'
-import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import {
   createNodeDraftSnapshot,
@@ -88,7 +87,6 @@ const emit = defineEmits<{ nodeDeleted: [id: string] }>()
 const ADMIN_NODES_DESKTOP_MEDIA_QUERY = '(min-width: 1000px)'
 const route = useRoute()
 const router = useRouter()
-const app = useAppStore()
 const auth = useAuthStore()
 const mountSessionGen = getSessionGeneration()
 const draftRegistry = inject(ADMIN_DRAFT_REGISTRY_KEY, null)
@@ -204,7 +202,7 @@ const filteredNodes = computed(() => filterManagedNodes(
   searchQuery.value,
   statusFilter.value,
   regionFilter.value,
-  app.offlineNodesLast,
+  true,
 ))
 
 const hasActiveFilter = computed(() =>

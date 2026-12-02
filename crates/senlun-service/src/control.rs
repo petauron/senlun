@@ -40,57 +40,6 @@ impl DashboardProbeConfig {
         let range_ms = u64::from(self.hours) * 3_600_000;
         (now.saturating_sub(range_ms), range_ms.div_ceil(10).max(1))
     }
-
-    pub(crate) fn from_theme(settings: &Value, retention_days: u32) -> Self {
-        let hours = bounded_theme_integer(settings, "homePingHistoryHours", 1, 1, 168)
-            .min(retention_days.saturating_mul(24).max(1));
-        // Include both carrier families; the theme selects three or six visible rows per node.
-        let row_count =
-            usize::try_from(bounded_theme_integer(settings, "homePingRowCount", 6, 1, 8))
-                .unwrap_or(6);
-        let mut tasks_by_node = HashMap::new();
-        if let Some(nodes) = settings["homePingTasksByNode"].as_object() {
-            for (node, task_ids) in nodes {
-                if Uuid::parse_str(node).is_err() {
-                    continue;
-                }
-                let Some(task_ids) = task_ids.as_array() else {
-                    continue;
-                };
-                let mut seen = HashSet::new();
-                let ids = task_ids
-                    .iter()
-                    .filter_map(|id| {
-                        id.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| id.as_u64().map(|id| id.to_string()))
-                    })
-                    .filter(|id| !id.is_empty() && seen.insert(id.clone()))
-                    .take(8)
-                    .collect();
-                tasks_by_node.insert(node.clone(), ids);
-            }
-        }
-        Self {
-            hours,
-            row_count,
-            tasks_by_node,
-        }
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "finite theme value is clamped to the nonnegative u32 range before conversion"
-)]
-fn bounded_theme_integer(settings: &Value, key: &str, default: u32, min: u32, max: u32) -> u32 {
-    settings[key]
-        .as_f64()
-        .filter(|value| value.is_finite())
-        .map_or(default, |value| {
-            value.clamp(f64::from(min), f64::from(max)).round() as u32
-        })
 }
 
 impl Default for DashboardProbeConfig {
@@ -101,19 +50,6 @@ impl Default for DashboardProbeConfig {
             tasks_by_node: HashMap::new(),
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn probe_percentile(sorted: &[f64], percentile: usize) -> Option<f64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (sorted.len() - 1).checked_mul(percentile)?;
-    let lower = rank / 100;
-    let remainder = rank % 100;
-    let upper = lower + usize::from(remainder != 0);
-    let weight = f64::from(u32::try_from(remainder).ok()?) / 100.0;
-    Some(sorted[lower] + (sorted[upper] - sorted[lower]) * weight)
 }
 
 /// A current-cycle correction anchored to the provider-interface counters.
@@ -143,8 +79,7 @@ pub(crate) struct Settings {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum EarthViewMode {
     #[default]
-    Earth,
-    EarthStop,
+    #[serde(alias = "earth", alias = "earth-stop")]
     Maps,
     Cards,
     Hide,
@@ -158,7 +93,7 @@ impl Default for Settings {
             agent_interval_seconds: 3,
             ip_info_enabled: false,
             daily_exchange_rates: false,
-            earth_view_mode: EarthViewMode::Earth,
+            earth_view_mode: EarthViewMode::Maps,
         }
     }
 }
@@ -178,8 +113,6 @@ pub(crate) struct SelectedTraffic {
     pub up_bytes: Option<u64>,
     pub down_bytes: Option<u64>,
     pub percentage: Option<f64>,
-    pub last_success_unix_ms: Option<u64>,
-    pub reset_at: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -272,34 +205,27 @@ pub(crate) struct AlertRule {
     pub enabled: bool,
 }
 
-pub(crate) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(crate) fn create_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE monitoring_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-         INSERT INTO monitoring_settings VALUES(1, '{\"site_name\":\"Pulse\",\"private_site\":true,\"agent_interval_seconds\":3}');
+         INSERT INTO monitoring_settings VALUES(1, '{\"site_name\":\"Senlun\",\"private_site\":true,\"agent_interval_seconds\":3,\"earth_view_mode\":\"maps\"}');
          CREATE TABLE node_options (node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, data TEXT NOT NULL);
-         CREATE TABLE traffic_periods (node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
-             cycle_start_ms INTEGER NOT NULL, raw_up INTEGER NOT NULL, raw_down INTEGER NOT NULL,
-             used_up INTEGER NOT NULL, used_down INTEGER NOT NULL);
          CREATE TABLE probe_tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL);
-         CREATE TABLE probe_results (id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-             task_id TEXT NOT NULL REFERENCES probe_tasks(id) ON DELETE CASCADE, sample_id TEXT NOT NULL,
-             collected_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL, latency_ms REAL,
-             success INTEGER NOT NULL, error TEXT, UNIQUE(node_id, sample_id));
-         CREATE INDEX probe_node_task_time ON probe_results(node_id,task_id,received_at_ms DESC);
-         CREATE INDEX probe_received ON probe_results(received_at_ms);
          CREATE TABLE alert_channels (id TEXT PRIMARY KEY, data TEXT NOT NULL);
          CREATE TABLE alert_rules (id TEXT PRIMARY KEY, data TEXT NOT NULL);
          CREATE TABLE alert_incidents (id TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
              rule_id TEXT NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE, status TEXT NOT NULL,
              message TEXT NOT NULL, opened_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
-             last_sent_at_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(node_id,rule_id));
+             last_sent_at_ms INTEGER NOT NULL DEFAULT 0,
+             firing_notified INTEGER NOT NULL DEFAULT 0 CHECK(firing_notified IN (0,1)),
+             recovery_pending INTEGER NOT NULL DEFAULT 0 CHECK(recovery_pending IN (0,1)),
+             UNIQUE(node_id,rule_id));
          CREATE INDEX alert_incidents_rule ON alert_incidents(rule_id,node_id);
          CREATE INDEX alert_incidents_updated ON alert_incidents(updated_at_ms DESC);
          CREATE TABLE alert_deliveries (id TEXT PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES alert_incidents(id) ON DELETE CASCADE,
              channel_id TEXT NOT NULL REFERENCES alert_channels(id) ON DELETE CASCADE, payload TEXT NOT NULL,
              attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
-             UNIQUE(incident_id,channel_id));
-         ALTER TABLE snapshots ADD COLUMN extensions TEXT NOT NULL DEFAULT '{}';",
+             UNIQUE(incident_id,channel_id));",
     )
 }
 
@@ -445,18 +371,6 @@ impl Storage {
             [encode(value)?],
         )?;
         configuration_audit(&tx, "settings.update", "site")?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn record_configuration_audit(
-        &self,
-        action: &str,
-        subject: &str,
-    ) -> Result<(), StorageError> {
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        configuration_audit(&tx, action, subject)?;
         tx.commit()?;
         Ok(())
     }
@@ -967,50 +881,12 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn public_ping_tasks(&self) -> Result<Vec<Value>, StorageError> {
-        let db = self.connection()?;
-        let mut tasks = Vec::new();
-        for task in list_probe_tasks(&db)? {
-            if !task.enabled {
-                continue;
-            }
-            let mut clients = Vec::new();
-            for node in &task.node_ids {
-                if visible(&db, node)? {
-                    clients.push(node.clone());
-                }
-            }
-            // Targets and hidden node assignments are private, even for public sites.
-            tasks.push(json!({
-                "id": task.id,
-                "name": task.name,
-                "type": task.kind,
-                "interval": task.interval_seconds,
-                "weight": task.weight,
-                "clients": clients,
-                "default_on": task.node_ids.is_empty()
-            }));
-        }
-        Ok(tasks)
-    }
-
     pub(crate) fn probe_history(
         &self,
         node: &str,
         task_id: Option<&str>,
         hours: u32,
         now: u64,
-    ) -> Result<Value, StorageError> {
-        self.projected_probe_history(node, task_id, hours, now, true)
-    }
-
-    pub(crate) fn projected_probe_history(
-        &self,
-        node: &str,
-        task_id: Option<&str>,
-        hours: u32,
-        now: u64,
-        include_chart: bool,
     ) -> Result<Value, StorageError> {
         let db = self.connection()?;
         if !visible(&db, node)? {
@@ -1031,21 +907,6 @@ impl Storage {
             &db,
             node,
             &tasks,
-            now.saturating_sub(u64::from(hours.clamp(1, 8760)) * 3_600_000),
-            now,
-            include_chart,
-        )
-    }
-    pub(crate) fn probe_overview(
-        &self,
-        hours: u32,
-        now: u64,
-        task_id: Option<&str>,
-    ) -> Result<Vec<Value>, StorageError> {
-        let db = self.connection()?;
-        crate::storage::rollups::probe_overview(
-            &db,
-            task_id,
             now.saturating_sub(u64::from(hours.clamp(1, 8760)) * 3_600_000),
             now,
         )
@@ -1464,8 +1325,6 @@ fn select_traffic(options: Option<&NodeOptions>, local: Option<(u64, u64)>) -> S
         up_bytes: None,
         down_bytes: None,
         percentage: None,
-        last_success_unix_ms: None,
-        reset_at: None,
     };
     let Some((up, down)) = local else {
         return result;

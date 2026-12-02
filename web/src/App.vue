@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue'
 import { START_LOCATION, useRoute, useRouter } from 'vue-router'
-import { Toaster } from '@/components/ui/sonner'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { destroyInitManager, syncDashboardRoute } from '@/utils/init'
@@ -60,6 +59,5 @@ onUnmounted(() => {
       </div>
     </main>
     <Footer v-if="!appStore.loading" />
-    <Toaster rich-colors close-button position="top-center" />
   </Provider>
 </template>

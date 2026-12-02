@@ -7,7 +7,7 @@ export interface SiteSettings {
   agent_interval_seconds: number
   ip_info_enabled?: boolean
   daily_exchange_rates?: boolean
-  earth_view_mode: 'earth' | 'earth-stop' | 'maps' | 'cards' | 'hide'
+  earth_view_mode: 'maps' | 'cards' | 'hide'
 }
 
 export interface ManagedNode {
@@ -164,9 +164,6 @@ export function nodeMetadata(node: ManagedNode): ManagedNode {
   }
 }
 
-export function fetchProbeHistory(id: string, hours: number, taskId?: string, signal?: AbortSignal): Promise<ProbeHistory> {
-  const taskFilter = taskId
-    ? `&task_id=${encodeURIComponent(taskId)}`
-    : ''
-  return getSharedApi().get(`v1/nodes/${encodeURIComponent(id)}/probes?hours=${hours}${taskFilter}`, signal)
+export function fetchProbeHistory(id: string, hours: number, signal?: AbortSignal): Promise<ProbeHistory> {
+  return getSharedApi().get(`v1/nodes/${encodeURIComponent(id)}/probes?hours=${hours}`, signal)
 }

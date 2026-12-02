@@ -35,8 +35,6 @@ export interface SelectedTraffic {
   up_bytes: number | null
   down_bytes: number | null
   percentage: number | null
-  last_success_unix_ms: number | null
-  reset_at: string | null
 }
 
 export type IpClassificationType = 'native' | 'broadcast' | 'anycast' | 'unknown'
@@ -220,28 +218,6 @@ interface CompactDashboard {
 
 export type WireDashboard = CompactDashboard | (DashboardResponse & { probe_window?: undefined })
 
-export interface PublicInfo {
-  allow_cors: boolean
-  custom_body: string
-  custom_head: string
-  description: string
-  disable_password_login: boolean
-  oauth_enable: boolean
-  oauth_provider: string | null
-  ping_record_preserve_time: number
-  private_site: boolean
-  record_enabled: boolean
-  record_preserve_time: number
-  sitename: string
-  theme: string
-  theme_settings: Record<string, unknown>
-}
-
-export interface VersionInfo {
-  version: string
-  hash: string
-}
-
 export class RpcError extends Error {
   code: number
   data?: unknown
@@ -347,7 +323,7 @@ export class RpcClient {
   }
 }
 
-export class KomariRpc {
+export class SenlunRpc {
   private readonly client = new RpcClient()
 
   getClient(): RpcClient {
@@ -387,22 +363,10 @@ export class KomariRpc {
     return { clients, statuses: result.statuses }
   }
 
-  getNodes(params: { uuid: string }, signal?: AbortSignal): Promise<Client | null> {
-    return this.client.call('common:getNodes', params, signal)
-  }
-
   getNodesLatestStatus(params?: undefined, signal?: AbortSignal): Promise<Record<string, NodeStatus>>
   getNodesLatestStatus(params: { uuid: string }, signal?: AbortSignal): Promise<NodeStatus | null>
   getNodesLatestStatus(params?: { uuid: string }, signal?: AbortSignal): Promise<Record<string, NodeStatus> | NodeStatus | null> {
     return this.client.call('common:getNodesLatestStatus', { ...params, view: 'emerald' }, signal)
-  }
-
-  getNodeRecentStatus(
-    uuid: string,
-    limit = 150,
-    signal?: AbortSignal,
-  ): Promise<HistoryResponse> {
-    return this.client.call<HistoryResponse>('common:getNodeRecentStatus', { uuid, limit, view: 'chart' }, signal)
   }
 
   getLoadRecords(
@@ -419,25 +383,11 @@ export class KomariRpc {
       max_count: maxCount,
     }, signal)
   }
-
-  getPublicInfo(): Promise<PublicInfo> {
-    return this.client.call<PublicInfo>('common:getPublicInfo')
-  }
-
-  getBackendVersion(): Promise<VersionInfo> {
-    return this.client.call<VersionInfo>('common:getBackendVersion')
-  }
-
-  close(): void {}
 }
 
-let sharedRpc: KomariRpc | null = null
+let sharedRpc: SenlunRpc | null = null
 
-export function getSharedRpc(): KomariRpc {
-  sharedRpc ??= new KomariRpc()
+export function getSharedRpc(): SenlunRpc {
+  sharedRpc ??= new SenlunRpc()
   return sharedRpc
-}
-
-export function resetSharedRpc(): void {
-  sharedRpc = null
 }

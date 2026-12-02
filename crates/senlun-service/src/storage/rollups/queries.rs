@@ -3,7 +3,7 @@ use super::{
     MINUTE, ReadProbeMinute, ReadSnapshotMinute, SNAPSHOT_COLUMNS, SnapshotMinute, decode, read_u64,
 };
 use crate::{
-    control::{ProbeDefinition, visible},
+    control::ProbeDefinition,
     storage::{
         HistoryCoverage, HistorySeries, HistoryView, StorageError, history_row_for_view, to_i64,
     },
@@ -704,24 +704,17 @@ pub(crate) fn probe_history(
     tasks: &[ProbeDefinition],
     start: u64,
     end: u64,
-    include_chart: bool,
 ) -> Result<Value, StorageError> {
     if tasks.is_empty() {
-        return Ok(if include_chart {
-            json!({"tasks":[], "records":[], "chart":[], "summary":[], "chart_source_points":0,
-                "chart_bucket_ms":chart_bucket_ms(0, start, end, false), "history_resolution_ms":0,
-                "range_start_unix_ms":start, "range_end_unix_ms":end})
-        } else {
-            json!({"records":[], "summary":[]})
-        });
+        return Ok(json!({
+            "tasks":[], "records":[], "chart":[], "summary":[], "chart_source_points":0,
+            "chart_bucket_ms":chart_bucket_ms(0, start, end, false), "history_resolution_ms":0,
+            "range_start_unix_ms":start, "range_end_unix_ms":end
+        }));
     }
     let ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
     let min_bucket = probe_hot_bucket(db)?;
-    let resolution_for_chart = if include_chart {
-        Some(chart_resolution(db, node, &ids, start, end, min_bucket)?)
-    } else {
-        None
-    };
+    let width = chart_resolution(db, node, &ids, start, end, min_bucket)?;
     let mut summaries = BTreeMap::<String, ProbeStatistics>::new();
     let mut chart = BTreeMap::<(String, u64), ProbeTotals>::new();
     let mut records = BTreeMap::new();
@@ -745,10 +738,8 @@ pub(crate) fn probe_history(
                 return Ok(());
             }
             history_resolution = history_resolution.max(resolution);
-            if let Some(width) = resolution_for_chart {
-                let bucket = p.last_received.min(end) / width * width;
-                chart.entry((p.task.clone(), bucket)).or_default().add(&p);
-            }
+            let bucket = p.last_received.min(end) / width * width;
+            chart.entry((p.task.clone(), bucket)).or_default().add(&p);
             summaries.entry(p.task.clone()).or_default().add(&p);
             let key = (p.last_received, std::mem::take(&mut p.task), ordinal);
             ordinal += 1;
@@ -779,9 +770,6 @@ pub(crate) fn probe_history(
         .rev()
         .map(|((received, task, _), record)| record.json(&task, received))
         .collect();
-    let Some(width) = resolution_for_chart else {
-        return Ok(json!({"records":records,"summary":summary}));
-    };
     let source: u64 = summaries.values().map(|v| v.total.samples).sum();
     let chart: Vec<_> = chart
         .into_iter()
@@ -802,40 +790,4 @@ pub(crate) fn probe_history(
         "history_resolution_ms":history_resolution,
         "range_start_unix_ms":start,"range_end_unix_ms":end
     }))
-}
-
-pub(crate) fn probe_overview(
-    db: &Connection,
-    task: Option<&str>,
-    start: u64,
-    end: u64,
-) -> Result<Vec<Value>, StorageError> {
-    let mut records = BTreeMap::new();
-    let mut visibility = BTreeMap::new();
-    let mut ordinal = 0_u64;
-    let visit = |p: ReadProbeMinute, resolution: u64| {
-        let allowed = if let Some(v) = visibility.get(&p.node) {
-            *v
-        } else {
-            if visibility.len() >= 10000 {
-                return Err(StorageError::InvalidInput("overview node limit exceeded"));
-            }
-            let v = visible(db, &p.node)?;
-            visibility.insert(p.node.clone(), v);
-            v
-        };
-        if allowed {
-            records.insert((p.last_received,p.node.clone(),p.task.clone(),ordinal),json!({"node_id":p.node,"task_id":p.task,
-                "received_at_unix_ms":p.last_received,"latency_ms":p.average(),"success":p.successful==p.samples,
-                "samples":p.samples,"failed_samples":p.samples-p.successful,"resolution_ms":resolution}));
-            ordinal += 1;
-            if records.len() > 4000 {
-                records.pop_first();
-            }
-        }
-        Ok(())
-    };
-    let min_hot_bucket = probe_hot_bucket(db)?;
-    probe_summaries(db, None, task, start, end, min_hot_bucket, visit)?;
-    Ok(records.into_values().rev().collect())
 }

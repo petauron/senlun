@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
@@ -6,20 +5,12 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 import { viteStaticCopy } from 'vite-plugin-static-copy'
 
-const require = createRequire(import.meta.url)
-const process = require('node:process')
-const packageJson = require('./package.json')
-
 function shouldIgnoreRollupWarning(warning: { code?: string, id?: string }): boolean {
   return warning.code === 'INVALID_ANNOTATION'
     && warning.id?.includes('/node_modules/@vueuse/core/dist/index.js') === true
 }
 
 export default defineConfig({
-  define: {
-    __BUILD_VERSION__: JSON.stringify(packageJson.version),
-    __BUILD_GIT_HASH__: JSON.stringify(process.env.SENLUN_BUILD_GIT_HASH || 'dev'),
-  },
   plugins: [
     vue(),
     tailwindcss(),

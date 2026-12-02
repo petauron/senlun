@@ -2,7 +2,6 @@
 import type { NodeProbe } from '@/utils/rpc'
 import { computed, provide, ref } from 'vue'
 import { DataTooltip, dataTooltipGroupKey } from '@/components/ui/data-tooltip'
-import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/helper'
 import { getProbeToneColor, isIPv6Probe, selectHomeProbes } from '@/utils/nodeHelpers'
 import { failureRateLabel } from '@/utils/probeLabels'
@@ -11,21 +10,10 @@ const props = defineProps<{ probes?: NodeProbe[], compact?: boolean, nodeUuid?: 
 const emit = defineEmits<{ open: [] }>()
 provide(dataTooltipGroupKey, ref<string | null>(null))
 
-const app = useAppStore()
 const metrics = ['latency', 'loss'] as const
 const ipv6DisplayName = /ipv6/gi
-const historyHours = computed(() => {
-  if (!props.nodeUuid)
-    return 1
-  const configured = app.publicSettings?.theme_settings?.homePingHistoryHours
-  const requested = typeof configured === 'number' && Number.isFinite(configured)
-    ? Math.round(configured)
-    : 1
-  return Math.min(168, app.publicSettings?.ping_record_preserve_time ?? 168, Math.max(1, requested))
-})
-const historyLabel = computed(() => historyHours.value % 24 === 0
-  ? `${historyHours.value / 24} 天`
-  : `${historyHours.value} 小时`)
+const historyHours = 1
+const historyLabel = '1 小时'
 const emptyPoints: NodeProbe['points'] = Array.from({ length: 10 }, (_, bucket) => ({
   bucket,
   time: 0,
@@ -38,7 +26,7 @@ const rows = computed(() => {
   const selected = props.compact
     ? ['电信', '联通', '移动'].map(carrier => props.probes?.find(task => task.name.includes(carrier) && isIPv6Probe(task.name) === (props.ipVersion === 'ipv6')) ?? null)
     : props.nodeUuid
-      ? selectHomeProbes(props.probes ?? [], props.nodeUuid, app.publicSettings?.theme_settings, props.ipVersion)
+      ? selectHomeProbes(props.probes ?? [], props.ipVersion)
       : props.probes ?? []
   return selected.map((task, index) => {
     if (!task) {
@@ -83,9 +71,7 @@ function sampleTooltip(point: NodeProbe['points'][number], metric: typeof metric
       : point.latency === null
         ? 'N/A'
         : `${Math.round(point.latency)} ms`
-  const time = formatDateTime(new Date(point.time), historyHours.value >= 24
-    ? 'MM-DD HH:mm'
-    : 'HH:mm:ss')
+  const time = formatDateTime(new Date(point.time), 'HH:mm:ss')
   return `${time}\n${value}`
 }
 function panelTooltip(row: { name: string, kind: NodeProbe['kind'], stale: boolean, latency: string, loss: string }, metric: typeof metrics[number]): string {
@@ -93,10 +79,10 @@ function panelTooltip(row: { name: string, kind: NodeProbe['kind'], stale: boole
     return `${row.name} · 暂无数据`
   if (metric === 'latency') {
     return row.latency === '--'
-      ? `${row.name} · 最近 ${historyLabel.value}暂无有效延迟`
-      : `${row.name} · 最近 ${historyLabel.value}平均延迟 ${row.latency}`
+      ? `${row.name} · 最近 ${historyLabel}暂无有效延迟`
+      : `${row.name} · 最近 ${historyLabel}平均延迟 ${row.latency}`
   }
-  return `${row.name} · 最近 ${historyLabel.value}平均${failureRateLabel(row.kind)} ${row.loss}`
+  return `${row.name} · 最近 ${historyLabel}平均${failureRateLabel(row.kind)} ${row.loss}`
 }
 function openMetric(event: Event) {
   if (!props.interactive)
@@ -141,7 +127,7 @@ function onMetricKeydown(event: KeyboardEvent) {
           >
             <span
               class="block h-full w-full rounded-[1px] bg-muted-foreground/15 transition-transform duration-150 group-hover/data-tooltip:scale-y-200 motion-reduce:transition-none"
-              :style="!point.samples || row.stale ? undefined : { backgroundColor: getProbeToneColor(metric, metric === 'latency' ? point.latency : point.loss, app.publicSettings?.theme_settings), opacity: metric === 'latency' ? 0.9 : 0.86 }"
+              :style="!point.samples || row.stale ? undefined : { backgroundColor: getProbeToneColor(metric, metric === 'latency' ? point.latency : point.loss), opacity: metric === 'latency' ? 0.9 : 0.86 }"
             />
           </DataTooltip>
         </div>
@@ -163,7 +149,7 @@ function onMetricKeydown(event: KeyboardEvent) {
           >
             <span
               class="block h-full w-full rounded-[1px] bg-muted-foreground/15 transition-all group-hover/data-tooltip:opacity-100 motion-reduce:transition-none"
-              :style="!point.samples || row.stale ? undefined : { backgroundColor: getProbeToneColor(metric, metric === 'latency' ? point.latency : point.loss, app.publicSettings?.theme_settings) }"
+              :style="!point.samples || row.stale ? undefined : { backgroundColor: getProbeToneColor(metric, metric === 'latency' ? point.latency : point.loss) }"
             />
           </DataTooltip>
         </div>

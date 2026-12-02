@@ -110,9 +110,8 @@ async function loadOwnIP(): Promise<void> {
   const timer = setTimeout(() => controller.abort(), 5000)
   try {
     const response = await fetch('/api/me', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
-    const payload = await response.json() as { data?: { ip?: string }, ip?: string }
-    const ip = payload.data?.ip || payload.ip
-    ownIP.value = ip?.trim() || '公网 IP 暂不可用'
+    const payload = await response.json() as { ip?: string }
+    ownIP.value = payload.ip?.trim() || '公网 IP 暂不可用'
   }
   catch {
     ownIP.value = '公网 IP 暂不可用'

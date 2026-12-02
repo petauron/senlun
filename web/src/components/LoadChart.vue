@@ -10,7 +10,6 @@ import VChart from 'vue-echarts'
 import { CardX } from '@/components/ui/card-x'
 import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
-import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { formatBytes, formatBytesSplit } from '@/utils/helper'
@@ -25,7 +24,6 @@ const props = defineProps<{
 }>()
 
 const appStore = useAppStore()
-const { pickSurfaceClass } = useBackgroundSurface()
 const nodesStore = useNodesStore()
 
 // 使用 store 中的 isDark computed
@@ -71,7 +69,7 @@ const baseTooltipConfig = computed(() => ({
     fontSize: 12,
     lineHeight: 20,
   },
-  extraCssText: `${appStore.backgroundEnabled ? 'backdrop-filter: blur(5px);' : ''}z-index:9;box-shadow:0 0 0 1px ${chartThemeColors.value.tooltipShadow}, 0 0 16px ${chartThemeColors.value.tooltipShadow}`,
+  extraCssText: `z-index:9;box-shadow:0 0 0 1px ${chartThemeColors.value.tooltipShadow}, 0 0 16px ${chartThemeColors.value.tooltipShadow}`,
   axisPointer: {
     type: 'cross' as const,
     crossStyle: {
@@ -963,8 +961,7 @@ onBeforeUnmount(() => {
         <!-- CPU 卡片 -->
         <CardX
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">
@@ -984,8 +981,7 @@ onBeforeUnmount(() => {
         <!-- 内存卡片 -->
         <CardX
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">
@@ -1014,8 +1010,7 @@ onBeforeUnmount(() => {
         <!-- 磁盘卡片 -->
         <CardX
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">
@@ -1043,8 +1038,7 @@ onBeforeUnmount(() => {
         <!-- 网络卡片 -->
         <CardX
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">
@@ -1078,8 +1072,7 @@ onBeforeUnmount(() => {
         <CardX
           v-if="hasConnectionData"
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">
@@ -1100,8 +1093,7 @@ onBeforeUnmount(() => {
         <CardX
           v-if="hasProcessData"
           size="small"
-          class="border-none transition-all rounded-md"
-          :class="pickSurfaceClass('bg-background/60 hover:bg-background', 'bg-background/50 hover:bg-background backdrop-blur-xs')"
+          class="border-none transition-all rounded-md bg-background/60 hover:bg-background"
         >
           <template #header>
             <div class="flex items-center justify-between">

@@ -4,7 +4,7 @@ Senlun has two deployment roles: run `senlun-service` on the monitoring host, an
 
 ## Trust boundary
 
-Alpha.3 includes administrator authentication and defaults to a private dashboard. Until the first administrator is created, all monitoring read APIs fail closed; afterward, only an administrator can deliberately enable public reads. Administrative mutations always require an authenticated session, exact Origin and CSRF protection. Configure the HTTPS browser origin and private bootstrap token before upgrading; see [AUTH.md](AUTH.md). Older Alpha.2 artifacts require external dashboard authentication. Keep the default loopback bind and an HTTPS reverse proxy; do not expose port 8080 directly to the Internet.
+Senlun includes administrator authentication and defaults to a private dashboard. Until the first administrator is created, all monitoring read APIs fail closed; afterward, only an administrator can deliberately enable public reads. Administrative mutations always require an authenticated session, exact Origin and CSRF protection. Configure the HTTPS browser origin before starting; see [AUTH.md](AUTH.md). Keep the default loopback bind and an HTTPS reverse proxy; do not expose port 8080 directly to the Internet.
 
 Remote Agents accept only HTTPS Service URLs. Senlun has no analytics, telemetry, runtime CDN, or mandatory third-party account. Metrics go only to the configured Service.
 
@@ -34,14 +34,11 @@ gh attestation verify "$ARCHIVE" --repo petauron/senlun
 ```
 
 Set `ARCHIVE` to the downloaded `senlun-<tag>-linux-<arch>.tar.gz` from a release
-built in `petauron/senlun`. This policy is for releases after the repository
-rename. Historical artifacts were signed by `petauron/senlun`; retain their
-original provenance and verification policy instead of treating them as newly
-signed Senlun releases. Published images at `ghcr.io/petauron/senlun` remain
+built in `petauron/senlun`. Published images at `ghcr.io/petauron/senlun` remain
 available under their original immutable digests. Do not overwrite old releases
-or relax the new-source attestation policy to accept both identities.
+or relax the attestation policy.
 
-Official Linux archives target `x86_64` and `aarch64` GNU/Linux with a Debian 12 (glibc 2.36) runtime baseline. Both binaries are built in the pinned Debian 12 Rust image and must start in a clean Debian 12 runtime before packaging. The same build/verification script runs in CI. Use the container or build from source for other environments, including musl-based distributions.
+Official Linux archives target `x86_64` and `aarch64` Linux. `senlun-service` uses a Debian 12 (glibc 2.36) runtime baseline and `senlun-agent` is a static musl binary. Both binaries are built and verified in CI and release jobs. Use the container or build from source for non-glibc Service environments.
 
 The release workflow validates binaries, SBOMs, and a multi-architecture container before creating a hidden draft. It then pushes and attests the image and publishes the GitHub Release only as the final step. If final publication fails or the run is cancelled, the workflow attempts to remove the GHCR package version carrying that release tag and leaves the draft for a safe rerun. Cleanup is limited to two minutes. If cleanup fails, times out, or the runner is forcibly terminated, the maintainer must inspect and remove that tagged GHCR package version before retrying; never publish the draft manually while cleanup is unresolved.
 
@@ -57,12 +54,10 @@ sudo systemctl start senlun-service
 
 The installer creates a dedicated account and mode-0700 state directory, records the previous binary, installs a hardened unit, and enables it without starting an unconfigured first installation. An update restarts the unit only if it was already running.
 
-Before a new or incomplete installation, it rejects the selected component's retained Pulse or Senulun configuration, state directories and units, including dangling links and old managed Agent units. Complete the documented offline brand migration first. A validated Senlun release link with an executable target and existing configuration can still be upgraded while old recovery resources are retained; this check does not copy, delete or migrate those resources.
-
 Create an enrollment token locally against the Service database. The JSON response contains an ID, the only display of the token, and its expiry time:
 
 ```bash
-sudo -u senlun env SENLUN_DATABASE_PATH=/var/lib/senlun/store/senlun.db \
+sudo -u senlun env SENLUN_DATABASE_PATH=/var/lib/senlun/senlun-store/senlun.db \
   /usr/local/bin/senlun-service enrollment create --ttl-seconds 600
 ```
 

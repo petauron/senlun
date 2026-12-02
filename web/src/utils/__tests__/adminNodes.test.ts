@@ -5,11 +5,7 @@ import {
   filterManagedNodes,
   formatActiveNodeFilterCriteria,
   formatNodeQuotaSummary,
-  formatNodeRegionBadge,
   hasNodeRegion,
-  NODE_DANGER_ACTION_ORDER,
-  NODE_DANGER_ACTIONS,
-  NODE_LIST_FILTER_OPTIONS,
   NODE_REGION_FILTER_ALL,
   NODE_REGION_FILTER_UNASSIGNED,
   resolveNodeRegion,
@@ -68,12 +64,7 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     }),
   ]
 
-  it('filters strictly on real ManagedNode fields without synthetic online status', () => {
-    expect(NODE_LIST_FILTER_OPTIONS.map(opt => opt.value)).toEqual([
-      'all',
-      'hidden',
-      'disabled',
-    ])
+  it('filters strictly on real ManagedNode fields', () => {
     expect(filterManagedNodes(nodes, '', 'all')).toHaveLength(3)
     expect(filterManagedNodes(nodes, '', 'hidden').map(n => n.id)).toEqual([nodes[1]!.id])
     expect(filterManagedNodes(nodes, '', 'disabled').map(n => n.id)).toEqual([nodes[2]!.id])
@@ -229,23 +220,6 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
     })
   })
 
-  it('provides explicit target node names, concrete confirm verbs, and accurate revoke re-enrollment copy', () => {
-    expect(NODE_DANGER_ACTION_ORDER).toEqual([
-      'rotate',
-      'revoke',
-      'reset-traffic',
-      'delete',
-    ])
-    for (const action of NODE_DANGER_ACTION_ORDER) {
-      const meta = NODE_DANGER_ACTIONS[action]
-      expect(meta.confirmLabel).not.toBe('确认执行')
-      expect(meta.confirmLabel).toMatch(/^确认/)
-      expect(meta.description('Alpha SG')).toContain('Alpha SG')
-    }
-    expect(NODE_DANGER_ACTIONS.revoke.description('Alpha SG')).toContain('独立新节点')
-    expect(NODE_DANGER_ACTIONS.revoke.description('Alpha SG')).toContain('不会因重新注册恢复')
-  })
-
   it('formats node traffic quota summaries from ManagedNode fields', () => {
     expect(formatNodeQuotaSummary(makeNode({
       traffic_limit_bytes: 0,
@@ -332,10 +306,6 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
       filterValue: NODE_REGION_FILTER_UNASSIGNED,
     })
     expect(resolveNodeRegion('   ')).toEqual(resolveNodeRegion(''))
-    expect(hasNodeRegion('SG')).toBe(true)
-    expect(hasNodeRegion('   ')).toBe(false)
-    expect(formatNodeRegionBadge('jp')).toBe('JP')
-    expect(formatNodeRegionBadge('')).toBe('无地区')
   })
 
   it('builds deterministic region options with faceted counts, unassigned bucket, and stale active selection support', () => {

@@ -22,24 +22,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         println!("{}", usage());
         return Ok(());
     }
-    if let [command, source, destination] = arguments.as_slice()
-        && command == "migrate-storage"
-    {
-        return senlun_service::brand_storage::migrate_storage(
-            &PathBuf::from(source),
-            &PathBuf::from(destination),
-            max_database_bytes,
-        );
-    }
     if arguments
         .first()
         .is_some_and(|argument| argument != "serve" && argument != "migrate-and-serve")
     {
         return run_admin(&arguments, &database_path, max_database_bytes);
-    }
-
-    if arguments.as_slice() == ["migrate-and-serve"] {
-        senlun_service::brand_storage::prepare_managed_storage(&database_path, max_database_bytes)?;
     }
 
     let listen_address: SocketAddr = env::var("SENLUN_LISTEN")

@@ -3,12 +3,7 @@ use crate::{
     ApiError, AppState,
     storage::{Storage, StorageError, format_timestamp},
 };
-use axum::{
-    Json, Router,
-    extract::{Query, State},
-    http::HeaderMap,
-    routing::{get, post},
-};
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -366,20 +361,7 @@ pub(crate) struct Input {
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/public/ip-info/v1/status", get(status))
-        .route("/api/admin/ip-info/v1/status", get(status))
-        .route("/api/public/ip-info/v1/lookup", get(lookup))
-        .route("/api/public/ip-info/v1/latency", get(latency))
-        .route("/api/admin/ip-info/v1/refresh", post(refresh))
-}
-async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let enabled = state.database(Storage::settings).await?.ip_info_enabled;
-    Ok(Json(
-        json!({"ok":true,"data":{"available":enabled,"version":"senlun-1","schema_version":6,
-        "mainland_china_excluded":true,"capabilities":{"geo":enabled,"network":enabled,
-        "native_classification":enabled,"global_latency":enabled,"reputation":enabled,"media_unlock":false,"ai_unlock":false}}}),
-    ))
+    Router::new().route("/api/admin/ip-info/v1/refresh", post(refresh))
 }
 async fn validate(state: &AppState, input: &Input) -> Result<IpAddr, ApiError> {
     let ip = input
@@ -422,12 +404,7 @@ async fn validate(state: &AppState, input: &Input) -> Result<IpAddr, ApiError> {
     }
     Ok(ip)
 }
-async fn run(
-    state: &AppState,
-    input: &Input,
-    latency: bool,
-    refresh: bool,
-) -> Result<Value, ApiError> {
+async fn run(state: &AppState, input: &Input, latency: bool) -> Result<Value, ApiError> {
     // One bounded serialized provider lane keeps validation fresh before any outbound
     // call and coalesces duplicate misses without blocking dashboard cache reads.
     let mut provider = state.ip_info.provider.lock().await;
@@ -435,47 +412,26 @@ async fn run(
     let mut base = state.ip_info.fetch(state, &mut provider, ip, false).await?;
     base["data"]["uuid"] = json!(input.uuid);
     if latency && base["data"]["excluded"] != true {
-        let result = state.ip_info.fetch(state, &mut provider, ip, true).await;
-        match result {
+        match state.ip_info.fetch(state, &mut provider, ip, true).await {
             Ok(mut profile) => {
                 profile["data"]["uuid"] = json!(input.uuid);
                 profile["data"]["classification"] = base["data"]["classification"].clone();
                 profile["data"]["provider"]["classification_available"] =
                     json!(base["data"]["classification"]["type"] != "unknown");
-                if !refresh {
-                    return Ok(profile);
-                }
                 base["related"] = json!({"latency":profile});
             }
-            Err(error) if refresh => {
+            Err(error) => {
                 base["meta"]["latency_warning"] = json!(error.message);
             }
-            Err(error) => return Err(error),
         }
-    } else if latency && !refresh {
-        return Err(ApiError::bad_request("mainland China IPs are excluded"));
     }
     Ok(base)
-}
-async fn lookup(
-    State(state): State<AppState>,
-    Query(input): Query<Input>,
-) -> Result<Json<Value>, ApiError> {
-    run(&state, &input, false, false).await.map(Json)
-}
-async fn latency(
-    State(state): State<AppState>,
-    Query(input): Query<Input>,
-) -> Result<Json<Value>, ApiError> {
-    run(&state, &input, true, false).await.map(Json)
 }
 async fn refresh(
     State(state): State<AppState>,
     Json(input): Json<Input>,
 ) -> Result<Json<Value>, ApiError> {
-    run(&state, &input, input.include_latency, true)
-        .await
-        .map(Json)
+    run(&state, &input, input.include_latency).await.map(Json)
 }
 
 pub(crate) async fn enrich_projection(
@@ -508,7 +464,7 @@ pub(crate) async fn projected_client(
     id: &str,
 ) -> Result<Value, ApiError> {
     let ids = vec![id.to_owned()];
-    let config = crate::dashboard_probe_config(state).await?;
+    let config = crate::control::DashboardProbeConfig::default();
     let mut projection = state
         .database(move |db| db.emerald_clients(90, 100, &config, Some(&ids)))
         .await?;

@@ -1,13 +1,11 @@
 # Version releases
 
 The canonical repository is `petauron/senlun`. Release jobs derive source,
-workflow, attestation and new `ghcr.io/petauron/senlun` image coordinates from
-`github.repository`; OCI source labels use the same canonical URL. Existing
-New releases use `senlun-*` archives, binaries and crates, with the Senlun
-Release Please component; the root manifest key and version history stay intact.
-Do not retag, republish or delete historical images or rewrite their provenance.
-The paired catalog/Vastora changes must land before operators upgrade retained
-installations; see [the technical migration](docs/technical-brand-migration.md).
+workflow, attestation and `ghcr.io/petauron/senlun` image coordinates from
+`github.repository`; OCI source labels use the same canonical URL. Releases use
+`senlun-*` archives, binaries and crates, with the Senlun Release Please
+component; the root manifest key and version history stay intact. Do not retag,
+republish or delete historical images or rewrite their provenance.
 
 Release Please v5 is pinned to 45996ed1f6d02564a971a2fa1b5860e934307cf7.
 Version PR creation and updates mint a short-lived installation token from the

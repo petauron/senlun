@@ -1,7 +1,7 @@
 # Standalone installation
 
 Senlun has no runtime dependency on Vastora or its catalog. Its Service owns
-the dashboard, administrator accounts, themes, settings and SQLite data. Each
+the dashboard, administrator accounts, settings and SQLite data. Each
 Agent connects outbound to the configured Service and keeps its own node ID
 and credential. A package manager may install binaries, supervise processes,
 preserve application data, upgrade a version and publish an access entry.
@@ -11,8 +11,8 @@ preserve application data, upgrade a version and publish an access entry.
 Download the Linux archive for your architecture from a
 [published Senlun release](https://github.com/petauron/senlun/releases), together
 with its `SHA256SUMS` and provenance. Follow the verification procedure in
-[operations](OPERATIONS.md#verify-a-release) before extracting it. The native
-binaries require glibc 2.36 or newer.
+[operations](OPERATIONS.md#verify-a-release) before extracting it. `senlun-service`
+requires glibc 2.36 or newer; `senlun-agent` is a static musl binary.
 
 From the extracted release directory:
 

@@ -1,4 +1,3 @@
-# Requires an image built from this authentication-enabled revision; Alpha.2 lacks these APIs.
 # Keep the optional GitHub client secret private and readable by UID 65532.
 services:
   senlun:

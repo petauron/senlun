@@ -33,33 +33,6 @@ elif [ -e "$current_link" ]; then
     exit 1
 fi
 
-reject_legacy_resource() {
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        echo "legacy installation resource found: $1; complete the documented offline brand migration before installing; running services were not changed" >&2
-        exit 1
-    fi
-}
-
-# An existing managed executable and configuration may retain legacy files.
-# Run this preflight before executing the candidate or changing any resources.
-if [ -z "$old_target" ] || [ ! -f "$current_link" ] ||
-   [ ! -x "$current_link" ] || [ ! -f "/etc/senlun/$component.env" ]; then
-    for legacy_prefix in pulse senulun; do
-        legacy_state_directory=/var/lib/$legacy_prefix
-        if [ "$component" = agent ]; then
-            legacy_state_directory=$legacy_state_directory-agent
-        fi
-        reject_legacy_resource "/etc/$legacy_prefix/$component.env"
-        reject_legacy_resource "$legacy_state_directory"
-        for unit_directory in /etc/systemd/system /run/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
-            reject_legacy_resource "$unit_directory/$legacy_prefix-$component.service"
-            if [ "$component" = agent ]; then
-                reject_legacy_resource "$unit_directory/vastora-$legacy_prefix-agent.service"
-            fi
-        done
-    done
-fi
-
 version_output=$("$binary" --version)
 case "$version_output" in
     "senlun-$component "*) ;;

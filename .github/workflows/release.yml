@@ -258,17 +258,14 @@ jobs:
         env:
           ARCHIVE_NAME: senlun-${{ needs.prepare.outputs.release_tag }}-linux-${{ matrix.arch }}
         run: |
-          install -d "release/$ARCHIVE_NAME/deploy" "release/$ARCHIVE_NAME/docs" "release/$ARCHIVE_NAME/web" "release/$ARCHIVE_NAME/compat/luminaplus"
+          install -d "release/$ARCHIVE_NAME/deploy" "release/$ARCHIVE_NAME/docs" "release/$ARCHIVE_NAME/web"
           install -m 0755 target/release/senlun-service target/release/senlun-agent "release/$ARCHIVE_NAME/"
           install -m 0644 target/release/MUSL_COPYRIGHT.txt "release/$ARCHIVE_NAME/"
           install -m 0755 deploy/*.sh "release/$ARCHIVE_NAME/deploy/"
-          install -m 0644 deploy/migrate-environment.py "release/$ARCHIVE_NAME/deploy/"
           install -m 0644 deploy/*.service deploy/*.env.example "release/$ARCHIVE_NAME/deploy/"
           install -m 0644 deploy/docker-compose.yml "release/$ARCHIVE_NAME/deploy/"
           install -m 0644 README.md CHANGELOG.md LICENSE NOTICE SECURITY.md Cargo.lock RUST_THIRD_PARTY_LICENSES.html RUST_STDLIB_LICENSES.html "release/$ARCHIVE_NAME/"
-          install -m 0644 docs/OPERATIONS.md docs/ARCHITECTURE.md docs/AUTH.md docs/MONITORING.md docs/STORAGE-BENCHMARK.md docs/THEMES.md "release/$ARCHIVE_NAME/docs/"
-          install -m 0644 BRANDING.md docs/technical-brand-migration.md "release/$ARCHIVE_NAME/docs/"
-          install -m 0644 compat/luminaplus/* "release/$ARCHIVE_NAME/compat/luminaplus/"
+          install -m 0644 docs/OPERATIONS.md docs/ARCHITECTURE.md docs/AUTH.md docs/MONITORING.md docs/METRICS-STORAGE.md docs/STANDALONE.md "release/$ARCHIVE_NAME/docs/"
           install -m 0644 web/THIRD_PARTY_NOTICES.md web/LICENSE.* web/package-lock.json "release/$ARCHIVE_NAME/web/"
           install -m 0644 web/dist/THIRD_PARTY_LICENSES.md "release/$ARCHIVE_NAME/web/"
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
@@ -361,13 +358,9 @@ jobs:
           mkdir -p image/amd64 image/arm64
           tar -xzf release/senlun-${{ needs.prepare.outputs.release_tag }}-linux-x86_64.tar.gz --strip-components=1 -C image/amd64
           tar -xzf release/senlun-${{ needs.prepare.outputs.release_tag }}-linux-aarch64.tar.gz --strip-components=1 -C image/arm64
-      - name: Stage adapted theme package and license
-        run: |
-          install -m 0644 compat/luminaplus/LuminaPlus-v1.3.5-senlun.zip release/
-          install -m 0644 compat/luminaplus/LICENSE release/LICENSE.LuminaPlus
       - name: Create checksums
         working-directory: release
-        run: sha256sum senlun-*.tar.gz senlun-*.spdx.json LuminaPlus-v1.3.5-senlun.zip LICENSE.LuminaPlus > SHA256SUMS
+        run: sha256sum senlun-*.tar.gz senlun-*.spdx.json > SHA256SUMS
       - name: Bind provenance to this publication attempt
         id: provenance
         env:

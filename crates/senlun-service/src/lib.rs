@@ -27,9 +27,6 @@ use uuid::Uuid;
 
 mod assets;
 mod auth;
-#[cfg(test)]
-mod brand_migration_tests;
-pub mod brand_storage;
 mod collector_checks;
 mod control;
 #[cfg(test)]
@@ -37,15 +34,12 @@ mod control_tests;
 mod ingest;
 mod ip_info;
 mod ip_unlock;
-mod komari;
-mod luminaplus;
 mod management;
 mod notifications;
 mod return_routes;
 mod session_gate;
 mod snapshot_validation;
 mod storage;
-mod themes;
 mod traffic_correction;
 
 pub use auth::{AuthConfig, GithubOAuthConfig};
@@ -110,7 +104,6 @@ pub struct AppState {
     max_nodes: u32,
     auth: auth::AuthState,
     session_gate: session_gate::SessionGate,
-    themes: Arc<themes::ThemeStore>,
     ip_info: Arc<ip_info::IpInfo>,
     trusted_proxy_ip: Option<std::net::IpAddr>,
 }
@@ -132,9 +125,6 @@ impl AppState {
             config.max_database_bytes,
         )?;
         let session_gate = auth.session_gate().clone();
-        let themes = Arc::new(
-            themes::ThemeStore::open(&config.database_path).map_err(std::io::Error::other)?,
-        );
         let ip_info = Arc::new(ip_info::IpInfo::new(storage.ip_info_cache()?)?);
         Ok(Self {
             storage: Arc::new(storage),
@@ -147,7 +137,6 @@ impl AppState {
             max_nodes: config.max_nodes,
             auth,
             session_gate,
-            themes,
             ip_info,
             trusted_proxy_ip: config.trusted_proxy_ip,
         })
@@ -474,23 +463,9 @@ pub fn router(state: AppState) -> Router {
         .merge(ip_unlock::routes())
         .merge(return_routes::routes())
         .route("/api/rpc2", post(rpc_handler))
-        .route(
-            "/admin/ping",
-            get(|| async { axum::response::Redirect::temporary("/admin?section=probes") }),
-        )
         .route("/api/public", get(public_settings))
         .route("/api/me", get(me))
-        .route("/api/version", get(version))
-        .route("/api/records/load", get(load_records))
-        .route("/api/nodes", get(komari::nodes))
-        .route("/api/task/ping", get(luminaplus::ping_tasks))
-        .route("/api/records/ping", get(luminaplus::ping_records))
-        .route("/api/admin/ping", get(luminaplus::admin_ping_tasks))
-        .route("/api/admin/client/list", get(luminaplus::admin_clients))
-        .route("/api/admin/plugin/list", get(luminaplus::admin_plugins))
-        .route("/api/recent/{uuid}", get(komari::recent))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-        .merge(themes::routes())
         .fallback(assets::static_asset)
         .with_state(state.clone())
         .merge(authentication)
@@ -511,23 +486,16 @@ async fn request_guard(
         return ApiError::unavailable("server is busy; retry later").into_response();
     };
     let path = request.uri().path();
-    let handler_timeout =
-        if path.starts_with("/api/public/ip-info/") || path.starts_with("/api/admin/ip-info/") {
-            Duration::from_secs(30)
-        } else {
-            HANDLER_TIMEOUT
-        };
-    let administrative =
-        path.starts_with("/api/admin/") || path.starts_with("/api/public/ip-info/");
+    let handler_timeout = if path.starts_with("/api/admin/ip-info/") {
+        Duration::from_secs(30)
+    } else {
+        HANDLER_TIMEOUT
+    };
+    let administrative = path.starts_with("/api/admin/");
     let protected = administrative
         || path == "/api/rpc2"
         || path == "/api/v1/nodes"
-        || path.starts_with("/api/v1/nodes/")
-        || path.starts_with("/api/records/");
-    let protected = protected
-        || path == "/api/nodes"
-        || path == "/api/task/ping"
-        || path.starts_with("/api/recent/");
+        || path.starts_with("/api/v1/nodes/");
     let auth_mutation = path.starts_with("/api/auth/")
         && !matches!(
             *request.method(),
@@ -843,32 +811,7 @@ async fn rpc_result(
     request: &RpcRequest,
 ) -> Result<Value, ApiError> {
     match request.method.as_str() {
-        "rpc.ping" => Ok(json!("pong")),
-        "rpc.getVersion"
-        | "common:getBackendVersion"
-        | "common:getVersion"
-        | "public:getVersion" => Ok(version_data()),
-        "common:getPublicInfo" | "public:getPublicSettings" => public_settings_data(state).await,
-        "rpc.version" => Ok(json!("2.0")),
-        "rpc.methods" => Ok(json!([
-            "rpc.ping",
-            "rpc.version",
-            "rpc.methods",
-            "common:getNodes",
-            "common:getNodesLatestStatus",
-            "common:getPublicInfo",
-            "common:getVersion",
-            "common:getNodeRecentStatus",
-            "common:getRecords",
-            "public:getNodesInformation",
-            "public:getPublicSettings",
-            "public:getVersion",
-            "public:getPublicPingTasks"
-        ])),
-        "public:getPublicPingTasks" => Ok(json!(luminaplus::public_tasks_data(state).await?)),
-        "common:getNodes" | "public:getNodesInformation" | "common:getNodesLatestStatus" => {
-            rpc_nodes(state, headers, request).await
-        }
+        "common:getNodesLatestStatus" => rpc_statuses(state, &request.params).await,
         "common:getDashboard" => {
             if request.params.get("uuids").is_some() {
                 return Err(ApiError::bad_request("expected a single uuid"));
@@ -877,7 +820,7 @@ async fn rpc_result(
             let view = dashboard_view(&request.params)?;
             let offline = state.offline_after_seconds;
             let limit = state.max_nodes;
-            let config = dashboard_probe_config(state).await?;
+            let config = control::DashboardProbeConfig::default();
             let mut projection = state
                 .database(move |db| {
                     db.emerald_dashboard(offline, limit, &config, ids.as_deref(), view)
@@ -886,9 +829,7 @@ async fn rpc_result(
             ip_info::enrich_projection(state, headers, &mut projection).await?;
             Ok(projection.dashboard())
         }
-        "common:getNodeRecentStatus" | "common:getRecords" => {
-            rpc_history(state, &request.params).await
-        }
+        "common:getRecords" => rpc_history(state, &request.params).await,
         _ => Err(ApiError {
             status: StatusCode::NOT_FOUND,
             message: "method not found".to_owned(),
@@ -918,37 +859,16 @@ fn node_filter(params: &Value, max_nodes: u32) -> Result<Option<Vec<String>>, Ap
     Ok(one.map(|id| vec![id]).or(many))
 }
 
-async fn rpc_nodes(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-    request: &RpcRequest,
-) -> Result<Value, ApiError> {
-    let ids = node_filter(&request.params, state.max_nodes)?;
+async fn rpc_statuses(state: &AppState, params: &Value) -> Result<Value, ApiError> {
+    let ids = node_filter(params, state.max_nodes)?;
+    let view = dashboard_view(params)?;
     let offline = state.offline_after_seconds;
     let limit = state.max_nodes;
-    let mut values = if request.method == "common:getNodesLatestStatus" {
-        let view = dashboard_view(&request.params)?;
-        state
-            .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref(), view))
-            .await?
-    } else {
-        if dashboard_view(&request.params)? != DashboardView::Full {
-            return Err(ApiError::bad_request("invalid view"));
-        }
-        let config = dashboard_probe_config(state).await?;
-        let mut projection = state
-            .database(move |db| db.emerald_clients(offline, limit, &config, ids.as_deref()))
-            .await?;
-        ip_info::enrich_projection(state, headers, &mut projection).await?;
-        projection.clients
-    };
-    if let Some(id) = request.params["uuid"].as_str() {
+    let mut values = state
+        .database(move |db| db.emerald_statuses(offline, limit, ids.as_deref(), view))
+        .await?;
+    if let Some(id) = params["uuid"].as_str() {
         return Ok(values.remove(id).unwrap_or(Value::Null));
-    }
-    if request.method == "public:getNodesInformation" {
-        return Ok(Value::Array(
-            values.into_iter().map(|(_, value)| value).collect(),
-        ));
     }
     Ok(Value::Object(values))
 }
@@ -959,18 +879,6 @@ async fn rpc_history(state: &AppState, params: &Value) -> Result<Value, ApiError
         .get("hours")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok());
-    if params.get("type").and_then(Value::as_str) == Some("ping") {
-        if view != HistoryView::Full {
-            return Err(ApiError::bad_request("invalid view"));
-        }
-        return luminaplus::ping_records_data(
-            state,
-            params.get("uuid").and_then(Value::as_str),
-            requested_hours,
-            params.get("task_id").and_then(Value::as_u64),
-        )
-        .await;
-    }
     let node_id = rpc_node_id(params)?.to_owned();
     let hours = history_hours(requested_hours, state.retention_days);
     let limit = params
@@ -1048,38 +956,19 @@ async fn public_settings(State(state): State<AppState>) -> Result<Json<Value>, A
 async fn public_settings_data(state: &AppState) -> Result<Value, ApiError> {
     let settings = state.database(Storage::settings).await?;
     let oauth_enabled = state.auth.oauth_enabled();
-    let theme = state.themes.active();
-    let theme_settings = if theme == "emerald" {
-        json!({
-            "dataUpdateInterval": settings.agent_interval_seconds,
-            "rpcTransportMode": "http",
-            "defaultViewMode": "card",
-            "earthViewMode": settings.earth_view_mode,
-            "visitorInfoCardEnabled": true,
-            "dailyExchangeRates": settings.daily_exchange_rates,
-            "hideAdminEntryWhenLoggedOut": false,
-            "offlineNodesLast": true,
-            "backgroundEnabled": false,
-            "alertEnabled": false
-        })
-    } else {
-        state.themes.settings_for_async(&theme).await?
-    };
     Ok(json!({
-        "allow_cors": false,
-        "custom_body": "",
-        "custom_head": "",
-        "description": "Senlun 节点运行状态",
-        "disable_password_login": false,
         "oauth_enable": oauth_enabled,
         "oauth_provider": oauth_enabled.then_some("github"),
         "ping_record_preserve_time": state.retention_days * 24,
         "private_site": settings.private_site,
-        "record_enabled": true,
         "record_preserve_time": state.retention_days * 24,
         "sitename": settings.site_name,
-        "theme": theme,
-        "theme_settings": theme_settings
+        "version": env!("CARGO_PKG_VERSION"),
+        "theme_settings": {
+            "dataUpdateInterval": settings.agent_interval_seconds,
+            "earthViewMode": settings.earth_view_mode,
+            "dailyExchangeRates": settings.daily_exchange_rates
+        }
     }))
 }
 
@@ -1144,45 +1033,6 @@ fn visitor_public_ip(
     public.then(|| ip.to_string())
 }
 
-async fn version() -> Json<Value> {
-    Json(json!({ "status": "success", "message": "", "data": version_data() }))
-}
-
-fn version_data() -> Value {
-    json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "hash": option_env!("SENLUN_BUILD_GIT_HASH").unwrap_or("dev")
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct LoadQuery {
-    view: Option<String>,
-    uuid: String,
-    hours: Option<u32>,
-}
-
-async fn load_records(
-    State(state): State<AppState>,
-    Query(query): Query<LoadQuery>,
-) -> Result<Json<Value>, ApiError> {
-    if Uuid::parse_str(&query.uuid).is_err() {
-        return Err(ApiError::bad_request("uuid is invalid"));
-    }
-    let view = history_view(query.view.as_deref())?;
-    let hours = history_hours(query.hours, state.retention_days);
-    let node_id = query.uuid;
-    let now = current_time()?;
-    let series = state
-        .database(move |storage| storage.history(&node_id, hours, MAX_HISTORY_POINTS, now, view))
-        .await?;
-    Ok(Json(json!({
-        "status": "success",
-        "message": "",
-        "data": history_result(&series)
-    })))
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct ApiError {
     #[serde(skip)]
@@ -1194,20 +1044,6 @@ impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
             message: message.into(),
         }
     }
@@ -1334,20 +1170,6 @@ fn history_hours(requested: Option<u32>, retention_days: u32) -> u32 {
         .clamp(1, retention_days.saturating_mul(24).max(1))
 }
 
-pub(crate) async fn dashboard_probe_config(
-    state: &AppState,
-) -> Result<control::DashboardProbeConfig, ApiError> {
-    let theme = state.themes.active();
-    if themes::is_builtin_short(&theme) {
-        return Ok(control::DashboardProbeConfig::default());
-    }
-    let settings = state.themes.settings_for_async(&theme).await?;
-    Ok(control::DashboardProbeConfig::from_theme(
-        &settings,
-        state.retention_days,
-    ))
-}
-
 fn current_time() -> Result<u64, ApiError> {
     unix_time_ms().map_err(map_storage_error)
 }
@@ -1419,12 +1241,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        for method in [
-            "common:getDashboard",
-            "common:getNodes",
-            "public:getNodesInformation",
-            "common:getNodesLatestStatus",
-        ] {
+        for method in ["common:getDashboard", "common:getNodesLatestStatus"] {
             for params in [
                 json!({"uuid":"invalid"}),
                 json!({"uuid":null}),
@@ -1499,47 +1316,34 @@ mod tests {
         assert_eq!(clients[&first]["gpu_name"], "test GPU");
         assert_eq!(clients[&first]["probes"], json!([]));
         assert_eq!(statuses[&first]["gpu"], 20.0);
-        let array = json!(clients.values().collect::<Vec<_>>());
-        for (method, all) in [
-            ("common:getNodes", json!(clients)),
-            ("common:getNodesLatestStatus", json!(statuses)),
-            ("public:getNodesInformation", array.clone()),
-        ] {
-            let object = if method == "common:getNodesLatestStatus" {
-                statuses
-            } else {
-                clients
-            };
-            assert_eq!(node_rpc(&state, method, json!({})).await["result"], all);
-            assert_eq!(
-                node_rpc(&state, method, json!({"uuid":second})).await["result"],
-                object[&second]
-            );
-            for id in [&hidden, &revoked, &Uuid::new_v4().to_string()] {
-                assert_eq!(
-                    node_rpc(&state, method, json!({"uuid":id})).await["result"],
-                    Value::Null
-                );
-            }
-            let selected = node_rpc(
-                &state,
-                method,
-                json!({"uuids":[hidden,second,revoked,second]}),
-            )
-            .await;
-            let expected = if method == "public:getNodesInformation" {
-                json!([object[&second]])
-            } else {
-                json!({(second.as_str()): object[&second]})
-            };
-            assert_eq!(selected["result"], expected);
-        }
-        let komari = komari::nodes(State(state.clone()), HeaderMap::new())
-            .await
-            .unwrap();
         assert_eq!(
-            komari.0,
-            json!({"status":"success","message":"","data":array})
+            node_rpc(&state, "common:getNodesLatestStatus", json!({})).await["result"],
+            json!(statuses)
+        );
+        assert_eq!(
+            node_rpc(
+                &state,
+                "common:getNodesLatestStatus",
+                json!({"uuid":second})
+            )
+            .await["result"],
+            statuses[&second]
+        );
+        for id in [&hidden, &revoked, &Uuid::new_v4().to_string()] {
+            assert_eq!(
+                node_rpc(&state, "common:getNodesLatestStatus", json!({"uuid":id})).await["result"],
+                Value::Null
+            );
+        }
+        let selected = node_rpc(
+            &state,
+            "common:getNodesLatestStatus",
+            json!({"uuids":[hidden,second,revoked,second]}),
+        )
+        .await;
+        assert_eq!(
+            selected["result"],
+            json!({(second.as_str()): statuses[&second]})
         );
         let (total, all) = state.storage.native_nodes(0, 10, 90).unwrap();
         assert_eq!(total, 2);
@@ -1714,7 +1518,6 @@ mod tests {
         assert_eq!(&latest["result"], status);
         let selected = &latest["result"]["selected_traffic"];
         assert_eq!(selected["source"], "local");
-        assert!(selected.get("provider_name").is_none());
     }
 
     #[tokio::test]
@@ -1722,10 +1525,8 @@ mod tests {
         let (_directory, state) = test_state();
         let uuid = Uuid::new_v4().to_string();
         for method in [
-            "common:getNodes",
             "common:getDashboard",
             "common:getNodesLatestStatus",
-            "common:getNodeRecentStatus",
             "common:getRecords",
         ] {
             for view in [json!("unknown"), json!(4), Value::Null] {
@@ -1736,42 +1537,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_history_views_match_across_http_and_rpc() {
+    async fn load_history_views_match_rpc_projections() {
         let (_directory, state) = test_state();
-        let (cookie, _) = initialize_admin(&state).await;
         let uuid = enroll_dashboard_node(&state.storage, unix_time_ms().unwrap());
-        for view in [None, Some("full"), Some("chart"), Some("unknown")] {
+        for view in [None, Some("full"), Some("chart")] {
             let mut params = json!({"uuid":uuid});
-            let mut uri = format!("/api/records/load?uuid={uuid}");
             if let Some(name) = view {
                 params["view"] = json!(name);
-                uri.push_str("&view=");
-                uri.push_str(name);
             }
-            let request = Request::builder()
-                .uri(uri)
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())
-                .unwrap();
-            let response = router(state.clone()).oneshot(request).await.unwrap();
-            if view == Some("unknown") {
-                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-                continue;
-            }
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = response_json(response).await;
-            let data = &body["data"];
+            let result = node_rpc(&state, "common:getRecords", params).await;
+            let data = &result["result"];
             assert_eq!(data["count"], 1);
             assert_eq!(data["coverage"]["source_points"], 1);
             let record = &data["records"][0];
             let field_count = if view == Some("chart") { 18 } else { 31 };
             assert_eq!(record.as_object().unwrap().len(), field_count);
             assert_eq!(record.get("peaks").is_some(), view != Some("chart"));
-            for method in ["common:getRecords", "common:getNodeRecentStatus"] {
-                let result = node_rpc(&state, method, params.clone()).await;
-                assert_eq!(result["result"]["records"], data["records"]);
-                assert_eq!(result["result"]["count"], data["count"]);
-            }
         }
     }
 
@@ -2478,8 +2259,6 @@ mod tests {
         let only_unlock = response_json(response).await;
         assert!(only_unlock.get("return_route").is_none());
         assert_eq!(only_unlock["ip_unlock"]["id"], "ip_unlock_checks");
-        let legacy = agent_post(&state, "/api/v1/agents/return-routes/claim", token, &claim).await;
-        assert_eq!(response_json(legacy).await["id"], "return_route_checks");
     }
 
     #[tokio::test]
@@ -2589,54 +2368,6 @@ mod tests {
         let history = response_json(history_response).await;
         assert_eq!(history["records"].as_array().map(Vec::len), Some(1));
         assert_eq!(history["coverage"]["source_points"], 1);
-        for method in ["common:getRecords", "common:getNodeRecentStatus"] {
-            let response = router(state.clone())
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/rpc2")
-                        .header(header::COOKIE, &cookie)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({"jsonrpc":"2.0","id":1,"method":method,
-                                "params":{"uuid":enrolled.node_id,"type":"ping","hours":1}})
-                            .to_string(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let result = response_json(response).await;
-            assert!(result.get("error").is_none());
-            assert_eq!(result["result"]["count"], 0);
-            assert_eq!(result["result"]["records"], json!([]));
-            assert!(result["result"]["summary"].is_array());
-        }
-    }
-
-    #[tokio::test]
-    async fn public_settings_and_dashboard_follow_active_theme() {
-        let (_directory, state) = test_state();
-        let public = public_settings_data(&state).await.unwrap();
-        assert_eq!(public["theme"], "emerald");
-        assert_eq!(public["theme_settings"]["rpcTransportMode"], "http");
-        let config = dashboard_probe_config(&state).await.unwrap();
-        assert_eq!((config.hours, config.row_count), (1, 6));
-
-        state
-            .themes
-            .install(&synthetic_theme_zip("alpha", "Alpha"))
-            .unwrap();
-        let saved = json!({"homePingHistoryHours": 3, "homePingRowCount": 2});
-        state.themes.save_settings("alpha", &saved).unwrap();
-        state.themes.activate("alpha").unwrap();
-        let public = public_settings_data(&state).await.unwrap();
-        assert_eq!(public["theme"], "alpha");
-        assert_eq!(public["theme_settings"]["title"], "Default Alpha");
-        assert_eq!(public["theme_settings"]["homePingRowCount"], 2);
-        let config = dashboard_probe_config(&state).await.unwrap();
-        assert_eq!((config.hours, config.row_count), (3, 2));
     }
 
     #[tokio::test]
@@ -2668,10 +2399,6 @@ mod tests {
         let (_directory, state) = test_state();
         for path in [
             "/api/v1/nodes",
-            "/api/nodes",
-            "/api/task/ping",
-            "/api/records/ping?uuid=00000000-0000-0000-0000-000000000000",
-            "/api/records/load?uuid=00000000-0000-0000-0000-000000000000",
             "/api/v1/nodes/00000000-0000-0000-0000-000000000000/probes",
             "/api/admin/state",
         ] {
@@ -2748,35 +2475,24 @@ mod tests {
     #[tokio::test]
     async fn ip_info_is_admin_only_disabled_by_default_and_refresh_requires_csrf() {
         let (_directory, state) = test_state();
-        let (cookie, _) = initialize_admin(&state).await;
+        let (cookie, csrf) = initialize_admin(&state).await;
         let mut settings = state.storage.settings().unwrap();
         settings.private_site = false;
         state.storage.save_settings(&settings).unwrap();
-        for path in [
-            "/api/public/ip-info/v1/status",
-            "/api/public/ip-info/v1/lookup",
-            "/api/public/ip-info/v1/latency",
-            "/api/admin/ip-info/v1/status",
-        ] {
-            let response = router(state.clone())
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        }
-        let response = router(state.clone())
+        let unauth = router(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri("/api/public/ip-info/v1/status")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
+                    .method("POST")
+                    .uri("/api/admin/ip-info/v1/refresh")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response_json(response).await["data"]["available"], false);
-        let response = router(state.clone())
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth.headers()[header::CACHE_CONTROL], "no-store");
+        let no_csrf = router(state.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -2788,18 +2504,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
         for ip in ["127.0.0.1", "1.1.1.1"] {
-            let path = format!(
-                "/api/public/ip-info/v1/lookup?uuid={}&ip={ip}",
-                Uuid::new_v4()
-            );
+            let body = json!({"uuid": Uuid::new_v4().to_string(), "ip": ip}).to_string();
             let response = router(state.clone())
                 .oneshot(
                     Request::builder()
-                        .uri(path)
+                        .method("POST")
+                        .uri("/api/admin/ip-info/v1/refresh")
                         .header(header::COOKIE, &cookie)
-                        .body(Body::empty())
+                        .header(header::ORIGIN, "http://127.0.0.1:8080")
+                        .header("X-CSRF-Token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
                         .unwrap(),
                 )
                 .await
@@ -2811,7 +2528,7 @@ mod tests {
     #[tokio::test]
     async fn ip_info_addresses_are_bound_and_never_exposed_to_visitors() {
         let (_directory, state) = test_state();
-        let (cookie, _) = initialize_admin(&state).await;
+        let (cookie, csrf) = initialize_admin(&state).await;
         let mut settings = state.storage.settings().unwrap();
         settings.private_site = false;
         settings.ip_info_enabled = true;
@@ -2865,485 +2582,26 @@ mod tests {
                 .save_node_options(&enrolled.node_id, &mut options)
                 .is_err()
         );
-        let path = format!(
-            "/api/public/ip-info/v1/lookup?uuid={}&ip=8.8.8.8",
-            enrolled.node_id
-        );
-        let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let path = format!(
-            "/api/public/ip-info/v1/lookup?uuid={}&ip=1.1.1.1",
-            Uuid::new_v4()
-        );
-        let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn authenticated_theme_install_accepts_a_zip_above_default_request_limit() {
-        use std::io::{Cursor, Write};
-        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
-
-        let (_directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        writer.start_file("komari-theme.json", options).unwrap();
-        writer
-            .write_all(br#"{"name":"Test","short":"test","version":"1"}"#)
-            .unwrap();
-        writer.start_file("dist/index.html", options).unwrap();
-        writer.write_all(b"<html>Test</html>").unwrap();
-        writer.start_file("dist/assets/large.js", options).unwrap();
-        writer.write_all(&vec![b'x'; 70 * 1024]).unwrap();
-        let archive = writer.finish().unwrap().into_inner();
-        assert!(archive.len() > MAX_REQUEST_BYTES);
-        let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/admin/theme/install")
-                    .header(header::COOKIE, &cookie)
-                    .header(header::ORIGIN, "http://127.0.0.1:8080")
-                    .header("X-CSRF-Token", csrf)
-                    .header(header::CONTENT_TYPE, "application/zip")
-                    .body(Body::from(archive))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state.themes.list().unwrap().themes.len(), 2);
-        state.themes.activate("test").unwrap();
-        let homepage = router(state.clone())
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(homepage.status(), StatusCode::OK);
-        let body = to_bytes(homepage.into_body(), 1024).await.unwrap();
-        assert_eq!(&body[..], b"<html>Test</html>");
-        let login_page = router(state)
-            .oneshot(
-                Request::builder()
-                    .uri("/login")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(login_page.status(), StatusCode::OK);
-        let body = to_bytes(login_page.into_body(), 8 * 1024).await.unwrap();
-        assert_ne!(&body[..], b"<html>Test</html>");
-    }
-
-    fn synthetic_theme_zip(short: &str, name: &str) -> Vec<u8> {
-        use std::io::{Cursor, Write};
-        use zip::{ZipWriter, write::SimpleFileOptions};
-
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default();
-        let manifest = json!({
-            "name": name,
-            "short": short,
-            "version": "1.0.0",
-            "configuration": {
-                "type": "managed",
-                "data": [{"key": "title", "default": format!("Default {name}")}]
-            }
-        });
-        writer.start_file("komari-theme.json", options).unwrap();
-        writer.write_all(manifest.to_string().as_bytes()).unwrap();
-        writer.start_file("dist/index.html", options).unwrap();
-        writer
-            .write_all(format!("<html>{name}</html>").as_bytes())
-            .unwrap();
-        writer.finish().unwrap().into_inner()
-    }
-
-    fn delete_req(
-        cookie_hdr: Option<&str>,
-        origin_hdr: Option<&str>,
-        csrf_hdr: Option<&str>,
-        body: String,
-    ) -> Request<Body> {
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri("/api/admin/theme/delete")
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(value) = cookie_hdr {
-            builder = builder.header(header::COOKIE, value);
-        }
-        if let Some(value) = origin_hdr {
-            builder = builder.header(header::ORIGIN, value);
-        }
-        if let Some(value) = csrf_hdr {
-            builder = builder.header("X-CSRF-Token", value);
-        }
-        builder.body(Body::from(body)).unwrap()
-    }
-
-    fn admin_delete(cookie: &str, csrf: &str, body: String) -> Request<Body> {
-        delete_req(
-            Some(cookie),
-            Some("http://127.0.0.1:8080"),
-            Some(csrf),
-            body,
-        )
-    }
-
-    #[tokio::test]
-    async fn admin_theme_delete_enforces_auth_csrf_and_input_validation() {
-        let (_directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let origin = "http://127.0.0.1:8080";
-        let beta = synthetic_theme_zip("beta", "Beta");
-        state.themes.install(&beta).unwrap();
-
-        let beta_body = json!({"theme": "beta"}).to_string();
-        let req = delete_req(None, Some(origin), None, beta_body.clone());
-        let anonymous = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-
-        for (origin_hdr, csrf_hdr) in [
-            (Some(origin), None),
-            (Some("https://example.invalid"), Some(csrf.as_str())),
+        for body in [
+            json!({"uuid": enrolled.node_id, "ip": "8.8.8.8"}),
+            json!({"uuid": Uuid::new_v4().to_string(), "ip": "1.1.1.1"}),
         ] {
-            let body = beta_body.clone();
-            let req = delete_req(Some(&cookie), origin_hdr, csrf_hdr, body);
-            let rejected = router(state.clone()).oneshot(req).await.unwrap();
-            assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/ip-info/v1/refresh")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::ORIGIN, "http://127.0.0.1:8080")
+                        .header("X-CSRF-Token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
-
-        let extra = json!({"theme": "beta", "force": true}).to_string();
-        let req = admin_delete(&cookie, &csrf, extra);
-        let unknown_field = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(unknown_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
-
-        let oversized = json!({"theme": "x".repeat(5 * 1024)}).to_string();
-        let req = admin_delete(&cookie, &csrf, oversized);
-        let too_large = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        for bad_short in ["emerald", "Emerald", "active", "../escape", ".delete-1", ""] {
-            let body = json!({"theme": bad_short}).to_string();
-            let req = admin_delete(&cookie, &csrf, body);
-            let response = router(state.clone()).oneshot(req).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad_short}");
-        }
-
-        let missing_body = json!({"theme": "nonexistent"}).to_string();
-        let req = admin_delete(&cookie, &csrf, missing_body);
-        let missing = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn admin_theme_delete_protects_active_switches_deletes_and_audits() {
-        let (_directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let before = state.storage.settings().unwrap();
-        let origin = "http://127.0.0.1:8080";
-        let alpha = synthetic_theme_zip("alpha", "Alpha");
-        let beta = synthetic_theme_zip("beta", "Beta");
-        state.themes.install(&alpha).unwrap();
-        state.themes.install(&beta).unwrap();
-        let alpha_settings = json!({"title": "Custom Alpha"});
-        let beta_settings = json!({"title": "Custom Beta"});
-        state
-            .themes
-            .save_settings("alpha", &alpha_settings)
-            .unwrap();
-        state.themes.save_settings("beta", &beta_settings).unwrap();
-        state.themes.activate("alpha").unwrap();
-
-        let alpha_body = json!({"theme": "alpha"}).to_string();
-        let beta_body = json!({"theme": "beta"}).to_string();
-        let req = admin_delete(&cookie, &csrf, alpha_body.clone());
-        let active_conflict = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(active_conflict.status(), StatusCode::CONFLICT);
-        assert_eq!(state.themes.active(), "alpha");
-
-        let req = admin_delete(&cookie, &csrf, beta_body);
-        let delete_beta = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(delete_beta.status(), StatusCode::OK);
-        let expected_beta = json!({"status": "success", "message": "", "data": {"theme": "beta"}});
-        assert_eq!(response_json(delete_beta).await, expected_beta);
-        assert_eq!(state.themes.active(), "alpha");
-        assert_eq!(state.themes.settings()["title"], "Custom Alpha");
-
-        let switch_req = Request::builder()
-            .method("POST")
-            .uri("/api/admin/theme/set")
-            .header(header::COOKIE, &cookie)
-            .header(header::ORIGIN, origin)
-            .header("X-CSRF-Token", &csrf)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"theme": "emerald"}).to_string()))
-            .unwrap();
-        let switch_emerald = router(state.clone()).oneshot(switch_req).await.unwrap();
-        assert_eq!(switch_emerald.status(), StatusCode::OK);
-
-        let req = admin_delete(&cookie, &csrf, alpha_body.clone());
-        let delete_alpha = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(delete_alpha.status(), StatusCode::OK);
-
-        let req = admin_delete(&cookie, &csrf, alpha_body);
-        let repeat_alpha = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(repeat_alpha.status(), StatusCode::NOT_FOUND);
-
-        let list_req = Request::builder()
-            .uri("/api/admin/theme/list")
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())
-            .unwrap();
-        let list_response = router(state.clone()).oneshot(list_req).await.unwrap();
-        assert_eq!(list_response.status(), StatusCode::OK);
-        let listing = response_json(list_response).await;
-        assert_eq!(listing["data"]["active"], "emerald");
-        assert_eq!(listing["data"]["themes"].as_array().map(Vec::len), Some(1));
-        assert_eq!(listing["data"]["themes"][0]["short"], "emerald");
-
-        let events = state.storage.audit_events(20).unwrap();
-        let deleted_subjects: Vec<&str> = events
-            .iter()
-            .filter(|event| event.action == "theme.delete")
-            .map(|event| event.subject.as_str())
-            .collect();
-        assert_eq!(deleted_subjects, vec!["alpha", "beta"]);
-        let after = state.storage.settings().unwrap();
-        assert_eq!(after.site_name, before.site_name);
-        assert_eq!(after.private_site, before.private_site);
-    }
-
-    struct MutationLockHold {
-        release: Option<std::sync::mpsc::SyncSender<()>>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    impl MutationLockHold {
-        async fn acquire(themes: Arc<themes::ThemeStore>) -> Self {
-            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-            let task = tokio::task::spawn_blocking(move || {
-                let _guard = themes.lock_mutations_for_test();
-                let _ = locked_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            });
-            locked_rx.await.unwrap();
-            Self {
-                release: Some(release_tx),
-                task,
-            }
-        }
-
-        async fn release(mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-            self.task.await.unwrap();
-        }
-    }
-
-    async fn wait_for_condition(mut condition: impl FnMut() -> bool, message: &str) {
-        for _ in 0..400 {
-            if condition() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("{message}");
-    }
-
-    #[tokio::test]
-    async fn cancelled_theme_delete_completes_audit_without_holding_theme_lock_across_database() {
-        let (directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        for short in ["cancel-mid-delete", "cancel-mid-audit"] {
-            let archive = synthetic_theme_zip(short, short);
-            state.themes.install(&archive).unwrap();
-        }
-        let permits = state.themes.delete_permits_for_test();
-        let max_permits = themes::ThemeStore::max_in_flight_deletes_for_test();
-
-        // Cancel while filesystem deletion is blocked on the theme mutation lock.
-        let hold = MutationLockHold::acquire(Arc::clone(&state.themes)).await;
-        let first_body = json!({"theme": "cancel-mid-delete"}).to_string();
-        let req = admin_delete(&cookie, &csrf, first_body);
-        let first_req = tokio::spawn(router(state.clone()).oneshot(req));
-        wait_for_condition(
-            || permits.available_permits() < max_permits,
-            "first theme deletion did not enter permit gate",
-        )
-        .await;
-        first_req.abort();
-        assert!(first_req.await.unwrap_err().is_cancelled());
-        assert!(!state.session_gate.write_available());
-        hold.release().await;
-        wait_for_condition(
-            || permits.available_permits() == max_permits && state.session_gate.write_available(),
-            "detached first theme deletion did not finish",
-        )
-        .await;
-        assert!(!state.themes.installed("cancel-mid-delete"));
-
-        // Cancel after filesystem deletion completes while waiting on the SQLite permit.
-        let hold = MutationLockHold::acquire(Arc::clone(&state.themes)).await;
-        let second_body = json!({"theme": "cancel-mid-audit"}).to_string();
-        let req = admin_delete(&cookie, &csrf, second_body);
-        let second_req = tokio::spawn(router(state.clone()).oneshot(req));
-        wait_for_condition(
-            || permits.available_permits() < max_permits,
-            "second theme deletion did not enter permit gate",
-        )
-        .await;
-        let db_guard = Arc::clone(&state.database_permit)
-            .acquire_owned()
-            .await
-            .unwrap();
-        hold.release().await;
-        let audit_dir = directory.path().join("themes").join("cancel-mid-audit");
-        wait_for_condition(
-            || !audit_dir.exists() && state.themes.mutation_lock_available(),
-            "theme mutation lock was not released before waiting on SQLite",
-        )
-        .await;
-        assert_eq!(permits.available_permits(), max_permits - 1);
-        second_req.abort();
-        assert!(second_req.await.unwrap_err().is_cancelled());
-        assert!(!state.session_gate.write_available());
-        assert!(state.themes.mutation_lock_available());
-        drop(db_guard);
-        wait_for_condition(
-            || permits.available_permits() == max_permits && state.session_gate.write_available(),
-            "detached audit task did not complete after database permit release",
-        )
-        .await;
-        assert!(!state.themes.installed("cancel-mid-audit"));
-
-        let events = state.storage.audit_events(20).unwrap();
-        let deleted: Vec<&str> = events
-            .iter()
-            .filter(|event| event.action == "theme.delete")
-            .map(|event| event.subject.as_str())
-            .collect();
-        assert!(deleted.contains(&"cancel-mid-delete"));
-        assert!(deleted.contains(&"cancel-mid-audit"));
-    }
-
-    #[tokio::test]
-    async fn theme_delete_enforces_bounded_in_flight_permit_gate() {
-        let (_directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let archive = synthetic_theme_zip("busy-del", "Busy");
-        state.themes.install(&archive).unwrap();
-
-        let permits = state.themes.delete_permits_for_test();
-        let mut held = Vec::new();
-        for _ in 0..themes::ThemeStore::max_in_flight_deletes_for_test() {
-            held.push(Arc::clone(&permits).try_acquire_owned().unwrap());
-        }
-
-        let body = json!({"theme": "busy-del"}).to_string();
-        let req = admin_delete(&cookie, &csrf, body.clone());
-        let rejected = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.themes.installed("busy-del"));
-        let events = state.storage.audit_events(20).unwrap();
-        assert!(events.iter().all(|event| event.action != "theme.delete"));
-
-        drop(held);
-        let req = admin_delete(&cookie, &csrf, body);
-        let accepted = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(accepted.status(), StatusCode::OK);
-        assert!(!state.themes.installed("busy-del"));
-        let events = state.storage.audit_events(20).unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|event| event.action == "theme.delete" && event.subject == "busy-del")
-        );
-    }
-
-    #[tokio::test]
-    async fn theme_routes_enforce_body_limits_and_fail_closed_on_corrupt_listing() {
-        let (directory, state) = test_state();
-        let (cookie, csrf) = initialize_admin(&state).await;
-        let origin = "http://127.0.0.1:8080";
-        let alpha = synthetic_theme_zip("alpha", "Alpha");
-        state.themes.install(&alpha).unwrap();
-
-        let admin_post = |uri: &str, body: String| {
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, origin)
-                .header("X-CSRF-Token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap()
-        };
-
-        let oversized_set = json!({"theme": "a".repeat(MAX_REQUEST_BYTES)}).to_string();
-        let req = admin_post("/api/admin/theme/set", oversized_set);
-        let set_too_large = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(set_too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        let oversized_settings = json!({"pad": "a".repeat(MAX_REQUEST_BYTES)}).to_string();
-        let req = admin_post("/api/admin/theme/settings?theme=alpha", oversized_settings);
-        let settings_too_large = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(settings_too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        let over_business = json!({"pad": "a".repeat(17 * 1024)}).to_string();
-        let req = admin_post("/api/admin/theme/settings?theme=alpha", over_business);
-        let settings_over_16k = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(settings_over_16k.status(), StatusCode::BAD_REQUEST);
-
-        let padded_valid = format!("{}{{\"title\":\"Padded\"}}", " ".repeat(20 * 1024));
-        let req = admin_post("/api/admin/theme/settings?theme=alpha", padded_valid);
-        let settings_ok = router(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(settings_ok.status(), StatusCode::OK);
-        state.themes.activate("alpha").unwrap();
-        assert_eq!(state.themes.settings()["title"], "Padded");
-
-        let corrupt_dir = directory.path().join("themes").join("corrupt");
-        std::fs::create_dir_all(corrupt_dir.join("dist")).unwrap();
-        std::fs::write(corrupt_dir.join("komari-theme.json"), b"{bad").unwrap();
-
-        let list_req = || {
-            Request::builder()
-                .uri("/api/admin/theme/list")
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())
-                .unwrap()
-        };
-        let list_failed = router(state.clone()).oneshot(list_req()).await.unwrap();
-        assert_eq!(list_failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        std::fs::remove_dir_all(&corrupt_dir).unwrap();
-        let list_ok = router(state.clone()).oneshot(list_req()).await.unwrap();
-        assert_eq!(list_ok.status(), StatusCode::OK);
-        let listing = response_json(list_ok).await;
-        assert_eq!(listing["data"]["active"], "alpha");
-        assert_eq!(listing["data"]["themes"].as_array().map(Vec::len), Some(2));
     }
 
     #[tokio::test]

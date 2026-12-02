@@ -488,14 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_collector_needs_no_runtime_or_gpu_detection() {
-        let collector = ExtendedCollector::new(false, false);
-        assert!(!collector.enabled);
-        assert!(!collector.amd_enabled);
-        assert!(!collector.nvidia_enabled);
-    }
-
-    #[test]
     fn count_processes_skips_non_pid_files_and_detects_missing_root() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("1")).unwrap();

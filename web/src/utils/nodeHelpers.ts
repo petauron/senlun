@@ -73,49 +73,34 @@ export function formatNodeExpiryDate(node: NodeData): string {
     : date
 }
 
-export function getPriceTags(node: NodeData, lang: 'zh-CN' | 'en-US', view: 'card' | 'list' = 'card'): PriceTagItem[] {
+export function getPriceTags(node: NodeData, view: 'card' | 'list' = 'card'): PriceTagItem[] {
   const tags: PriceTagItem[] = []
-  const priceText = formatPriceWithCycle(node.price, node.billing_cycle, node.currency, lang)
+  const priceText = formatPriceWithCycle(node.price, node.billing_cycle, node.currency)
   tags.push({ text: priceText })
   if (!node.expired_at || !Number.isFinite(Date.parse(node.expired_at)))
     return tags
   const days = getDaysUntilExpired(node.expired_at)
   const status = getExpireStatus(node.expired_at)
   if (view === 'list' && status !== 'long_term') {
-    tags.push({ text: `${days >= 0
-      ? '+'
-      : ''}${days}${lang === 'zh-CN'
-      ? '天'
-      : ' days'}`, highlight: true })
-  }
-  else if (status === 'expired') {
     tags.push({
-      text: lang === 'zh-CN'
-        ? '已过期'
-        : 'Expired',
+      text: `${days >= 0
+        ? '+'
+        : ''}${days}天`,
       highlight: true,
     })
   }
-  else if (status === 'long_term') {
-    tags.push({
-      text: lang === 'zh-CN'
-        ? '长期'
-        : 'Long-term',
-    })
+  else if (status === 'expired') {
+    tags.push({ text: '已过期', highlight: true })
   }
-  else if (lang === 'zh-CN') {
+  else if (status === 'long_term') {
+    tags.push({ text: '长期' })
+  }
+  else {
     tags.push({
       text: `余 ${days} 天`,
       prefix: '余 ',
       value: String(days),
       suffix: ' 天',
-    })
-  }
-  else {
-    tags.push({
-      text: `${days} days left`,
-      value: String(days),
-      suffix: ' days left',
     })
   }
   return tags
@@ -139,13 +124,6 @@ export function getDiskPercentage(node: NodeData): number {
   return (node.disk ?? 0) / (node.disk_total || 1) * 100
 }
 
-const probeToneKeys = [
-  'pingExcellentColor',
-  'pingGoodColor',
-  'pingModerateColor',
-  'pingWarningColor',
-  'pingCriticalColor',
-] as const
 const probeToneDefaults = [
   '#5EEAA6',
   '#47B592',
@@ -153,9 +131,8 @@ const probeToneDefaults = [
   '#FACC15',
   '#F43F5E',
 ] as const
-const hexColor = /^#[0-9a-f]{6}$/i
 
-export function getProbeToneColor(metric: 'latency' | 'loss', value: number | null, settings?: Record<string, unknown> | null): string | undefined {
+export function getProbeToneColor(metric: 'latency' | 'loss', value: number | null): string | undefined {
   if (value === null)
     return undefined
   const limits = metric === 'latency'
@@ -165,10 +142,7 @@ export function getProbeToneColor(metric: 'latency' | 'loss', value: number | nu
   const tone = index < 0
     ? 4
     : index
-  const configured = settings?.[probeToneKeys[tone]!]
-  return typeof configured === 'string' && hexColor.test(configured)
-    ? configured.toUpperCase()
-    : probeToneDefaults[tone]!
+  return probeToneDefaults[tone]!
 }
 
 const ipv6ProbeName = /\b(?:ipv6|v6)\b/i
@@ -177,18 +151,7 @@ export function isIPv6Probe(name: string): boolean {
   return ipv6ProbeName.test(name)
 }
 
-export function selectHomeProbes(probes: NodeProbe[], nodeUuid: string, settings?: Record<string, unknown> | null, ipVersion: 'ipv4' | 'ipv6' = 'ipv4'): Array<NodeProbe | null> {
-  const configuredCount = settings?.homePingRowCount
-  const rowCount = typeof configuredCount === 'number' && Number.isFinite(configuredCount)
-    ? Math.round(Math.min(3, Math.max(1, configuredCount)))
-    : 3
-  const configuredMap = settings?.homePingTasksByNode
-  const taskIds = configuredMap && typeof configuredMap === 'object' && !Array.isArray(configuredMap) && Object.hasOwn(configuredMap, nodeUuid)
-    ? (configuredMap as Record<string, unknown>)[nodeUuid]
-    : undefined
-  const selected = Array.isArray(taskIds)
-    ? Array.from(new Set(taskIds.filter(id => typeof id === 'string' || (typeof id === 'number' && Number.isInteger(id) && id >= 0)).map(String)), id => probes.find(task => task.id === id) ?? null)
-    : probes
-  const matching = selected.filter(task => !task || isIPv6Probe(task.name) === (ipVersion === 'ipv6'))
-  return Array.from({ length: rowCount }, (_, index) => matching[index] ?? null)
+export function selectHomeProbes(probes: NodeProbe[], ipVersion: 'ipv4' | 'ipv6' = 'ipv4'): Array<NodeProbe | null> {
+  const matching = probes.filter(task => isIPv6Probe(task.name) === (ipVersion === 'ipv6'))
+  return Array.from({ length: 3 }, (_, index) => matching[index] ?? null)
 }

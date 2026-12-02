@@ -1,5 +1,5 @@
 use crate::{
-    control::{NodeOptions, ProbeDefinition, probe_percentile},
+    control::{NodeOptions, ProbeDefinition},
     storage::{DashboardView, HistoryView, Storage, StorageError, unix_time_ms},
 };
 
@@ -1132,15 +1132,6 @@ fn probe_history_statistics_cover_samples_outside_chart_limit() {
 }
 
 #[test]
-fn probe_percentile_interpolates_and_preserves_empty_sample_state() {
-    assert_eq!(probe_percentile(&[], 50), None);
-    assert_eq!(probe_percentile(&[10.0], 99), Some(10.0));
-    assert_eq!(probe_percentile(&[10.0, 20.0, 30.0, 40.0], 50), Some(25.0));
-    assert_eq!(probe_percentile(&[10.0, 20.0, 30.0, 40.0], 95), Some(38.5));
-    assert!((probe_percentile(&[10.0, 20.0, 30.0, 40.0], 99).unwrap() - 39.7).abs() < 1e-9);
-}
-
-#[test]
 fn dashboard_probe_preview_is_bounded_assigned_and_private() {
     let (_dir, storage, node) = fixture();
     let now = unix_time_ms().unwrap();
@@ -1289,9 +1280,6 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     let admin = admin_state(&storage);
     assert_eq!(admin["probes"][0]["id"], first.id);
     assert_eq!(admin["probes"][1]["id"], second.id);
-    let public = storage.public_ping_tasks().unwrap();
-    assert_eq!(public[0]["id"], first.id);
-    assert_eq!(public[1]["id"], second.id);
 
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
@@ -1313,9 +1301,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     storage.save_probe(&mut second).unwrap();
     let admin = admin_state(&storage);
     assert_eq!(admin["probes"][0]["id"], second.id);
-    let public = storage.public_ping_tasks().unwrap();
-    assert_eq!(public[0]["id"], second.id);
-    assert_eq!(public[0]["weight"], -1);
+    assert_eq!(admin["probes"][0]["weight"], -1);
     let db = storage.connection().unwrap();
     let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
     let preview = single_node_probes(
@@ -1400,59 +1386,6 @@ fn dashboard_probe_preview_honors_history_task_selection_and_row_limit() {
 }
 
 #[test]
-fn dashboard_probe_theme_limits_match_retention_and_eight_rows() {
-    let node = uuid::Uuid::new_v4().to_string();
-    assert_eq!(crate::control::DashboardProbeConfig::default().row_count, 6);
-    assert_eq!(
-        crate::control::DashboardProbeConfig::from_theme(&serde_json::json!({}), 7).row_count,
-        6
-    );
-    let settings = serde_json::json!({
-        "homePingHistoryHours": 168,
-        "homePingRowCount": 99,
-        "homePingTasksByNode": { (node.clone()): ["task-8", "task-8", "task-1"] }
-    });
-    let config = crate::control::DashboardProbeConfig::from_theme(&settings, 1);
-    assert_eq!(config.hours, 24);
-    assert_eq!(config.row_count, 8);
-    assert_eq!(
-        config.tasks_by_node[&node],
-        vec!["task-8".to_owned(), "task-1".to_owned()]
-    );
-}
-
-#[test]
-fn migration_from_released_schema_creates_backup_and_privacy_default() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("senlun.db");
-    // Build the complete released v2 baseline with the same historical migration.
-    let mut db = rusqlite::Connection::open(&path).unwrap();
-    crate::storage::create_schema_v2(&mut db).unwrap();
-    drop(db);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-    assert!(storage.settings().unwrap().private_site);
-    let db = storage.connection().unwrap();
-    assert_eq!(
-        db.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap(),
-        crate::storage::SCHEMA_VERSION
-    );
-    assert!(
-        directory
-            .path()
-            .read_dir()
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|f| f.file_name().to_string_lossy().contains("backup"))
-    );
-}
-
-#[test]
 fn configuration_errors_cannot_create_arbitrary_probe_commands() {
     let (_dir, storage, node) = fixture();
     assert!(serde_json::from_value::<ProbeDefinition>(json!({"name":"shell","kind":"exec","target":"sh","interval_seconds":5,"timeout_seconds":1,"enabled":true,"node_ids":[]})).is_err());
@@ -1486,16 +1419,22 @@ fn emerald_header_mode_defaults_for_existing_settings_and_rejects_unknown_modes(
     let settings: crate::control::Settings = serde_json::from_value(old_settings).unwrap();
     assert_eq!(
         serde_json::to_value(settings.earth_view_mode).unwrap(),
-        serde_json::json!("earth")
+        serde_json::json!("maps")
     );
-    for mode in ["earth", "earth-stop", "maps", "cards", "hide"] {
+    for (input, expected) in [
+        ("earth", "maps"),
+        ("earth-stop", "maps"),
+        ("maps", "maps"),
+        ("cards", "cards"),
+        ("hide", "hide"),
+    ] {
         let settings: crate::control::Settings = serde_json::from_value(serde_json::json!({
-            "earth_view_mode": mode
+            "earth_view_mode": input
         }))
         .unwrap();
         assert_eq!(
             serde_json::to_value(settings.earth_view_mode).unwrap(),
-            serde_json::json!(mode)
+            serde_json::json!(expected)
         );
     }
     assert!(
@@ -1516,7 +1455,7 @@ fn slow_reporting_extends_the_offline_window_consistently() {
             agent_interval_seconds: 300,
             ip_info_enabled: false,
             daily_exchange_rates: false,
-            earth_view_mode: crate::control::EarthViewMode::Earth,
+            earth_view_mode: crate::control::EarthViewMode::Maps,
         })
         .unwrap();
     let db = storage.connection().unwrap();

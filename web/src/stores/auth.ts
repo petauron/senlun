@@ -18,7 +18,6 @@ export interface AuthStatus {
 
 export const useAuthStore = defineStore('auth', () => {
   const status = ref<AuthStatus | null>(null)
-  const error = ref('')
   const epoch = ref(0)
   const loggedIn = computed(() => status.value?.logged_in === true)
   let transitionSequence = 0
@@ -29,7 +28,6 @@ export const useAuthStore = defineStore('auth', () => {
     status.value = value
     setCsrfToken(value.csrf_token)
     useAppStore().updateLoginState(value.logged_in)
-    error.value = ''
     return value
   }
 
@@ -49,13 +47,6 @@ export const useAuthStore = defineStore('auth', () => {
         }
       }
       return accept(value)
-    }).catch((cause) => {
-      if (startedTransition === transitionSequence && sequence === refreshSequence) {
-        error.value = cause instanceof Error
-          ? cause.message
-          : String(cause)
-      }
-      throw cause
     }).finally(() => {
       if (pending?.sequence === sequence)
         pending = null
@@ -118,7 +109,6 @@ export const useAuthStore = defineStore('auth', () => {
 
   return {
     status,
-    error,
     epoch,
     loggedIn,
     refresh,

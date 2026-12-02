@@ -1,7 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useNodesStore } from '@/stores/nodes'
-import { KomariRpc } from '../rpc'
+import { SenlunRpc } from '../rpc'
 
 beforeEach(() => {
   vi.stubGlobal('window', {
@@ -16,7 +16,7 @@ afterEach(() => {
 
 describe('emerald projections', () => {
   it('restores bucket times and preserves offline traffic through a status update', async () => {
-    const rpc = new KomariRpc()
+    const rpc = new SenlunRpc()
     const selected = { source: 'local', status: 'ready', used_bytes: 123 }
     const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({
       probe_window: { start: 100, width: 20 },
@@ -65,7 +65,7 @@ describe('emerald projections', () => {
   })
 
   it('accepts full probe objects and preserves their successful sample counts', async () => {
-    const rpc = new KomariRpc()
+    const rpc = new SenlunRpc()
     const point = {
       bucket: 0,
       time: 700,
@@ -96,24 +96,17 @@ describe('emerald projections', () => {
   })
 
   it('opts into compact scoped and bulk status reads and chart history', async () => {
-    const rpc = new KomariRpc()
+    const rpc = new SenlunRpc()
     const call = vi.spyOn(rpc.getClient(), 'call').mockResolvedValue({})
     const signal = new AbortController().signal
     await rpc.getDashboard({ uuid: 'a' }, signal)
-    await rpc.getNodes({ uuid: 'a' }, signal)
     await rpc.getNodesLatestStatus(undefined, signal)
     await rpc.getNodesLatestStatus({ uuid: 'a' }, signal)
-    await rpc.getNodeRecentStatus('a', 150, signal)
     await rpc.getLoadRecords('a', 4, 1000, signal)
     expect(call.mock.calls).toEqual([
       [
         'common:getDashboard',
         { uuid: 'a', view: 'emerald' },
-        signal,
-      ],
-      [
-        'common:getNodes',
-        { uuid: 'a' },
         signal,
       ],
       [
@@ -124,11 +117,6 @@ describe('emerald projections', () => {
       [
         'common:getNodesLatestStatus',
         { uuid: 'a', view: 'emerald' },
-        signal,
-      ],
-      [
-        'common:getNodeRecentStatus',
-        { uuid: 'a', limit: 150, view: 'chart' },
         signal,
       ],
       [

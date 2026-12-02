@@ -404,10 +404,8 @@ fn probe(task: &str, now: u64, latency: Option<f64>) -> ProbeResult {
 #[test]
 fn empty_probe_history_needs_no_tables() {
     let db = Connection::open_in_memory().unwrap();
-    let query = |chart| probe_history(&db, "unused", &[], 1, 1000, chart).unwrap();
-    assert_eq!(query(false), json!({"records":[], "summary":[]}));
     assert_eq!(
-        query(true),
+        probe_history(&db, "unused", &[], 1, 1000).unwrap(),
         json!({"tasks":[], "records":[], "summary":[], "chart":[],
             "chart_source_points":0, "chart_bucket_ms":2, "history_resolution_ms":0,
             "range_start_unix_ms":1, "range_end_unix_ms":1000})
@@ -415,7 +413,7 @@ fn empty_probe_history_needs_no_tables() {
 }
 
 #[test]
-fn mixed_probe_history_and_overview_preserve_full_records() {
+fn mixed_probe_history_preserves_full_records() {
     let (_dir, storage, node) = fixture();
     let node = node.node_id.as_str();
     let mut tasks = [task(&storage, node), task(&storage, node)];
@@ -472,25 +470,13 @@ fn mixed_probe_history_and_overview_preserve_full_records() {
                     "aggregated":resolution > 0}));
             }
         }
-        let query = |chart| probe_history(&db, node, selected, start, hot, chart).unwrap();
-        assert_eq!(query(false), json!({"records":records,"summary":summaries}));
         assert_eq!(
-            query(true),
+            probe_history(&db, node, selected, start, hot).unwrap(),
             json!({"tasks":definitions,"records":records,"summary":summaries,"chart":chart,
                 "chart_source_points":3 * selected.len(),"chart_bucket_ms":MINUTE,
                 "history_resolution_ms":MINUTE,"range_start_unix_ms":start,"range_end_unix_ms":hot})
         );
     }
-    let id = &tasks[0].id;
-    assert_eq!(
-        probe_overview(&db, Some(id), start, hot).unwrap(),
-        [
-            json!({"node_id":node,"task_id":id,"received_at_unix_ms":hot,"latency_ms":110.0,
-                "success":true,"samples":1,"failed_samples":0,"resolution_ms":0}),
-            json!({"node_id":node,"task_id":id,"received_at_unix_ms":cold,"latency_ms":10.0,
-                "success":false,"samples":2,"failed_samples":1,"resolution_ms":MINUTE}),
-        ]
-    );
 }
 
 #[test]
@@ -553,15 +539,7 @@ fn matching_history(
     hours: u32,
     now: u64,
 ) -> Value {
-    let full = storage.probe_history(node, task, hours, now).unwrap();
-    let projected = storage
-        .projected_probe_history(node, task, hours, now, false)
-        .unwrap();
-    assert_eq!(
-        projected,
-        json!({"records":full["records"],"summary":full["summary"]})
-    );
-    full
+    storage.probe_history(node, task, hours, now).unwrap()
 }
 
 #[test]
@@ -643,6 +621,18 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
     }
 }
 
+fn expected_percentile(sorted: &[f64], percentile: usize) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (sorted.len() - 1).checked_mul(percentile)?;
+    let lower = rank / 100;
+    let remainder = rank % 100;
+    let upper = lower + usize::from(remainder != 0);
+    let weight = f64::from(u32::try_from(remainder).ok()?) / 100.0;
+    Some(sorted[lower] + (sorted[upper] - sorted[lower]) * weight)
+}
+
 #[test]
 fn distinct_latencies_and_reverse_source_times_keep_exact_percentiles_and_failures() {
     let (_dir, storage, node) = fixture();
@@ -691,9 +681,7 @@ fn distinct_latencies_and_reverse_source_times_keep_exact_percentiles_and_failur
         ("p99_latency_ms", 99),
     ] {
         assert!(
-            (summary[name].as_f64().unwrap()
-                - crate::control::probe_percentile(&values, p).unwrap())
-            .abs()
+            (summary[name].as_f64().unwrap() - expected_percentile(&values, p).unwrap()).abs()
                 < 1e-10
         );
     }
@@ -784,38 +772,6 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
     );
 }
 
-#[test]
-fn forward_migration_preserves_counts_peaks_and_ledger_and_keeps_paired_backup() {
-    let (dir, path, db) = crate::storage::metrics::tests::version_six_store();
-    drop(db);
-    let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-    assert_eq!(total(&storage), 1);
-    let db = storage.connection().unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA main.user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        crate::storage::SCHEMA_VERSION
-    );
-    assert_eq!(
-        db.query_row("PRAGMA metrics.user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        5
-    );
-    let ledger: (i64, i64) = db
-        .query_row("SELECT used_up,used_down FROM traffic_periods", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(ledger, (80, 70));
-    assert!(
-        std::fs::read_dir(dir.path()).unwrap().any(|p| p
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains("backup"))
-    );
-}
-
 fn populate_tier_samples(db: &Connection, node: &str, task: &str, at: [u64; 3]) {
     for (time, cpu) in at.into_iter().zip([10, 30, 50]) {
         add_snapshot(db, node, time, cpu);
@@ -881,27 +837,12 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
         assert_eq!(load.coverage.source_resolution_ms, Some(resolution));
         assert_eq!(load.coverage.bucket_ms % resolution, 0);
         assert_eq!(load.records.last().unwrap()["resolution_ms"], resolution);
-        let probes = probe_history(
-            &db,
-            node,
-            std::slice::from_ref(&task),
-            base,
-            base + DAY - 1,
-            true,
-        )
-        .unwrap();
+        let probes =
+            probe_history(&db, node, std::slice::from_ref(&task), base, base + DAY - 1).unwrap();
         assert_eq!(probes["summary"][0]["samples"], 3);
         assert_eq!(probes["summary"][0]["p50_latency_ms"], 30.0);
         assert_eq!(probes["history_resolution_ms"], resolution);
         assert_eq!(probes["chart_bucket_ms"], resolution);
-        let overview = probe_overview(&db, Some(&task.id), base, base + DAY - 1).unwrap();
-        assert_eq!(
-            overview
-                .iter()
-                .map(|p| p["samples"].as_u64().unwrap())
-                .sum::<u64>(),
-            3
-        );
         let dashboard =
             dashboard_probe_windows(&db, &[(node, &task.id)], base, base + DAY, DAY / 10).unwrap();
         assert_eq!(dashboard[0].total.samples, 3);
@@ -920,8 +861,7 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
         let chart = history(&db, node, start, end, 1000, HistoryView::Chart).unwrap();
         assert_eq!(chart.records[0]["time"], format_timestamp(start));
         assert_eq!(chart.coverage.actual_end_unix_ms, Some(at[2]));
-        let probes =
-            probe_history(&db, node, std::slice::from_ref(&task), start, end, true).unwrap();
+        let probes = probe_history(&db, node, std::slice::from_ref(&task), start, end).unwrap();
         assert_eq!(probes["chart"][0]["received_at_unix_ms"], start);
         assert_eq!(probes["records"][0]["received_at_unix_ms"], at[2]);
         assert_eq!(
@@ -933,39 +873,6 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
     }
     assert_eq!(storage.prune_expired(base + 31 * DAY - 1, 30).unwrap(), 0);
     assert_eq!(storage.prune_expired(base + 31 * DAY, 30).unwrap(), 2);
-}
-
-#[test]
-fn tier_upgrade_keeps_existing_minutes_readable_before_compaction() {
-    let (dir, storage, enrolled) = fixture();
-    let node = &enrolled.node_id;
-    let base = minute();
-    {
-        let db = storage.connection().unwrap();
-        add_snapshot(&db, node, base + 1000, 20);
-        flush(&db, base + MINUTE, false).unwrap();
-        db.execute_batch(
-            "DROP TABLE metrics.snapshot_rollups;
-             DROP TABLE metrics.probe_rollups;
-             PRAGMA main.user_version=11;
-             PRAGMA metrics.user_version=2;",
-        )
-        .unwrap();
-    }
-    drop(storage);
-    let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
-    let db = storage.connection().unwrap();
-    let load = history(&db, node, base, base + MINUTE, 10, HistoryView::Full).unwrap();
-    assert_eq!(load.coverage.source_points, 1);
-    assert_eq!(load.coverage.source_resolution_ms, None);
-    assert_eq!(load.records[0]["cpu"], 20.0);
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM metrics.snapshot_rollups", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        0
-    );
 }
 
 #[test]
@@ -1014,93 +921,6 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
     assert_eq!(history["summary"][0]["samples"], 33);
     assert_eq!(history["chart_source_points"], 33);
     assert_eq!(history["summary"][0]["avg_latency_ms"], 1.25);
-}
-
-#[test]
-fn invalid_legacy_data_fails_migration_without_removing_raw_history() {
-    let (_dir, path, db) = crate::storage::metrics::tests::version_six_store();
-    db.execute("UPDATE probe_results SET latency_ms=31000", [])
-        .unwrap();
-    drop(db);
-    assert!(Storage::open(&path, 64 * 1024 * 1024).is_err());
-    let db = Connection::open(path.with_file_name("senlun.metrics.db")).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM probe_results", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='probe_minutes'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn legacy_minute_above_runtime_limits_migrates_in_bounded_contributions() {
-    let (_dir, path, db) = crate::storage::metrics::tests::version_six_store();
-    let mut latencies = vec![5.5];
-    db.execute_batch("BEGIN").unwrap();
-    for i in 0..8193 {
-        let latency = f64::from(i) * 0.137;
-        latencies.push(latency);
-        db.execute("INSERT INTO probe_results(node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success)
-        VALUES('node-a','task-a',?1,1000,1000,?2,1)",params![format!("synthetic-{i}"),latency]).unwrap();
-        db.execute("INSERT INTO snapshots(node_id,sample_id,collected_at_ms,received_at_ms,uptime_seconds,
-            cpu_usage_percent,load_one,load_five,load_fifteen,memory_total_bytes,memory_used_bytes,
-            swap_total_bytes,swap_used_bytes,disk_total_bytes,disk_used_bytes,
-            network_receive_bytes_per_second,network_transmit_bytes_per_second,
-            network_total_received_bytes,network_total_transmitted_bytes,extensions)
-            SELECT node_id,?1,collected_at_ms,1000,uptime_seconds,?2,load_one,load_five,load_fifteen,
-            memory_total_bytes,memory_used_bytes,swap_total_bytes,swap_used_bytes,disk_total_bytes,
-            disk_used_bytes,network_receive_bytes_per_second,network_transmit_bytes_per_second,
-            network_total_received_bytes,network_total_transmitted_bytes,extensions FROM snapshots WHERE id=7",
-            params![format!("synthetic-{i}"),f64::from(i % 100)]).unwrap();
-    }
-    db.execute_batch("COMMIT").unwrap();
-    drop(db);
-    let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-    let db = storage.connection().unwrap();
-    for (table, maximum) in [("snapshot_minutes", 64), ("probe_minutes", 32)] {
-        let (count, largest): (i64, i64) = db
-            .query_row(
-                &format!("SELECT sum(samples),max(samples) FROM {table}"),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(count, 8194);
-        assert!(largest <= maximum);
-    }
-    let history = history(&db, "node-a", 0, 60000, 100, HistoryView::Full).unwrap();
-    assert_eq!(history.coverage.source_points, 8194);
-    assert_eq!(history.records.len(), 1);
-    assert_eq!(history.records[0]["peaks"]["cpu"], 99.0);
-    let actual = queries::quantiles(&db, "node-a", "task-a", 0, 60000, 8194, None).unwrap();
-    latencies.sort_by(f64::total_cmp);
-    for (actual, p) in actual[2..].iter().zip([50, 95, 99]) {
-        assert!(
-            (actual.unwrap() - crate::control::probe_percentile(&latencies, p).unwrap()).abs()
-                < 1e-10
-        );
-    }
-    let latest = latest_minutes(&db, r#"["node-a"]"#).unwrap();
-    assert_eq!(latest.len(), 1);
-    assert_eq!(latest[0].0.last["cpu"], 92.0);
-    drop(db);
-    drop(storage);
-    let reopened = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-    assert_eq!(total(&reopened), 8194);
 }
 
 #[test]

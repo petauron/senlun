@@ -167,31 +167,6 @@ export function formatBytesPerSecondWithConfig(bytes: number, config?: ByteDecim
 }
 
 /**
- * 格式化运行时间
- * @param seconds 秒数
- * @returns 格式化后的字符串，如 "2 天 3 小时 15 分钟"
- */
-export function formatUptime(seconds: number): string {
-  if (!seconds || seconds <= 0)
-    return '0 秒'
-
-  const parts: string[] = []
-  let remaining = seconds
-
-  for (const { value, label } of TIME_UNITS) {
-    const amount = Math.floor(remaining / value)
-    if (amount > 0) {
-      parts.push(`${amount} ${label}`)
-      remaining %= value
-    }
-  }
-
-  return parts.length > 0
-    ? parts.join(' ')
-    : '0 秒'
-}
-
-/**
  * 格式化运行时间（支持自定义精度）
  * @param seconds 秒数
  * @param format 精度格式：'day' | 'hour' | 'minute' | 'second'
@@ -241,18 +216,6 @@ export function formatUptimeWithFormat(seconds: number, format: UptimeFormat = '
   }
 
   return parts.join(' ')
-}
-
-/**
- * 计算占用百分比
- * @param used 已使用量
- * @param total 总量
- * @returns 百分比（0-100）
- */
-export function calcPercentage(used: number, total: number): number {
-  if (total === 0)
-    return 0
-  return (used / total) * 100
 }
 
 /** 状态阈值配置 */

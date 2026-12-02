@@ -9,7 +9,6 @@ import { useNodesStore } from '@/stores/nodes'
 
 const appSettings = reactive({
   isDark: false,
-  lang: 'zh-CN',
   getHomeProbeIPVersion: () => 'ipv4',
 })
 vi.mock('@/stores/app', () => ({
@@ -76,8 +75,6 @@ function selectTraffic(overrides: Partial<SelectedTraffic> = {}) {
     up_bytes: 1,
     down_bytes: 3,
     percentage: 12.5,
-    last_success_unix_ms: null,
-    reset_at: null,
     ...overrides,
   }
   update('a', { selected_traffic: selection })
@@ -170,7 +167,6 @@ describe('node card local traffic', () => {
     expect(current).toMatch(/8 B\s*\/\s*40B/)
     expect(current.match(/data-testid="traffic-progress"/g)).toHaveLength(1)
     expect(current).toMatch(/width:\s*20%/)
-    expect(current).not.toContain('aria-label="服务商记录流量"')
     expect(current).not.toMatch(/NaN|Infinity/)
 
     selectTraffic({
