@@ -906,6 +906,7 @@ mod tests {
         let mut config = crate::ServiceConfig::with_database(directory.path().join("senlun.db"));
         config.retention_days = 1;
         let state = AppState::open(&config).unwrap();
+        crate::tests::initialize_admin(&state).await;
         let mut settings = state.storage.settings().unwrap();
         settings.private_site = false;
         state.storage.save_settings(&settings).unwrap();
@@ -1622,7 +1623,13 @@ mod tests {
             );
         }
         let plan = storage
-            .peer_probe_plan(&source.agent_token, "", None, now, 60)
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Both),
+                now,
+                60,
+            )
             .unwrap();
         for target in &plan.targets {
             report_sample(&storage, &source, target.clone(), now, now, Some(4.0));

@@ -254,6 +254,8 @@ fn seed_v12_external_traffic_fixture(storage: &Storage, provider_id: &str, local
             generation TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending'
          );
+         DROP TABLE metrics.peer_probe_buckets;
+         PRAGMA metrics.user_version=3;
          PRAGMA main.user_version=12;",
     )
     .unwrap();
