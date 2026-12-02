@@ -70,15 +70,14 @@ function update(uuid: string, fields: Partial<NodeStatus>) {
 
 function selectTraffic(overrides: Partial<SelectedTraffic> = {}) {
   const selection: SelectedTraffic = {
-    source: 'provider',
-    provider_name: 'Provider A',
+    source: 'local',
     status: 'ready',
     used_bytes: 4,
     limit_bytes: 32,
-    up_bytes: null,
-    down_bytes: null,
+    up_bytes: 1,
+    down_bytes: 3,
     percentage: 12.5,
-    last_success_unix_ms: Date.now(),
+    last_success_unix_ms: null,
     reset_at: null,
     ...overrides,
   }
@@ -158,124 +157,47 @@ describe('region traffic and map options', () => {
   })
 })
 
-describe('node card provider traffic', () => {
+describe('node card local traffic', () => {
   beforeEach(() => {
     const store = useNodesStore()
-    const external = {
-      name: 'Provider A',
-      status: 'ok',
-      last_success_unix_ms: Date.now(),
-      snapshot: {
-        used_bytes: 3,
-        limit_bytes: 16,
-        up_bytes: 1,
-        down_bytes: 2,
-        fetched_at_unix_ms: Date.now(),
-        reset_at: null,
-      },
-    }
-    store.initNodes({
-      a: { ...source, external_traffic: external },
-    }, {})
+    store.initNodes({ a: source }, {})
   })
 
-  it('renders both amounts and progress bars from the current selection on each fast poll', async () => {
+  it('renders local amounts and progress bars on each fast poll', async () => {
     selectTraffic()
-    expect((await renderSource(NodeCard)).match(/4 B\s*\/\s*32B/g)).toHaveLength(2)
+    expect(await renderSource(NodeCard)).toMatch(/4 B\s*\/\s*32B/)
     selectTraffic({ used_bytes: 8, limit_bytes: 40, percentage: 20 })
     const current = await renderSource(NodeCard)
-    expect(current).toContain('服务商流量 · Provider A')
-    expect(current.match(/8 B\s*\/\s*40B/g)).toHaveLength(2)
-    expect(current.match(/data-testid="traffic-progress"/g)).toHaveLength(2)
-    expect(current.match(/width:\s*20%/g)).toHaveLength(2)
-    expect(current).not.toContain('上次值')
+    expect(current).toMatch(/8 B\s*\/\s*40B/)
+    expect(current.match(/data-testid="traffic-progress"/g)).toHaveLength(1)
+    expect(current).toMatch(/width:\s*20%/)
+    expect(current).not.toContain('aria-label="服务商记录流量"')
     expect(current).not.toMatch(/NaN|Infinity/)
-
-    for (const status of ['stale', 'sync_failed', 'authentication_required'] as const) {
-      selectTraffic({ status, used_bytes: 0, percentage: null })
-      const stale = await renderSource(NodeCard)
-      expect(stale).toContain('上次值')
-      expect(stale.match(/0 B\s*\/\s*32B/g)).toHaveLength(2)
-    }
 
     selectTraffic({
       status: 'no_data',
       used_bytes: null,
-      limit_bytes: null,
+      limit_bytes: 32,
+      up_bytes: null,
+      down_bytes: null,
       percentage: null,
     })
     const pending = await renderSource(NodeCard)
-    expect(pending).toContain('待同步')
-    expect(pending).toContain('暂无服务商流量快照')
-    expect(pending).not.toContain('计费已用')
-    for (const status of ['unconfigured', 'disabled'] as const) {
-      selectTraffic({ status })
-      expect(await renderSource(NodeCard)).not.toContain('aria-label="服务商记录流量"')
-    }
+    expect(pending).toContain('尚无本周期本地采样')
+    expect(pending).toContain('aria-label="流量额度使用率不可判定"')
+    expect(pending).not.toContain('data-testid="traffic-progress"')
   })
 
-  it.each([null, 0])('renders fresh zero usage without progress when the provider quota is %s even with client clock skew', async (limit) => {
+  it('renders unlimited local traffic without a progress bar', async () => {
     selectTraffic({
-      status: 'quota_missing',
-      used_bytes: 0,
-      limit_bytes: limit,
-      percentage: null,
-      last_success_unix_ms: Date.now() - 91 * 60_000,
-    })
-    const html = await renderSource(NodeCard)
-    expect(html.match(/0 B\s*\/\s*额度未知/g)).toHaveLength(2)
-    expect(html).toContain('aria-label="流量额度使用率不可判定"')
-    expect(html).not.toContain('data-testid="traffic-progress"')
-    expect(html).not.toContain('上次值')
-    expect(html).not.toContain('待同步')
-  })
-
-  it('uses a generic label when provider_name is omitted and hides old provider data once absent', async () => {
-    selectTraffic({ provider_name: 'Provider A' })
-    expect(await renderSource(NodeCard)).toContain('服务商流量 · Provider A')
-    selectTraffic({ provider_name: 'Provider B', used_bytes: 8, percentage: 25 })
-    const switched = await renderSource(NodeCard)
-    expect(switched).toContain('服务商流量 · Provider B')
-    expect(switched).not.toContain('Provider A')
-    expect(switched.match(/8 B\s*\/\s*32B/g)).toHaveLength(2)
-
-    selectTraffic({
-      provider_name: undefined,
-      status: 'sync_failed',
-      used_bytes: 8,
-      percentage: null,
-    })
-    const degraded = await renderSource(NodeCard)
-    expect(degraded).toContain('服务商流量 · 服务商')
-    expect(degraded).not.toContain('Provider A')
-    expect(degraded).not.toContain('Provider B')
-
-    useNodesStore().clearNodeStatus('a')
-    const absent = await renderSource(NodeCard)
-    expect(absent).not.toContain('aria-label="服务商记录流量"')
-    expect(absent).not.toContain('Provider A')
-    expect(absent).not.toContain('3 B / 16B')
-  })
-
-  it('shows the current selection even before provider metadata arrives', async () => {
-    useNodesStore().initNodes({ a: source }, {})
-    selectTraffic({
-      provider_name: undefined,
       status: 'unlimited',
-      limit_bytes: null,
+      limit_bytes: 0,
       percentage: null,
     })
     const html = await renderSource(NodeCard)
-    expect(html).toContain('服务商流量 · 服务商')
-    expect(html.match(/4 B\s*\/\s*∞/g)).toHaveLength(2)
-    expect(html).not.toContain('上次值')
-  })
-
-  it('retains the independent provider record when the selected source is local', async () => {
-    selectTraffic({ source: 'local', used_bytes: 7 })
-    const html = await renderSource(NodeCard)
-    expect(html).toMatch(/7 B\s*\/\s*32B/)
-    expect(html).toMatch(/3 B\s*\/\s*16B/)
+    expect(html).toMatch(/4 B\s*\/\s*∞/)
+    expect(html).toContain('本地未设额度')
+    expect(html).not.toContain('data-testid="traffic-progress"')
   })
 })
 

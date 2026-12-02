@@ -113,37 +113,23 @@ describe('dashboard polling', () => {
     expect(mocks.getNodesLatestStatus).not.toHaveBeenCalled()
   })
 
-  it.each(['local', 'provider'])('updates live %s traffic and offline state while external usage waits for the dashboard', async (source) => {
+  it('updates live local traffic and offline state on fast status polls', async () => {
     const client = {
       uuid: 'a',
-      external_traffic: {
-        snapshot: { used_bytes: 4 },
-      },
     }
     const initial = {
       online: true,
       cpu: 12,
-      selected_traffic: { source, used_bytes: 4 },
+      selected_traffic: { source: 'local', used_bytes: 4 },
     }
     const latest = {
       online: false,
       cpu: 0,
-      selected_traffic: { source, used_bytes: 8 },
+      selected_traffic: { source: 'local', used_bytes: 8 },
     }
-    mocks.getDashboard.mockResolvedValueOnce({
+    mocks.getDashboard.mockResolvedValue({
       clients: { a: client },
       statuses: { a: initial },
-    })
-    mocks.getDashboard.mockResolvedValue({
-      clients: {
-        a: {
-          ...client,
-          external_traffic: {
-            snapshot: { used_bytes: 10 },
-          },
-        },
-      },
-      statuses: { a: latest },
     })
     mocks.getNodesLatestStatus.mockResolvedValue({ a: latest })
     const store = useNodesStore()
@@ -154,8 +140,6 @@ describe('dashboard polling', () => {
       ...client,
       ...latest,
     })
-    await vi.advanceTimersByTimeAsync(27_000)
-    expect(store.nodesByUuid.get('a')?.external_traffic?.snapshot?.used_bytes).toBe(10)
   })
 
   it('updates capacities with fast samples and retains the last total only when absent', async () => {

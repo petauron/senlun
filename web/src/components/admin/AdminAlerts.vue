@@ -1596,7 +1596,7 @@ async function resyncDelete(entry?: PendingUncertainConfigDeleteLock<AlertConfig
       </div>
 
       <p class="text-xs leading-relaxed text-muted-foreground">
-        切换页签保留规则与渠道各自的未保存草稿；Webhook 渠道默认关闭，启用后仅发送节点名、ID 与状态摘要，不含 IP 或凭据。流量告警使用每个节点已保存的流量来源，服务商数据过期、失败或额度缺失时暂停判定，不切回本地，也不将缺数据当作恢复。
+        切换页签保留规则与渠道各自的未保存草稿；Webhook 渠道默认关闭，启用后仅发送节点名、ID 与状态摘要，不含 IP 或凭据。流量告警使用每个节点的本地周期流量统计，无数据或未设额度时暂停判定，不将缺数据当作恢复。
       </p>
 
       <section v-if="ruleEditorOpen" ref="ruleEditorSectionRef" class="space-y-4 rounded-xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xs">

@@ -2,7 +2,7 @@ import type { ManagedNode } from './admin'
 import type { NodeDangerActionKind } from './adminUncertain'
 import { emojiToRegionMap } from './regionHelper'
 
-export type NodeListFilter = 'all' | 'hidden' | 'disabled' | 'provider'
+export type NodeListFilter = 'all' | 'hidden' | 'disabled'
 
 export const NODE_REGION_FILTER_ALL = 'all' as const
 export const NODE_REGION_FILTER_UNASSIGNED = 'unassigned' as const
@@ -44,7 +44,6 @@ export const NODE_LIST_FILTER_OPTIONS: NodeListFilterOption[] = [
   { value: 'all', label: '全部' },
   { value: 'hidden', label: '已隐藏' },
   { value: 'disabled', label: '凭据已撤销' },
-  { value: 'provider', label: '服务商流量' },
 ]
 
 export type NodeSelectionResolution
@@ -92,7 +91,7 @@ export const NODE_DANGER_ACTIONS: Record<NodeDangerActionKind, NodeDangerActionM
     action: 'reset-traffic',
     label: '重置本周期流量',
     confirmLabel: '确认重置流量',
-    description: nodeName => `节点「${nodeName}」的本周期本地流量累计将归零，不会重置主机的网络接口计数，也不会修改服务商外部流量。`,
+    description: nodeName => `节点「${nodeName}」的本周期本地流量累计将归零，不会重置主机的网络接口计数。`,
   },
   'delete': {
     action: 'delete',
@@ -175,8 +174,6 @@ export function matchesNodeFilter(node: ManagedNode, filter: NodeListFilter): bo
     return Boolean(node.hidden)
   if (filter === 'disabled')
     return Boolean(node.disabled)
-  if (filter === 'provider')
-    return node.traffic_source === 'provider'
   return true
 }
 
