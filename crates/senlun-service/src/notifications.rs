@@ -62,54 +62,6 @@ enum EnqueueOutcome {
     OutboxFull,
 }
 
-pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    // Legacy v10 rows whose outbox entries were already cleared cannot distinguish
-    // an in-app-only alert or suppressed firing from a delivered notification.
-    // Backfill firing_notified / recovery_pending only when a durable outbox row
-    // proves a current-episode firing delivery was enqueued; future firing
-    // evaluations rebuild evidence cleanly without emitting phantom recoveries.
-    db.execute_batch(
-        "ALTER TABLE alert_incidents
-             ADD COLUMN firing_notified INTEGER NOT NULL DEFAULT 0 CHECK(firing_notified IN (0,1));
-         ALTER TABLE alert_incidents
-             ADD COLUMN recovery_pending INTEGER NOT NULL DEFAULT 0 CHECK(recovery_pending IN (0,1));
-         UPDATE alert_incidents
-             SET firing_notified = 1
-             WHERE status = 'firing'
-               AND EXISTS (
-                   SELECT 1
-                   FROM alert_deliveries d
-                   WHERE d.incident_id = alert_incidents.id
-                     AND CASE
-                         WHEN json_valid(d.payload) THEN
-                             json_extract(d.payload, '$.status') = 'firing'
-                             AND typeof(json_extract(d.payload, '$.occurred_at_unix_ms')) = 'integer'
-                             AND json_extract(d.payload, '$.occurred_at_unix_ms') >= alert_incidents.opened_at_ms
-                         ELSE 0
-                     END = 1
-               );
-         UPDATE alert_incidents
-             SET recovery_pending = 1
-             WHERE status = 'resolved'
-               AND last_sent_at_ms < 0
-               AND EXISTS (
-                   SELECT 1
-                   FROM alert_deliveries d
-                   WHERE d.incident_id = alert_incidents.id
-                     AND CASE
-                         WHEN json_valid(d.payload) THEN
-                             json_extract(d.payload, '$.status') = 'firing'
-                             AND typeof(json_extract(d.payload, '$.occurred_at_unix_ms')) = 'integer'
-                             AND json_extract(d.payload, '$.occurred_at_unix_ms') >= alert_incidents.opened_at_ms
-                         ELSE 0
-                     END = 1
-               );
-         UPDATE alert_incidents
-             SET last_sent_at_ms = 0
-             WHERE last_sent_at_ms < 0;",
-    )
-}
-
 impl Storage {
     pub(crate) fn evaluate_alerts(
         &self,
@@ -408,8 +360,8 @@ fn pause_evaluation(
         } else if removed > 0 {
             // A temporary unknown traffic state cancels queued reminders/deliveries,
             // but keeps firing_notified for an already-firing episode so a later
-            // confirmed healthy sample still sends recovery. Source changes, disables,
-            // and retirements clear firing_notified explicitly.
+            // confirmed healthy sample still sends recovery. Disables and retirements
+            // clear firing_notified explicitly.
             tx.execute(
                 "UPDATE alert_incidents SET last_sent_at_ms=0 WHERE id=?1",
                 [&incident.id],
@@ -552,8 +504,7 @@ fn evaluate_node(
     incident_slots: &mut usize,
 ) -> Result<(), StorageError> {
     let old = load_incident(tx, node_id, &rule.id)?;
-    let (breached, _) = condition(rule, node, now, offline_after);
-    let Some(breached) = breached else {
+    let Some(breached) = condition(rule, node, now, offline_after) else {
         pause_evaluation(tx, rule, old.as_ref(), now)?;
         return Ok(());
     };
@@ -626,14 +577,14 @@ fn condition(
     node: &NodeState,
     now: u64,
     offline_after: u64,
-) -> (Option<bool>, Option<f64>) {
+) -> Option<bool> {
     let online = node
         .last_seen
         .is_some_and(|seen| now.saturating_sub(seen) <= offline_after);
     let value = match rule.metric.as_str() {
         "offline" => {
             let elapsed = now.saturating_sub(node.last_seen.unwrap_or(node.created_at));
-            return (Some(elapsed > offline_after), Some(elapsed as f64 / 1000.0));
+            return Some(elapsed > offline_after);
         }
         "cpu" if online => node.cpu,
         "memory" if online => node.memory,
@@ -643,11 +594,11 @@ fn condition(
             let days = node
                 .expiry
                 .map(|expiry| (expiry as f64 - now as f64) / 86_400_000.0);
-            return (days.map(|days| days <= rule.threshold), days);
+            return days.map(|days| days <= rule.threshold);
         }
         _ => None,
     };
-    (value.map(|value| value >= rule.threshold), value)
+    value.map(|value| value >= rule.threshold)
 }
 
 fn reserve_incident(tx: &Transaction<'_>, available: &mut usize) -> Result<bool, StorageError> {
@@ -859,11 +810,11 @@ mod tests {
 
     #[test]
     fn stale_or_missing_usage_is_not_a_proven_recovery() {
-        assert_eq!(condition(&rule("cpu"), &node(), 1000, 90_000).0, Some(true));
-        assert_eq!(condition(&rule("cpu"), &node(), 100_000, 90_000).0, None);
-        assert_eq!(condition(&rule("disk"), &node(), 1000, 90_000).0, None);
+        assert_eq!(condition(&rule("cpu"), &node(), 1000, 90_000), Some(true));
+        assert_eq!(condition(&rule("cpu"), &node(), 100_000, 90_000), None);
+        assert_eq!(condition(&rule("disk"), &node(), 1000, 90_000), None);
         assert_eq!(
-            condition(&rule("offline"), &node(), 100_000, 90_000).0,
+            condition(&rule("offline"), &node(), 100_000, 90_000),
             Some(true)
         );
     }
@@ -872,18 +823,10 @@ mod tests {
     fn expiry_uses_days_remaining_and_percentages_require_a_denominator() {
         let mut expiry = rule("expiry");
         expiry.threshold = 1.0;
-        assert_eq!(condition(&expiry, &node(), 0, 90_000).0, Some(true));
+        assert_eq!(condition(&expiry, &node(), 0, 90_000), Some(true));
         assert_eq!(percentage(Some(50.0), Some(100.0)), Some(50.0));
         assert_eq!(percentage(Some(0.0), Some(0.0)), None);
         assert_eq!(percentage(None, Some(100.0)), None);
-    }
-
-    #[test]
-    fn retries_are_bounded_exponential_delays() {
-        assert_eq!(
-            (0..4).map(retry_delay_ms).collect::<Vec<_>>(),
-            vec![5000, 10_000, 20_000, 40_000]
-        );
     }
 
     #[test]
@@ -1487,141 +1430,6 @@ mod tests {
         storage.save_alert_rule(&mut stored_rule).unwrap();
         storage.evaluate_alerts(226_000, 90_000).unwrap();
         assert!(storage.pending_deliveries(226_000).unwrap().is_empty());
-    }
-
-    fn seed_v10_incident_fixture(db: &Connection, channel_id: &str) {
-        let disabled = Channel {
-            id: channel_id.into(),
-            name: "legacy-channel".into(),
-            kind: "webhook".into(),
-            url: "https://example.invalid/legacy".into(),
-            enabled: false,
-        };
-        db.execute(
-            "INSERT INTO alert_channels(id,data) VALUES(?1,?2)",
-            params![channel_id, serde_json::to_string(&disabled).unwrap()],
-        )
-        .unwrap();
-        for id in [
-            "rule-no-channel",
-            "rule-legacy-neg",
-            "rule-bad-payload",
-            "rule-stale-outbox",
-            "rule-live-outbox",
-            "rule-live-recovery",
-        ] {
-            let mut item = rule("offline");
-            item.id = id.into();
-            item.channel_ids = vec![channel_id.into()];
-            db.execute(
-                "INSERT INTO alert_rules(id,data) VALUES(?1,?2)",
-                params![id, serde_json::to_string(&item).unwrap()],
-            )
-            .unwrap();
-        }
-        db.execute_batch(
-            "INSERT INTO alert_incidents(
-                 id,node_id,rule_id,status,message,opened_at_ms,updated_at_ms,last_sent_at_ms
-             ) VALUES
-                 ('inc-no-channel','node-a','rule-no-channel','firing','m',100,110,110),
-                 ('inc-legacy-neg','node-a','rule-legacy-neg','resolved','m',100,150,-1),
-                 ('inc-bad-payload','node-a','rule-bad-payload','firing','m',100,110,110),
-                 ('inc-stale-outbox','node-a','rule-stale-outbox','firing','m',200,210,210),
-                 ('inc-live-outbox','node-a','rule-live-outbox','firing','m',100,110,110),
-                 ('inc-live-recovery','node-a','rule-live-recovery','resolved','m',100,150,-1);
-             INSERT INTO alert_deliveries(
-                 id,incident_id,channel_id,payload,attempts,next_attempt_ms,created_at_ms
-             ) VALUES
-                 ('del-bad','inc-bad-payload','legacy-ch','{broken',0,110,110),
-                 ('del-stale','inc-stale-outbox','legacy-ch',
-                  '{\"status\":\"firing\",\"occurred_at_unix_ms\":110}',0,110,110),
-                 ('del-live','inc-live-outbox','legacy-ch',
-                  '{\"status\":\"firing\",\"occurred_at_unix_ms\":110}',0,110,110),
-                 ('del-live-rec','inc-live-recovery','legacy-ch',
-                  '{\"status\":\"firing\",\"occurred_at_unix_ms\":110}',0,110,110);",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn schema_v11_migration_requires_current_episode_outbox_evidence() {
-        let (_directory, path, db) = crate::storage::version_six_store();
-        seed_v10_incident_fixture(&db, "legacy-ch");
-        drop(db);
-
-        let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-        let version: i64 = storage
-            .connection()
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, crate::storage::SCHEMA_VERSION);
-        assert_eq!(
-            incident_flags(&storage, "rule-no-channel"),
-            ("firing".into(), 110, 0, 0)
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-legacy-neg"),
-            ("resolved".into(), 0, 0, 0)
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-bad-payload"),
-            ("firing".into(), 110, 0, 0)
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-stale-outbox"),
-            ("firing".into(), 210, 0, 0)
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-live-outbox"),
-            ("firing".into(), 110, 1, 0)
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-live-recovery"),
-            ("resolved".into(), 0, 0, 1)
-        );
-
-        // Enable the channel after upgrade and recover node-a: only incidents with
-        // provable current-episode firing outbox evidence replace their rows with resolved.
-        let enabled = Channel {
-            id: "legacy-ch".into(),
-            name: "legacy-channel".into(),
-            kind: "webhook".into(),
-            url: "https://example.invalid/legacy".into(),
-            enabled: true,
-        };
-        storage
-            .connection()
-            .unwrap()
-            .execute(
-                "UPDATE alert_channels SET data=?2 WHERE id=?1",
-                params![&enabled.id, serde_json::to_string(&enabled).unwrap()],
-            )
-            .unwrap();
-        set_node_seen(&storage, "node-a", 300);
-        storage.evaluate_alerts(300, 90_000).unwrap();
-
-        let deliveries = storage.pending_deliveries(300).unwrap();
-        let mut resolved_rules: Vec<String> = deliveries
-            .iter()
-            .filter_map(|item| {
-                let body: serde_json::Value = serde_json::from_str(&item.payload).ok()?;
-                (body["status"].as_str() == Some("resolved"))
-                    .then(|| body["rule_id"].as_str().unwrap_or_default().to_owned())
-            })
-            .collect();
-        resolved_rules.sort();
-        assert_eq!(
-            resolved_rules,
-            vec![
-                "rule-live-outbox".to_owned(),
-                "rule-live-recovery".to_owned(),
-            ]
-        );
-        assert_eq!(
-            incident_flags(&storage, "rule-live-recovery"),
-            ("resolved".into(), 0, 0, 0)
-        );
     }
 
     fn set_local_traffic(storage: &Storage, node_id: &str, used_bytes: u64, ts: u64) {

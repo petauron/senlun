@@ -13,7 +13,6 @@ base64.workspace = true
 subtle.workspace = true
 totp-rs.workspace = true
 reqwest.workspace = true
-ring.workspace = true
 axum.workspace = true
 hex.workspace = true
 mime_guess.workspace = true
@@ -23,15 +22,14 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-zip.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]

@@ -30,7 +30,6 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/admin/nodes/{id}/return-routes", get(status))
         .route("/api/admin/nodes/{id}/return-routes/check", post(start))
-        .route("/api/v1/agents/return-routes/claim", post(claim))
         .route("/api/v1/agents/return-routes/result", post(finish))
 }
 #[derive(Deserialize)]
@@ -59,19 +58,6 @@ async fn start(
     Ok(Json(
         state
             .database(move |storage| storage.start_route_check(&id, input.family, now, offline))
-            .await?,
-    ))
-}
-async fn claim(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<ReturnRouteClaim>,
-) -> Result<Json<Option<ReturnRouteTask>>, ApiError> {
-    let token = crate::bearer_token(&headers)?.to_owned();
-    let now = crate::current_time()?;
-    Ok(Json(
-        state
-            .database(move |storage| storage.claim_route_check(&token, &input, now))
             .await?,
     ))
 }
@@ -305,6 +291,7 @@ impl Storage {
         Ok(())
     }
 
+    #[cfg(test)]
     fn claim_route_check(
         &self,
         token: &str,

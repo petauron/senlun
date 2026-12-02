@@ -15,30 +15,6 @@ const PROMOTIONS: [(u64, u64, u64); 3] = [
     (HOUR, DAY, 600 * HOUR),
 ];
 
-pub(in crate::storage) fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE metrics.snapshot_rollups (
-            id INTEGER PRIMARY KEY, node_id TEXT NOT NULL,
-            resolution_ms INTEGER NOT NULL CHECK(resolution_ms IN (300000,3600000,86400000)),
-            bucket_ms INTEGER NOT NULL CHECK(bucket_ms>=0 AND bucket_ms%resolution_ms=0),
-            samples INTEGER NOT NULL CHECK(samples>0), data TEXT NOT NULL CHECK(json_valid(data)),
-            UNIQUE(node_id,resolution_ms,bucket_ms)
-         );
-         CREATE INDEX metrics.snapshot_rollups_node_time ON snapshot_rollups(node_id,bucket_ms);
-         CREATE INDEX metrics.snapshot_rollups_time ON snapshot_rollups(resolution_ms,bucket_ms);
-         CREATE TABLE metrics.probe_rollups (
-            id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, task_id TEXT NOT NULL,
-            resolution_ms INTEGER NOT NULL CHECK(resolution_ms IN (300000,3600000,86400000)),
-            bucket_ms INTEGER NOT NULL CHECK(bucket_ms>=0 AND bucket_ms%resolution_ms=0),
-            samples INTEGER NOT NULL CHECK(samples>0), data TEXT NOT NULL CHECK(json_valid(data)),
-            UNIQUE(node_id,task_id,resolution_ms,bucket_ms)
-         );
-         CREATE INDEX metrics.probe_rollups_node_time ON probe_rollups(node_id,resolution_ms,bucket_ms);
-         CREATE INDEX metrics.probe_rollups_time ON probe_rollups(resolution_ms,bucket_ms);
-         PRAGMA metrics.user_version=3;",
-    )
-}
-
 const SNAPSHOT_TABLES: (&str, &str) = ("snapshot_minutes", "snapshot_rollups");
 const PROBE_TABLES: (&str, &str) = ("probe_minutes", "probe_rollups");
 

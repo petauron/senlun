@@ -20,8 +20,6 @@ use crate::ingest::IngestOutcome;
 use crate::snapshot_validation::SnapshotMetrics;
 
 mod metrics;
-#[cfg(test)]
-pub(crate) use metrics::tests::version_six_store;
 pub(crate) mod rollups;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,10 +160,10 @@ impl Storage {
         max_database_bytes: u64,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         prepare_database_path(path)?;
-        let existed_with_data = path.metadata().is_ok_and(|metadata| metadata.len() > 0);
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         metrics::configure_limit(&connection, "main", max_database_bytes)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(format!(
@@ -173,85 +171,24 @@ impl Storage {
             )
             .into());
         }
-
-        if version < SCHEMA_VERSION {
-            if existed_with_data && version < 4 {
-                let backup_path = backup_path(path)?;
-                online_backup(&connection, &backup_path)?;
-                tracing::info!(path = %backup_path.display(), "database backup created before migration");
+        if version == 0 {
+            let objects: i64 =
+                connection.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
+            if objects != 0 {
+                return Err(
+                    "refusing to initialize into a non-empty unversioned database".into(),
+                );
             }
-            if version < 3 {
-                migrate(&mut connection, version)?;
-            }
-        }
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
-        metrics::attach(&mut connection, path, max_database_bytes)?;
-        if version < SCHEMA_VERSION {
-            // Released split stores must be backed up as a matched pair. Older
-            // schemas already have their complete pre-split backup above.
-            if existed_with_data && version >= 4 {
-                let backup_path = metrics::backup(&mut connection, path)?;
-                tracing::info!(path = %backup_path.display(), "database pair backed up before schema migration");
-            }
-            if version < 7 {
-                let transaction = connection.transaction()?;
-                if version < 5 {
-                    transaction.execute(
-                        "UPDATE monitoring_settings SET data=json_set(data,'$.site_name','Senulun')
-                     WHERE id=1 AND json_extract(data,'$.site_name')='Pulse'",
-                        [],
-                    )?;
-                }
-                if version < 6 {
-                    transaction.execute_batch(
-                        "CREATE TABLE external_traffic_sources (
-                        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
-                        config TEXT NOT NULL,
-                        credential BLOB NOT NULL,
-                        snapshot TEXT,
-                        last_attempt_ms INTEGER NOT NULL DEFAULT 0,
-                        last_success_ms INTEGER NOT NULL DEFAULT 0,
-                        generation TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'pending'
-                    );",
-                    )?;
-                }
-                transaction.pragma_update(None, "user_version", 6)?;
-                transaction.commit()?;
-                rollups::migrate(&mut connection)?;
-            }
-            metrics::migration_journals(&connection)?;
-            let transaction =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current: i64 =
-                transaction.query_row("PRAGMA main.user_version", [], |row| row.get(0))?;
-            if current != version.max(7) {
-                return Err("database changed during tiered history migration".into());
-            }
-            if version < 8 {
-                crate::return_routes::migrate(&transaction)?;
-            }
-            if version < 9 {
-                crate::ip_info::migrate(&transaction)?;
-            }
-            if version < 10 {
-                crate::ip_unlock::migrate(&transaction)?;
-            }
-            if version < 11 {
-                crate::notifications::migrate(&transaction)?;
-            }
-            if version < 12 {
-                rollups::tiers::migrate(&transaction)?;
-            }
-            if version < 13 {
-                migrate_v12_to_v13(&transaction)?;
-            }
-            if version < 15 {
-                migrate_to_v15(&transaction)?;
-            }
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction.commit()?;
+            metrics::attach_fresh(&connection, path, max_database_bytes)?;
+            initialize_fresh_schema(&mut connection)?;
             metrics::configure_runtime(&connection)?;
+        } else if version == SCHEMA_VERSION {
+            metrics::attach_existing(&mut connection, path, max_database_bytes)?;
+        } else {
+            return Err(format!(
+                "unsupported legacy database schema version {version}; expected {SCHEMA_VERSION}"
+            )
+            .into());
         }
         rollups::initialize_hot(&connection)?;
         Ok(Self {
@@ -816,6 +753,7 @@ impl Storage {
         self.client_projection(offline_after_seconds, max_nodes, config, ids, Some(view))
     }
 
+    #[cfg(test)]
     pub(crate) fn emerald_clients(
         &self,
         offline_after_seconds: u64,
@@ -1311,22 +1249,9 @@ fn history_row_for_view(row: &Row<'_>, view: HistoryView) -> rusqlite::Result<Va
     Ok(value)
 }
 
-fn migrate(connection: &mut Connection, from_version: i64) -> rusqlite::Result<()> {
-    match from_version {
-        0 => create_schema_v2(connection)?,
-        1 => migrate_v1_to_v2(connection)?,
-        2 => {}
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    }
-    let transaction = connection.transaction()?;
-    crate::control::migrate(&transaction)?;
-    crate::auth::migrate(&transaction)?;
-    transaction.pragma_update(None, "user_version", 3)?;
-    transaction.commit()
-}
-
-pub(crate) fn create_schema_v2(connection: &mut Connection) -> rusqlite::Result<()> {
-    let transaction = connection.transaction()?;
+fn initialize_fresh_schema(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute_batch(
         "CREATE TABLE nodes (
             id TEXT PRIMARY KEY,
@@ -1346,7 +1271,6 @@ pub(crate) fn create_schema_v2(connection: &mut Connection) -> rusqlite::Result<
             disk_total_bytes INTEGER NOT NULL DEFAULT 0,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
-            last_seen_at_ms INTEGER,
             disabled_at_ms INTEGER
         );
         CREATE TABLE enrollment_tokens (
@@ -1357,32 +1281,6 @@ pub(crate) fn create_schema_v2(connection: &mut Connection) -> rusqlite::Result<
             consumed_at_ms INTEGER,
             node_id TEXT UNIQUE REFERENCES nodes(id) ON DELETE SET NULL
         );
-        CREATE TABLE snapshots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-            sample_id TEXT NOT NULL,
-            collected_at_ms INTEGER NOT NULL,
-            received_at_ms INTEGER NOT NULL,
-            uptime_seconds INTEGER NOT NULL,
-            cpu_usage_percent REAL NOT NULL,
-            load_one REAL NOT NULL,
-            load_five REAL NOT NULL,
-            load_fifteen REAL NOT NULL,
-            memory_total_bytes INTEGER NOT NULL,
-            memory_used_bytes INTEGER NOT NULL,
-            swap_total_bytes INTEGER NOT NULL,
-            swap_used_bytes INTEGER NOT NULL,
-            disk_total_bytes INTEGER NOT NULL,
-            disk_used_bytes INTEGER NOT NULL,
-            network_receive_bytes_per_second INTEGER NOT NULL,
-            network_transmit_bytes_per_second INTEGER NOT NULL,
-            network_total_received_bytes INTEGER NOT NULL,
-            network_total_transmitted_bytes INTEGER NOT NULL,
-            process_count INTEGER,
-            UNIQUE(node_id, sample_id)
-        );
-        CREATE INDEX snapshots_node_received ON snapshots(node_id, received_at_ms DESC);
-        CREATE INDEX snapshots_received ON snapshots(received_at_ms);
         CREATE TABLE audit_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             happened_at_ms INTEGER NOT NULL,
@@ -1390,131 +1288,31 @@ pub(crate) fn create_schema_v2(connection: &mut Connection) -> rusqlite::Result<
             subject TEXT NOT NULL
         );
         CREATE INDEX audit_events_time ON audit_events(happened_at_ms DESC);
-        PRAGMA user_version = 2;",
+        CREATE TABLE main.storage_identity (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            store_id TEXT NOT NULL
+        );",
     )?;
-    transaction.commit()
-}
-
-fn migrate_v12_to_v13(transaction: &Transaction<'_>) -> Result<(), StorageError> {
-    let now = to_i64(unix_time_ms()?)?;
+    crate::control::create_schema(&transaction)?;
+    crate::auth::migrate(&transaction)?;
+    crate::return_routes::migrate(&transaction)?;
+    crate::ip_info::migrate(&transaction)?;
+    crate::ip_unlock::migrate(&transaction)?;
+    transaction.execute_batch(metrics::SCHEMA)?;
+    let identity = Uuid::new_v4().to_string();
     transaction.execute(
-        "DELETE FROM alert_deliveries
-         WHERE incident_id IN (
-             SELECT i.id
-             FROM alert_incidents i
-             JOIN alert_rules r ON r.id = i.rule_id
-             JOIN node_options o ON o.node_id = i.node_id
-             WHERE json_extract(r.data, '$.metric') = 'traffic'
-               AND json_extract(o.data, '$.traffic_source') = 'provider'
-         )",
-        [],
+        "INSERT INTO main.storage_identity VALUES(1, ?1)",
+        [&identity],
     )?;
     transaction.execute(
-        "UPDATE alert_incidents
-         SET status='superseded',
-             message=message || ' [External traffic removed; previous evaluation ended without recovery]',
-             updated_at_ms=?1,last_sent_at_ms=0,firing_notified=0,recovery_pending=0
-         WHERE (status IN ('pending','firing') OR recovery_pending!=0)
-           AND rule_id IN (SELECT id FROM alert_rules WHERE json_extract(data,'$.metric')='traffic')
-           AND node_id IN (SELECT node_id FROM node_options WHERE json_extract(data,'$.traffic_source')='provider')",
-        [now],
+        "INSERT INTO metrics.storage_identity VALUES(1, ?1)",
+        [&identity],
     )?;
-    transaction.execute_batch(
-        "DROP TABLE IF EXISTS external_traffic_sources;
-         UPDATE node_options
-         SET data=json_remove(data,'$.traffic_source')
-         WHERE json_type(data,'$.traffic_source') IS NOT NULL;",
-    )?;
-    Ok(())
-}
-
-fn migrate_to_v15(transaction: &Transaction<'_>) -> Result<(), StorageError> {
-    transaction.execute_batch(
-        "DROP TABLE IF EXISTS metrics.peer_probe_buckets;
-         UPDATE main.node_options
-         SET data=json_remove(data,'$.peer_probe')
-         WHERE json_type(data,'$.peer_probe') IS NOT NULL;
-         UPDATE main.monitoring_settings
-         SET data=json_remove(data,'$.peer_probe_interval_seconds')
-         WHERE json_type(data,'$.peer_probe_interval_seconds') IS NOT NULL;
-         PRAGMA metrics.user_version=5;",
-    )?;
-    Ok(())
-}
-
-fn migrate_v1_to_v2(connection: &mut Connection) -> rusqlite::Result<()> {
-    let transaction = connection.transaction()?;
-    transaction.execute_batch(
-        "ALTER TABLE nodes ADD COLUMN disabled_at_ms INTEGER;
-
-         ALTER TABLE enrollment_tokens RENAME TO enrollment_tokens_v1;
-         CREATE TABLE enrollment_tokens (
-            id TEXT PRIMARY KEY,
-            token_hash TEXT NOT NULL UNIQUE,
-            created_at_ms INTEGER NOT NULL,
-            expires_at_ms INTEGER NOT NULL,
-            consumed_at_ms INTEGER,
-            node_id TEXT UNIQUE REFERENCES nodes(id) ON DELETE SET NULL
-         );
-         INSERT INTO enrollment_tokens
-            (id, token_hash, created_at_ms, expires_at_ms, consumed_at_ms, node_id)
-         SELECT 'legacy-' || substr(token_hash, 1, 24), token_hash,
-                consumed_at_ms, consumed_at_ms, consumed_at_ms, node_id
-         FROM enrollment_tokens_v1;
-         DROP TABLE enrollment_tokens_v1;
-
-         ALTER TABLE snapshots RENAME TO snapshots_v1;
-         CREATE TABLE snapshots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-            sample_id TEXT NOT NULL,
-            collected_at_ms INTEGER NOT NULL,
-            received_at_ms INTEGER NOT NULL,
-            uptime_seconds INTEGER NOT NULL,
-            cpu_usage_percent REAL NOT NULL,
-            load_one REAL NOT NULL,
-            load_five REAL NOT NULL,
-            load_fifteen REAL NOT NULL,
-            memory_total_bytes INTEGER NOT NULL,
-            memory_used_bytes INTEGER NOT NULL,
-            swap_total_bytes INTEGER NOT NULL,
-            swap_used_bytes INTEGER NOT NULL,
-            disk_total_bytes INTEGER NOT NULL,
-            disk_used_bytes INTEGER NOT NULL,
-            network_receive_bytes_per_second INTEGER NOT NULL,
-            network_transmit_bytes_per_second INTEGER NOT NULL,
-            network_total_received_bytes INTEGER NOT NULL,
-            network_total_transmitted_bytes INTEGER NOT NULL,
-            process_count INTEGER,
-            UNIQUE(node_id, sample_id)
-         );
-         INSERT INTO snapshots (
-            id, node_id, sample_id, collected_at_ms, received_at_ms, uptime_seconds,
-            cpu_usage_percent, load_one, load_five, load_fifteen,
-            memory_total_bytes, memory_used_bytes, swap_total_bytes, swap_used_bytes,
-            disk_total_bytes, disk_used_bytes, network_receive_bytes_per_second,
-            network_transmit_bytes_per_second, network_total_received_bytes,
-            network_total_transmitted_bytes, process_count
-         )
-         SELECT id, node_id, 'legacy-' || id, collected_at_ms, received_at_ms,
-                uptime_seconds, cpu_usage_percent, load_one, load_five, load_fifteen,
-                memory_total_bytes, memory_used_bytes, swap_total_bytes, swap_used_bytes,
-                disk_total_bytes, disk_used_bytes, network_receive_bytes_per_second,
-                network_transmit_bytes_per_second, network_total_received_bytes,
-                network_total_transmitted_bytes, NULLIF(process_count, 0)
-         FROM snapshots_v1;
-         DROP TABLE snapshots_v1;
-         CREATE INDEX snapshots_node_received ON snapshots(node_id, received_at_ms DESC);
-         CREATE INDEX snapshots_received ON snapshots(received_at_ms);
-
-         CREATE TABLE audit_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            happened_at_ms INTEGER NOT NULL,
-            action TEXT NOT NULL,
-            subject TEXT NOT NULL
-         );
-         CREATE INDEX audit_events_time ON audit_events(happened_at_ms DESC);
-         PRAGMA user_version = 2;",
+    transaction.pragma_update(Some("main"), "user_version", SCHEMA_VERSION)?;
+    transaction.pragma_update(
+        Some("metrics"),
+        "user_version",
+        metrics::METRICS_SCHEMA_VERSION,
     )?;
     transaction.commit()
 }
@@ -2800,90 +2598,36 @@ mod tests {
         assert!(error.contains("SENLUN_MAX_DATABASE_BYTES"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn v1_database_is_backed_up_and_migrated_forward() {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
+    fn fresh_database_initializes_current_schema_and_rejects_legacy_versions() {
         let directory = tempdir().unwrap();
         let database = directory.path().join("senlun.db");
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&database)
-            .unwrap();
-        let connection = Connection::open(&database).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE nodes (
-                    id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-                    agent_version TEXT NOT NULL, operating_system TEXT NOT NULL DEFAULT '',
-                    kernel_version TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '',
-                    cpu_name TEXT NOT NULL DEFAULT '', cpu_cores INTEGER NOT NULL DEFAULT 1,
-                    virtualization TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '',
-                    node_group TEXT NOT NULL DEFAULT '', memory_total_bytes INTEGER NOT NULL DEFAULT 0,
-                    swap_total_bytes INTEGER NOT NULL DEFAULT 0, disk_total_bytes INTEGER NOT NULL DEFAULT 0,
-                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER
-                 );
-                 CREATE TABLE enrollment_tokens (
-                    token_hash TEXT PRIMARY KEY, consumed_at_ms INTEGER NOT NULL,
-                    node_id TEXT NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE
-                 );
-                 CREATE TABLE snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                    collected_at_ms INTEGER NOT NULL, received_at_ms INTEGER NOT NULL,
-                    uptime_seconds INTEGER NOT NULL, cpu_usage_percent REAL NOT NULL,
-                    load_one REAL NOT NULL, load_five REAL NOT NULL, load_fifteen REAL NOT NULL,
-                    memory_total_bytes INTEGER NOT NULL, memory_used_bytes INTEGER NOT NULL,
-                    swap_total_bytes INTEGER NOT NULL, swap_used_bytes INTEGER NOT NULL,
-                    disk_total_bytes INTEGER NOT NULL, disk_used_bytes INTEGER NOT NULL,
-                    network_receive_bytes_per_second INTEGER NOT NULL,
-                    network_transmit_bytes_per_second INTEGER NOT NULL,
-                    network_total_received_bytes INTEGER NOT NULL,
-                    network_total_transmitted_bytes INTEGER NOT NULL,
-                    process_count INTEGER NOT NULL, UNIQUE(node_id, collected_at_ms)
-                 );
-                 INSERT INTO nodes (id, token_hash, name, agent_version, created_at_ms, updated_at_ms)
-                 VALUES ('node-1', 'hash', 'legacy', 'v1', 1, 1);
-                 INSERT INTO enrollment_tokens VALUES ('enrollment', 2, 'node-1');
-                 INSERT INTO snapshots (
-                    node_id, collected_at_ms, received_at_ms, uptime_seconds, cpu_usage_percent,
-                    load_one, load_five, load_fifteen, memory_total_bytes, memory_used_bytes,
-                    swap_total_bytes, swap_used_bytes, disk_total_bytes, disk_used_bytes,
-                    network_receive_bytes_per_second, network_transmit_bytes_per_second,
-                    network_total_received_bytes, network_total_transmitted_bytes, process_count
-                 ) VALUES ('node-1', 3, 4, 5, 6, 1, 1, 1, 10, 5, 0, 0, 10, 5, 1, 1, 1, 1, 0);
-                 PRAGMA user_version = 1;",
-            )
-            .unwrap();
-        drop(connection);
-
         let storage = Storage::open(&database, 64 * 1024 * 1024).unwrap();
-        let connection = storage.connection().unwrap();
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        let process: Option<i64> = connection
-            .query_row(
-                "SELECT json_extract(data,'$.last.process') FROM snapshot_minutes",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(process, None);
-        drop(connection);
-        let backups: Vec<_> = fs::read_dir(directory.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains("backup-"))
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(
-            backups[0].metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        let settings = storage.settings().unwrap();
+        assert_eq!(settings.site_name, "Senlun");
+        assert!(settings.private_site);
+        {
+            let connection = storage.connection().unwrap();
+            let control_version: i64 = connection
+                .query_row("PRAGMA main.user_version", [], |row| row.get(0))
+                .unwrap();
+            let metrics_version: i64 = connection
+                .query_row("PRAGMA metrics.user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(control_version, SCHEMA_VERSION);
+            assert_eq!(metrics_version, metrics::METRICS_SCHEMA_VERSION);
+        }
+        drop(storage);
+
+        let legacy_dir = tempdir().unwrap();
+        let legacy_db = legacy_dir.path().join("senlun.db");
+        let conn = Connection::open(&legacy_db).unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        drop(conn);
+        let error = Storage::open(&legacy_db, 64 * 1024 * 1024)
+            .err()
+            .expect("legacy schema should fail closed")
+            .to_string();
+        assert!(error.contains("unsupported legacy database schema version"));
     }
 }

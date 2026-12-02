@@ -1496,7 +1496,7 @@ fn hash(value: &str) -> String {
 }
 
 fn csrf_for_session(token: &str) -> String {
-    hash(&format!("pulse-session-csrf:{token}"))
+    hash(&format!("senlun-session-csrf:{token}"))
 }
 
 fn secure_equal(left: &str, right: &str) -> bool {

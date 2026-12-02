@@ -36,7 +36,6 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/admin/nodes/{id}/ip-unlock", get(status))
         .route("/api/admin/nodes/{id}/ip-unlock/check", post(start))
-        .route("/api/v1/agents/ip-unlock/claim", post(claim))
         .route("/api/v1/agents/ip-unlock/result", post(finish))
 }
 
@@ -68,20 +67,6 @@ async fn start(
     Ok(Json(
         state
             .database(move |storage| storage.start_unlock_check(&id, input.family, now, offline))
-            .await?,
-    ))
-}
-
-async fn claim(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<IpUnlockClaim>,
-) -> Result<Json<Option<IpUnlockTask>>, ApiError> {
-    let token = crate::bearer_token(&headers)?.to_owned();
-    let now = crate::current_time()?;
-    Ok(Json(
-        state
-            .database(move |storage| storage.claim_unlock_check(&token, &input, now))
             .await?,
     ))
 }
@@ -126,20 +111,18 @@ fn validate_report(report: &UnlockReport, now: u64) -> Result<IpAddr, StorageErr
         _ => false,
     };
     let required = required_services(report.family);
-    let count_valid = report.services.len() == required.len()
-        || (report.family == 6 && report.services.len() == SERVICES.len());
     if !family_valid
         || !crate::ip_info::public_ip(address)
         || report.checked_at_unix_ms == 0
         || report.checked_at_unix_ms > now.saturating_add(60_000)
         || !["normal", "china", "captcha", "unknown"].contains(&report.google.status.as_str())
         || !valid_region_opt(report.google.region.as_deref())
-        || !count_valid
+        || report.services.len() != required.len()
     {
         return Err(StorageError::InvalidInput("invalid IP unlock report"));
     }
     for entry in &report.services {
-        if !SERVICES.contains(&entry.id.as_str())
+        if !required.contains(&entry.id.as_str())
             || ![
                 "unlocked",
                 "originals_only",
@@ -167,14 +150,6 @@ fn validate_report(report: &UnlockReport, now: u64) -> Result<IpAddr, StorageErr
             ));
         }
     }
-    let tiktok_count = report
-        .services
-        .iter()
-        .filter(|entry| entry.id == "tiktok")
-        .count();
-    if report.family == 6 && tiktok_count > 1 {
-        return Err(StorageError::InvalidInput("invalid unlock service entry"));
-    }
     Ok(address)
 }
 
@@ -182,13 +157,10 @@ impl Storage {
     fn save_ip_unlock_tx(
         tx: &Transaction<'_>,
         id: &str,
-        mut report: UnlockReport,
+        report: UnlockReport,
         now: u64,
     ) -> Result<(), StorageError> {
         let address = validate_report(&report, now)?;
-        if report.family == 6 {
-            report.services.retain(|entry| entry.id != "tiktok");
-        }
         let raw: Option<String> = tx
             .query_row(
                 "SELECT o.data FROM node_options o JOIN nodes n ON n.id=o.node_id \
@@ -241,11 +213,7 @@ pub(crate) fn decorate(options: &crate::control::NodeOptions, value: &mut Value)
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| Some(ip) == report.address.parse::<IpAddr>().ok());
             let services: Vec<&UnlockServiceStatus> = if matches {
-                report
-                    .services
-                    .iter()
-                    .filter(|entry| report.family != 6 || entry.id != "tiktok")
-                    .collect()
+                report.services.iter().collect()
             } else {
                 Vec::new()
             };
@@ -409,6 +377,7 @@ impl Storage {
         Ok(())
     }
 
+    #[cfg(test)]
     fn claim_unlock_check(
         &self,
         token: &str,
@@ -554,70 +523,8 @@ impl Storage {
 mod tests {
     use super::*;
     use crate::control::NodeOptions;
-    use crate::storage::{SCHEMA_VERSION, hash_token};
+    use crate::storage::hash_token;
     use senlun_protocol::{EnrollmentRequest, GoogleUnlockStatus, PROTOCOL_VERSION};
-    use std::path::{Path, PathBuf};
-
-    fn migration_backups(directory: &Path) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.is_dir()
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("senlun.db.backup-"))
-            })
-            .collect();
-        paths.sort();
-        paths
-    }
-
-    fn schema_nine_fixture(directory: &Path) -> PathBuf {
-        let path = directory.join("senlun.db");
-        let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
-        drop(storage);
-        let db = Connection::open(&path).unwrap();
-        let metrics = directory.join("senlun.metrics.db");
-        db.execute("ATTACH DATABASE ?1 AS metrics", [metrics.to_str().unwrap()])
-            .unwrap();
-        db.execute_batch(
-            "DROP TABLE ip_unlock_checks;
-             DROP TABLE ip_unlock_collectors;
-             DROP TABLE alert_deliveries;
-             DROP TABLE alert_incidents;
-             CREATE TABLE alert_incidents (
-                 id TEXT PRIMARY KEY,
-                 node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                 rule_id TEXT NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
-                 status TEXT NOT NULL,
-                 message TEXT NOT NULL,
-                 opened_at_ms INTEGER NOT NULL,
-                 updated_at_ms INTEGER NOT NULL,
-                 last_sent_at_ms INTEGER NOT NULL DEFAULT 0,
-                 UNIQUE(node_id,rule_id)
-             );
-             CREATE INDEX alert_incidents_rule ON alert_incidents(rule_id,node_id);
-             CREATE INDEX alert_incidents_updated ON alert_incidents(updated_at_ms DESC);
-             CREATE TABLE alert_deliveries (
-                 id TEXT PRIMARY KEY,
-                 incident_id TEXT NOT NULL REFERENCES alert_incidents(id) ON DELETE CASCADE,
-                 channel_id TEXT NOT NULL REFERENCES alert_channels(id) ON DELETE CASCADE,
-                 payload TEXT NOT NULL,
-                 attempts INTEGER NOT NULL DEFAULT 0,
-                 next_attempt_ms INTEGER NOT NULL,
-                 created_at_ms INTEGER NOT NULL,
-                 UNIQUE(incident_id,channel_id)
-             );
-             DROP TABLE metrics.snapshot_rollups;
-             DROP TABLE metrics.probe_rollups;
-             PRAGMA metrics.user_version=2;
-             PRAGMA main.user_version=9;",
-        )
-        .unwrap();
-        path
-    }
 
     fn sample_report(address: &str, checked_at_unix_ms: u64) -> UnlockReport {
         let services = SERVICES
@@ -647,46 +554,6 @@ mod tests {
             },
             services,
         }
-    }
-
-    #[test]
-    fn migrates_v9_to_v10_with_backup_and_fails_closed_on_collision() {
-        let fail_dir = tempfile::tempdir().unwrap();
-        let fail_path = schema_nine_fixture(fail_dir.path());
-        let db = Connection::open(&fail_path).unwrap();
-        db.execute_batch("CREATE TABLE ip_unlock_collectors (collision INTEGER);")
-            .unwrap();
-        drop(db);
-        assert!(Storage::open(&fail_path, 64 * 1024 * 1024).is_err());
-        let db = Connection::open(&fail_path).unwrap();
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            9
-        );
-        assert_eq!(migration_backups(fail_dir.path()).len(), 1);
-
-        let ok_dir = tempfile::tempdir().unwrap();
-        let ok_path = schema_nine_fixture(ok_dir.path());
-        let storage = Storage::open(&ok_path, 64 * 1024 * 1024).unwrap();
-        let version: i64 = storage
-            .connection()
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        drop(storage);
-
-        let backups = migration_backups(ok_dir.path());
-        assert_eq!(backups.len(), 1);
-        let bytes = std::fs::read(backups[0].join("manifest.json")).unwrap();
-        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(manifest["control_schema"], 9);
-        assert_eq!(manifest["metrics_schema"], 2);
-
-        let reopened = Storage::open(&ok_path, 64 * 1024 * 1024).unwrap();
-        drop(reopened);
-        assert_eq!(migration_backups(ok_dir.path()).len(), 1);
     }
 
     fn setup_node(storage: &Storage, now: u64) -> (String, String, NodeOptions) {
@@ -800,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_reports_omit_tiktok_and_filter_legacy_tiktok_entries() {
+    fn ipv6_reports_require_five_services_without_tiktok() {
         let now = 1_800_000_000_000_u64;
         let ipv6 = "2606:4700:4700::1111";
 
@@ -809,21 +676,9 @@ mod tests {
         v6_report.services.retain(|entry| entry.id != "tiktok");
         assert!(validate_report(&v6_report, now).is_ok());
 
-        // Legacy v0.1.1 agents still submit a tiktok entry on IPv6; accept and strip on display.
-        let mut legacy_v6 = sample_report(ipv6, now);
-        legacy_v6.family = 6;
-        assert!(validate_report(&legacy_v6, now).is_ok());
-
-        let options = NodeOptions {
-            ipv6: ipv6.to_owned(),
-            ip_unlocks: vec![legacy_v6],
-            ..NodeOptions::default()
-        };
-        let mut decorated = json!({});
-        decorate(&options, &mut decorated);
-        let services = decorated["ip_unlocks"][0]["services"].as_array().unwrap();
-        assert_eq!(services.len(), 5);
-        assert!(services.iter().all(|entry| entry["id"] != "tiktok"));
+        let mut v6_with_tiktok = sample_report(ipv6, now);
+        v6_with_tiktok.family = 6;
+        assert!(validate_report(&v6_with_tiktok, now).is_err());
 
         // IPv4 still requires TikTok alongside the other five services.
         let mut v4_missing_tiktok = sample_report("1.1.1.1", now);
