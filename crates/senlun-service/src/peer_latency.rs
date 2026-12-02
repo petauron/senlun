@@ -552,6 +552,7 @@ impl Storage {
         };
         let families = reported_families(&tx, &source, source_node.legacy_families, now)?;
         let assigned = assigned_targets(&peers, &source, families);
+        let keep_history = history::has_room(&tx)?;
         let assignments = serde_json::to_string(&assigned)
             .map_err(|_| StorageError::InvalidInput("could not encode assigned peer targets"))?;
         // A configuration change can replace targets between reports. Remove
@@ -595,7 +596,7 @@ impl Storage {
                  WHERE excluded.issued_at_ms > peer_latencies.issued_at_ms",
                 params![source, sample.node_id, sample.address.to_string(), kind_name(sample.kind), status, sample.latency_ms, integer(batch.issued_at_unix_ms)],
             )?;
-            if changed > 0 {
+            if changed > 0 && keep_history {
                 history::record(
                     &tx,
                     &source,
@@ -1338,6 +1339,50 @@ mod tests {
         assert_eq!(points[1]["family"], 6);
         assert_eq!(points[1]["successes"], 1);
         assert_eq!(points[1]["latency_ms"], 12.0);
+    }
+
+    #[test]
+    fn latest_peer_result_survives_when_history_has_no_reserved_space() {
+        let (_directory, storage, source) = fixture();
+        let now = unix_time_ms().unwrap();
+        heartbeat(&storage, &source, now);
+        let target = enroll(&storage, now);
+        configure(
+            &storage,
+            &target,
+            PeerProbeKind::Tcp,
+            PeerAddressFamily::Ipv4,
+            now,
+        );
+        let plan = storage
+            .peer_probe_plan(&source.agent_token, "", None, now, 60)
+            .unwrap();
+        {
+            let db = storage.connection().unwrap();
+            db.execute_batch("VACUUM metrics").unwrap();
+            let pages: i64 = db
+                .query_row("PRAGMA metrics.page_count", [], |row| row.get(0))
+                .unwrap();
+            db.pragma_update(Some("metrics"), "max_page_count", pages)
+                .unwrap();
+            assert!(!history::has_room(&db).unwrap());
+        }
+        report_sample(
+            &storage,
+            &source,
+            plan.targets[0].clone(),
+            now,
+            now,
+            Some(9.0),
+        );
+        let latest = storage.peer_latencies(&source.node_id, now, 60).unwrap();
+        assert_eq!(latest[0].latency_ms, Some(9.0));
+        let db = storage.connection().unwrap();
+        let response = history::read(&db, &source.node_id, &target.node_id, 1, now, 0).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["points"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

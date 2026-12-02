@@ -15,6 +15,15 @@ const QUARTER_RETENTION: u64 = 26 * HOUR;
 pub(super) const MAX_HOURS: u32 = 7 * 24;
 const MAINTENANCE_BATCH: u32 = 10_000;
 
+pub(super) fn has_room(db: &Connection) -> Result<bool, StorageError> {
+    let allocated: i64 = db.query_row("PRAGMA metrics.page_count", [], |row| row.get(0))?;
+    let reusable: i64 = db.query_row("PRAGMA metrics.freelist_count", [], |row| row.get(0))?;
+    let limit: i64 = db.query_row("PRAGMA metrics.max_page_count", [], |row| row.get(0))?;
+    // Leave space for the shared metrics and traffic tables even at the smallest
+    // supported database limit. Free pages in the file can be used again.
+    Ok(allocated - reusable < limit - (limit / 10).max(1))
+}
+
 pub(crate) fn migrate(db: &Connection) -> Result<(), StorageError> {
     db.execute_batch(
         "CREATE TABLE metrics.peer_probe_buckets (
@@ -97,10 +106,34 @@ pub(crate) fn prune(
             MAINTENANCE_BATCH
         ],
     )?;
-    Ok(deleted)
+    if has_room(db)? {
+        return Ok(deleted);
+    }
+
+    // Retire the oldest peer buckets before ordinary metrics run out of space.
+    // Prefer the older tiers, and leave further cleanup to the next batch.
+    let mut remaining = MAINTENANCE_BATCH as usize;
+    for resolution in [HOUR, QUARTER, FINE] {
+        remaining -= db.execute(
+            "DELETE FROM metrics.peer_probe_buckets
+             WHERE (source_id,target_id,resolution_ms,bucket_ms,kind,family) IN (
+                 SELECT source_id,target_id,resolution_ms,bucket_ms,kind,family
+                 FROM metrics.peer_probe_buckets
+                 WHERE resolution_ms=?1 ORDER BY bucket_ms LIMIT ?2
+             )",
+            params![integer(resolution), remaining],
+        )?;
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(deleted + MAINTENANCE_BATCH as usize - remaining)
 }
 
 pub(crate) fn compact(db: &Connection, now: u64) -> Result<bool, StorageError> {
+    if !has_room(db)? {
+        return Ok(false);
+    }
     let quarter_cutoff = now.saturating_sub(FINE_RETENTION) / QUARTER * QUARTER;
     let hour_cutoff = now.saturating_sub(QUARTER_RETENTION) / HOUR * HOUR;
     let fine_moved = promote(db, FINE, QUARTER, quarter_cutoff)?;
@@ -226,6 +259,37 @@ pub(super) fn read(
 mod tests {
     use super::*;
     use senlun_protocol::PeerProbeStatus;
+
+    #[test]
+    fn space_pressure_prunes_unexpired_peer_buckets() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("ATTACH DATABASE ':memory:' AS metrics")
+            .unwrap();
+        migrate(&db).unwrap();
+        let now = 100 * HOUR;
+        record(
+            &db,
+            "a",
+            "b",
+            PeerProbeKind::Tcp,
+            PeerProbeObservation {
+                address: "192.0.2.1".parse().unwrap(),
+                status: PeerProbeStatus::Ready,
+                latency_ms: Some(10.0),
+            },
+            now,
+        )
+        .unwrap();
+        let pages: i64 = db
+            .query_row("PRAGMA metrics.page_count", [], |row| row.get(0))
+            .unwrap();
+        db.pragma_update(Some("metrics"), "max_page_count", pages)
+            .unwrap();
+
+        assert!(!has_room(&db).unwrap());
+        assert_eq!(prune(&db, now, 0).unwrap(), 1);
+        assert!(read(&db, "a", "b", 1, now, 0).unwrap().points.is_empty());
+    }
 
     #[test]
     fn compaction_is_idempotent_and_averages_successes_by_count() {
