@@ -1840,7 +1840,7 @@ mod tests {
         assert_eq!(visitor_public_ip(peer, &headers, None), None);
     }
 
-    async fn initialize_admin(state: &AppState) -> (String, String) {
+    pub(super) async fn initialize_admin(state: &AppState) -> (String, String) {
         let response = router(state.clone())
             .oneshot(
                 Request::builder()

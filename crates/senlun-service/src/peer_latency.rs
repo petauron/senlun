@@ -1,5 +1,7 @@
 //! Latest bounded, directional latency for administrator-registered node addresses.
 
+mod history;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
@@ -15,8 +17,9 @@ use axum::{
 };
 use rusqlite::{Connection, Row, params, types::Type};
 use senlun_protocol::{
-    MAX_PEER_PROBE_BATCH, MAX_PEER_PROBE_TARGETS, PEER_PROBE_SCHEMA_VERSION, PeerProbeBatch,
-    PeerProbeKind, PeerProbePlan, PeerProbeStatus, PeerProbeTarget,
+    LEGACY_PEER_PROBE_SCHEMA_VERSION, MAX_PEER_PROBE_BATCH, MAX_PEER_PROBE_TARGETS,
+    PEER_PROBE_SCHEMA_VERSION, PeerProbeBatch, PeerProbeFamilies, PeerProbeKind,
+    PeerProbeObservation, PeerProbePlan, PeerProbeStatus, PeerProbeTarget,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,6 +29,10 @@ use crate::{
     control::{authenticated_node, effective_offline_ms, integer, read_settings, unsigned},
     current_time,
     storage::{Storage, StorageError},
+};
+
+pub(crate) use history::{
+    compact as compact_history, migrate as migrate_history, prune as prune_history,
 };
 
 // A round of 99 dual-stack targets can take about 150 seconds at four
@@ -55,12 +62,20 @@ pub(crate) struct PeerProbeSettings {
 struct PeerQuery {
     #[serde(default)]
     after: String,
+    families: Option<PeerProbeFamilies>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    peer: String,
+    hours: u32,
 }
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/agents/peer-latency", get(plan).post(report))
         .route("/api/v1/nodes/{id}/peer-latency", get(details))
+        .route("/api/v1/nodes/{id}/peer-latency/history", get(peer_history))
 }
 
 async fn plan(
@@ -73,7 +88,9 @@ async fn plan(
     let offline = state.offline_after_seconds;
     Ok(Json(
         state
-            .database(move |storage| storage.peer_probe_plan(&token, &query.after, now, offline))
+            .database(move |storage| {
+                storage.peer_probe_plan(&token, &query.after, query.families, now, offline)
+            })
             .await?,
     ))
 }
@@ -105,6 +122,34 @@ async fn details(
     ))
 }
 
+async fn peer_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<history::PeerHistory>, ApiError> {
+    if Uuid::parse_str(&id).is_err() || Uuid::parse_str(&query.peer).is_err() || id == query.peer {
+        return Err(ApiError::bad_request("invalid peer history nodes"));
+    }
+    if ![1, 6, 12, 24, 72, history::MAX_HOURS].contains(&query.hours) {
+        return Err(ApiError::bad_request("invalid peer history range"));
+    }
+    let now = current_time()?;
+    let retention_cutoff = now.saturating_sub(u64::from(state.retention_days) * 86_400_000);
+    Ok(Json(
+        state
+            .database(move |storage| {
+                let db = storage.connection()?;
+                if !crate::control::visible(&db, &id)?
+                    || !crate::control::visible(&db, &query.peer)?
+                {
+                    return Err(StorageError::NotFound);
+                }
+                history::read(&db, &id, &query.peer, query.hours, now, retention_cutoff)
+            })
+            .await?,
+    ))
+}
+
 pub(crate) fn initialize(db: &Connection) -> Result<(), StorageError> {
     // Each source can cache up to MAX_PEER_PROBE_TARGETS rows. Let SQLite
     // spill beyond the page cache into a file it deletes on close.
@@ -125,7 +170,13 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), StorageError> {
          CREATE INDEX peer_cache.peer_latencies_age ON peer_latencies(issued_at_ms);
          CREATE INDEX peer_cache.peer_latencies_target ON peer_latencies(target_id);
          CREATE INDEX peer_cache.peer_latencies_ready ON peer_latencies(source_id,issued_at_ms)
-             WHERE status='ready';",
+             WHERE status='ready';
+         CREATE TABLE peer_cache.source_families (
+             source_id TEXT PRIMARY KEY,
+             ipv4 INTEGER NOT NULL,
+             ipv6 INTEGER NOT NULL,
+             observed_at_ms INTEGER NOT NULL
+         ) WITHOUT ROWID;",
     )?;
     // TEMP triggers see every write through this Storage connection (including
     // raw SQL), and their generation update rolls back with the caller.
@@ -160,28 +211,64 @@ pub(crate) fn prune(db: &Connection, now: u64) -> Result<(), StorageError> {
         "DELETE FROM peer_cache.peer_latencies WHERE issued_at_ms<?1",
         [integer(now.saturating_sub(RETENTION_MS))],
     )?;
+    db.execute(
+        "DELETE FROM peer_cache.source_families WHERE observed_at_ms<?1",
+        [integer(now.saturating_sub(RETENTION_MS))],
+    )?;
     Ok(())
+}
+
+fn reported_families(
+    db: &Connection,
+    source: &str,
+    fallback: PeerProbeFamilies,
+    now: u64,
+) -> Result<PeerProbeFamilies, StorageError> {
+    use rusqlite::OptionalExtension;
+    Ok(db.query_row(
+        "SELECT ipv4,ipv6 FROM peer_cache.source_families WHERE source_id=?1 AND observed_at_ms>=?2",
+        params![source, integer(now.saturating_sub(FRESHNESS_MS))],
+        |row| Ok(PeerProbeFamilies::from_routes(row.get(0)?, row.get(1)?)),
+    ).optional()?.unwrap_or(fallback))
 }
 
 pub(crate) struct PeerNode {
     name: String,
     online: bool,
     target: Option<PeerProbeTarget>,
+    legacy_families: PeerProbeFamilies,
 }
 
 pub(crate) type PeerDirectory = BTreeMap<String, PeerNode>;
 
-fn assigned_targets<'a>(peers: &'a PeerDirectory, source: &str) -> BTreeSet<&'a str> {
+fn assigned_targets<'a>(
+    peers: &'a PeerDirectory,
+    source: &str,
+    families: PeerProbeFamilies,
+) -> BTreeSet<&'a str> {
     // Start after the source ID and wrap around to distribute selection across
     // larger sites. Keep offline targets assigned so pages stay stable as they
     // go online and offline.
     peers
         .range::<str, _>((Excluded(source), Unbounded))
         .chain(peers.range::<str, _>((Unbounded, Excluded(source))))
-        .filter(|(_, peer)| peer.target.is_some())
+        .filter(|(_, peer)| {
+            peer.target
+                .as_ref()
+                .is_some_and(|target| target.supports_families(families))
+        })
         .take(MAX_PEER_PROBE_TARGETS)
         .map(|(id, _)| id.as_str())
         .collect()
+}
+
+fn legacy_families(ipv6: &str) -> PeerProbeFamilies {
+    // Older Agents cannot report routes. IPv4 may be provided by NAT with
+    // no registered IPv4 address, but IPv6 requires an explicit declaration.
+    let ipv6 = ipv6
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_ipv6() && crate::ip_info::public_ip(ip));
+    PeerProbeFamilies::from_routes(true, ipv6)
 }
 
 fn configured_target(
@@ -224,6 +311,7 @@ impl PeerNode {
             name,
             online,
             target,
+            legacy_families: legacy_families(options.map_or("", |o| o.ipv6.as_str())),
         }
     }
 
@@ -283,6 +371,7 @@ pub(crate) fn load_directory(
                 name,
                 online,
                 target,
+                legacy_families: legacy_families(&ipv6),
             },
         );
     }
@@ -292,6 +381,7 @@ pub(crate) fn load_directory(
 struct StaticPeerNode {
     name: String,
     target: Option<PeerProbeTarget>,
+    legacy_families: PeerProbeFamilies,
 }
 
 pub(crate) struct CachedDirectory {
@@ -332,6 +422,7 @@ impl Storage {
                             name: node.name.clone(),
                             online: false,
                             target: node.target.clone(),
+                            legacy_families: node.legacy_families,
                         },
                     )
                 })
@@ -360,6 +451,7 @@ impl Storage {
                         StaticPeerNode {
                             name: peer.name.clone(),
                             target: peer.target.clone(),
+                            legacy_families: peer.legacy_families,
                         },
                     )
                 })
@@ -372,6 +464,7 @@ impl Storage {
         &self,
         token: &str,
         after: &str,
+        families: Option<PeerProbeFamilies>,
         now: u64,
         offline: u64,
     ) -> Result<PeerProbePlan, StorageError> {
@@ -385,21 +478,48 @@ impl Storage {
         let peers = self.current_peers(&db, now, offline)?;
         let mut targets = Vec::new();
         let mut next_after = None;
-        if peers.get(&source).is_some_and(|node| node.online) {
-            let mut eligible = assigned_targets(&peers, &source)
+        if let Some(node) = peers.get(&source).filter(|node| node.online) {
+            let supports = families.unwrap_or(node.legacy_families);
+            if after.is_empty() && families.is_some() {
+                db.execute(
+                    "INSERT INTO peer_cache.source_families VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(source_id) DO UPDATE SET ipv4=excluded.ipv4,ipv6=excluded.ipv6,
+                         observed_at_ms=excluded.observed_at_ms",
+                    params![
+                        source,
+                        supports.supports(IpAddr::from([0; 4])),
+                        supports.supports(IpAddr::from([0; 16])),
+                        integer(now)
+                    ],
+                )?;
+            } else if after.is_empty() {
+                db.execute(
+                    "DELETE FROM peer_cache.source_families WHERE source_id=?1",
+                    [&source],
+                )?;
+            }
+            let mut eligible = assigned_targets(&peers, &source, supports)
                 .into_iter()
                 .filter(|id| *id > after)
                 .filter_map(|id| {
                     let peer = peers.get(id)?;
-                    peer.target.as_ref().filter(|_| peer.online)
+                    peer.target
+                        .clone()
+                        .filter(|_| peer.online)?
+                        .with_families(supports)
                 });
-            targets.extend(eligible.by_ref().take(MAX_PEER_PROBE_BATCH).cloned());
+            targets.extend(eligible.by_ref().take(MAX_PEER_PROBE_BATCH));
             if eligible.next().is_some() {
                 next_after = targets.last().map(|target| target.node_id.clone());
             }
         }
+        db.commit()?;
         Ok(PeerProbePlan {
-            schema_version: PEER_PROBE_SCHEMA_VERSION,
+            schema_version: if families.is_some() {
+                PEER_PROBE_SCHEMA_VERSION
+            } else {
+                LEGACY_PEER_PROBE_SCHEMA_VERSION
+            },
             issued_at_unix_ms: now,
             interval_seconds,
             targets,
@@ -414,8 +534,10 @@ impl Storage {
         now: u64,
         offline: u64,
     ) -> Result<(), StorageError> {
-        if batch.schema_version != PEER_PROBE_SCHEMA_VERSION
-            || batch.samples.len() > MAX_PEER_PROBE_BATCH
+        if !matches!(
+            batch.schema_version,
+            LEGACY_PEER_PROBE_SCHEMA_VERSION | PEER_PROBE_SCHEMA_VERSION
+        ) || batch.samples.len() > MAX_PEER_PROBE_BATCH
             || batch.issued_at_unix_ms > now
             || now - batch.issued_at_unix_ms > MAX_PLAN_AGE_MS
         {
@@ -425,10 +547,12 @@ impl Storage {
         let tx = db.transaction()?;
         let source = authenticated_node(&tx, token)?;
         let peers = self.current_peers(&tx, now, offline)?;
-        if !peers.get(&source).is_some_and(|node| node.online) {
+        let Some(source_node) = peers.get(&source).filter(|node| node.online) else {
             return Ok(());
-        }
-        let assigned = assigned_targets(&peers, &source);
+        };
+        let families = reported_families(&tx, &source, source_node.legacy_families, now)?;
+        let assigned = assigned_targets(&peers, &source, families);
+        let keep_history = history::has_room(&tx)?;
         let assignments = serde_json::to_string(&assigned)
             .map_err(|_| StorageError::InvalidInput("could not encode assigned peer targets"))?;
         // A configuration change can replace targets between reports. Remove
@@ -439,10 +563,12 @@ impl Storage {
             params![source, assignments],
         )?;
         for sample in batch.samples {
-            if sample
-                .latency_ms
-                .is_some_and(|value| !value.is_finite() || !(0.0..=3000.0).contains(&value))
-                || (sample.status == PeerProbeStatus::Ready) != sample.latency_ms.is_some()
+            if !valid_observation(sample.observation())
+                || sample.alternate.is_some_and(|alternate| {
+                    batch.schema_version == LEGACY_PEER_PROBE_SCHEMA_VERSION
+                        || sample.address.is_ipv4() == alternate.address.is_ipv4()
+                        || !valid_observation(alternate)
+                })
                 || sample.node_id == source
             {
                 return Err(StorageError::InvalidInput("invalid peer probe result"));
@@ -450,6 +576,7 @@ impl Storage {
             // An address/settings change, deletion or offline transition can
             // invalidate one result while other targets on its page remain valid.
             if !assigned.contains(sample.node_id.as_str())
+                || !families.supports(sample.address)
                 || !peers.get(&sample.node_id).is_some_and(|node| {
                     node.online
                         && node.accepts_address(sample.address)
@@ -461,19 +588,39 @@ impl Storage {
             {
                 continue;
             }
-            let status = match sample.status {
-                PeerProbeStatus::Ready => "ready",
-                PeerProbeStatus::Timeout => "timeout",
-                PeerProbeStatus::Unavailable => "unavailable",
-                PeerProbeStatus::Failed => "failed",
-            };
-            tx.execute(
+            let status = status_name(sample.status);
+            let changed = tx.execute(
                 "INSERT INTO peer_cache.peer_latencies VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(source_id,target_id) DO UPDATE SET address=excluded.address,
                     kind=excluded.kind,status=excluded.status,latency_ms=excluded.latency_ms,issued_at_ms=excluded.issued_at_ms
                  WHERE excluded.issued_at_ms > peer_latencies.issued_at_ms",
                 params![source, sample.node_id, sample.address.to_string(), kind_name(sample.kind), status, sample.latency_ms, integer(batch.issued_at_unix_ms)],
             )?;
+            if changed > 0 && keep_history {
+                history::record(
+                    &tx,
+                    &source,
+                    &sample.node_id,
+                    sample.kind,
+                    sample.observation(),
+                    batch.issued_at_unix_ms,
+                )?;
+                if let Some(alternate) = sample.alternate.filter(|alternate| {
+                    families.supports(alternate.address)
+                        && peers
+                            .get(&sample.node_id)
+                            .is_some_and(|node| node.accepts_address(alternate.address))
+                }) {
+                    history::record(
+                        &tx,
+                        &source,
+                        &sample.node_id,
+                        sample.kind,
+                        alternate,
+                        batch.issued_at_unix_ms,
+                    )?;
+                }
+            }
         }
         prune(&tx, now)?;
         tx.commit()?;
@@ -490,18 +637,48 @@ impl Storage {
         let db = connection.transaction()?;
         let peers = self.current_peers(&db, now, offline)?;
         let source = peers.get(id).ok_or(StorageError::NotFound)?;
-        let assigned = assigned_targets(&peers, id);
+        let families = reported_families(&db, id, source.legacy_families, now)?;
+        let assigned = assigned_targets(&peers, id, families);
         let samples = samples(&db, id)?;
         let mut result: Vec<_> = peers
             .iter()
             .filter(|(target, peer)| {
                 target.as_str() != id
-                    && (peer.target.is_none() || assigned.contains(target.as_str()))
+                    && (peer
+                        .target
+                        .as_ref()
+                        .is_none_or(|target| !target.supports_families(families))
+                        || assigned.contains(target.as_str()))
             })
-            .map(|(target, peer)| latency(target, peer, source.online, samples.get(target), now))
+            .map(|(target, peer)| {
+                latency(
+                    target,
+                    peer,
+                    families,
+                    source.online,
+                    samples.get(target),
+                    now,
+                )
+            })
             .collect();
         result.sort_by(compare_latency);
         Ok(result)
+    }
+}
+
+fn valid_observation(observation: PeerProbeObservation) -> bool {
+    observation
+        .latency_ms
+        .is_none_or(|value| value.is_finite() && (0.0..=3000.0).contains(&value))
+        && (observation.status == PeerProbeStatus::Ready) == observation.latency_ms.is_some()
+}
+
+fn status_name(status: PeerProbeStatus) -> &'static str {
+    match status {
+        PeerProbeStatus::Ready => "ready",
+        PeerProbeStatus::Timeout => "timeout",
+        PeerProbeStatus::Unavailable => "unavailable",
+        PeerProbeStatus::Failed => "failed",
     }
 }
 
@@ -557,19 +734,28 @@ pub(crate) struct PeerLatency {
 fn latency(
     id: &str,
     peer: &PeerNode,
+    families: PeerProbeFamilies,
     source_online: bool,
     sample: Option<&Sample>,
     now: u64,
 ) -> PeerLatency {
     let target = peer.target.as_ref();
+    let compatible_address = target.and_then(|target| {
+        Some(target.address)
+            .filter(|&ip| families.supports(ip))
+            .or_else(|| target.fallback_address.filter(|&ip| families.supports(ip)))
+    });
     let matching = sample.filter(|sample| {
         peer.accepts_address(sample.address)
+            && families.supports(sample.address)
             && target.is_some_and(|target| sample.kind == kind_name(target.kind))
     });
     let status = if target.is_none() {
         "unconfigured"
     } else if !source_online || !peer.online {
         "offline"
+    } else if compatible_address.is_none() {
+        "unsupported_family"
     } else if let Some(sample) = matching {
         if now.saturating_sub(sample.issued_at_ms) >= FRESHNESS_MS {
             "stale"
@@ -579,14 +765,20 @@ fn latency(
     } else {
         "pending"
     };
+    let family_address = matching
+        .map(|sample| sample.address)
+        .or(compatible_address)
+        .or_else(|| {
+            // For a skipped single-family target, show which family it requires.
+            target
+                .filter(|target| target.fallback_address.is_none())
+                .map(|target| target.address)
+        });
     PeerLatency {
         node_id: id.to_owned(),
         name: peer.name.clone(),
         kind: target.map(|target| target.kind),
-        family: target.map(|target| {
-            let address = matching.map_or(target.address, |sample| sample.address);
-            if address.is_ipv4() { 4 } else { 6 }
-        }),
+        family: family_address.map(|address| if address.is_ipv4() { 4 } else { 6 }),
         status: status.into(),
         latency_ms: matching.and_then(|sample| {
             if status == "ready" {
@@ -633,10 +825,15 @@ pub(crate) fn best_by_source<'a>(
     ])?;
     let mut previous = String::new();
     let mut assigned = BTreeSet::new();
+    let mut families = PeerProbeFamilies::Both;
     while let Some(row) = rows.next()? {
         let source: String = row.get(6)?;
         if previous != source {
-            assigned = assigned_targets(peers, &source);
+            let Some(node) = peers.get(&source) else {
+                continue;
+            };
+            families = reported_families(db, &source, node.legacy_families, now)?;
+            assigned = assigned_targets(peers, &source, families);
             previous.clone_from(&source);
         }
         let target: String = row.get(0)?;
@@ -644,7 +841,7 @@ pub(crate) fn best_by_source<'a>(
             && let Some(peer) = peers.get(&target)
         {
             let sample = read_sample(row)?;
-            let result = latency(&target, peer, true, Some(&sample), now);
+            let result = latency(&target, peer, families, true, Some(&sample), now);
             if result.latency_ms.is_some()
                 && best
                     .get(&source)
@@ -698,6 +895,76 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn history_route_keeps_the_selected_window_and_excludes_hidden_peers() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::ServiceConfig::with_database(directory.path().join("senlun.db"));
+        config.retention_days = 1;
+        let state = AppState::open(&config).unwrap();
+        crate::tests::initialize_admin(&state).await;
+        let mut settings = state.storage.settings().unwrap();
+        settings.private_site = false;
+        state.storage.save_settings(&settings).unwrap();
+        let now = unix_time_ms().unwrap();
+        let source = enroll(&state.storage, now);
+        let target = enroll(&state.storage, now);
+        let request = |hours| {
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/nodes/{}/peer-latency/history?peer={}&hours={hours}",
+                    source.node_id, target.node_id
+                ))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let router = crate::router(state.clone());
+        for (hours, width) in [
+            (1, 300_000),
+            (6, 300_000),
+            (12, 300_000),
+            (24, 900_000),
+            (72, 3_600_000),
+            (168, 3_600_000),
+        ] {
+            let response = router.clone().oneshot(request(hours)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 2_048).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["bucket_ms"], width);
+            assert_eq!(
+                value["end_unix_ms"].as_u64().unwrap() - value["start_unix_ms"].as_u64().unwrap(),
+                hours * 3_600_000,
+            );
+            assert_eq!(value["points"], serde_json::json!([]));
+        }
+        let response = router.clone().oneshot(request(4)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        configure(
+            &state.storage,
+            &target,
+            PeerProbeKind::Icmp,
+            PeerAddressFamily::Ipv4,
+            now,
+        );
+        state
+            .storage
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE node_options SET data=json_set(data,'$.hidden',json('true')) WHERE node_id=?1",
+                [&target.node_id],
+            )
+            .unwrap();
+        let response = router.oneshot(request(6)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
     fn configure(
         storage: &Storage,
         node: &EnrollmentResponse,
@@ -748,7 +1015,7 @@ mod tests {
         );
         let plan = || {
             storage
-                .peer_probe_plan(&source.agent_token, "", now, 60)
+                .peer_probe_plan(&source.agent_token, "", None, now, 60)
                 .unwrap()
         };
         let loaded = || {
@@ -801,7 +1068,7 @@ mod tests {
         let now = unix_time_ms().unwrap();
         let interval = || {
             storage
-                .peer_probe_plan(&source.agent_token, "", now, 60)
+                .peer_probe_plan(&source.agent_token, "", None, now, 60)
                 .unwrap()
                 .interval_seconds
         };
@@ -854,6 +1121,7 @@ mod tests {
                             PeerProbeStatus::Timeout
                         },
                         latency_ms: latency,
+                        alternate: None,
                     }],
                 },
                 now,
@@ -876,7 +1144,13 @@ mod tests {
             now,
         );
         let mut planned = storage
-            .peer_probe_plan(&source.agent_token, "", now, 60)
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Both),
+                now,
+                60,
+            )
             .unwrap()
             .targets
             .remove(0);
@@ -919,6 +1193,199 @@ mod tests {
     }
 
     #[test]
+    fn source_families_skip_incompatible_targets_and_promote_compatible_fallback() {
+        let (_dir, storage, source) = fixture();
+        let now = unix_time_ms().unwrap();
+        heartbeat(&storage, &source, now);
+        let dual = enroll(&storage, now);
+        let v6_only = enroll(&storage, now);
+        configure(
+            &storage,
+            &dual,
+            PeerProbeKind::Tcp,
+            PeerAddressFamily::Auto,
+            now,
+        );
+        configure(
+            &storage,
+            &v6_only,
+            PeerProbeKind::Icmp,
+            PeerAddressFamily::Ipv6,
+            now,
+        );
+
+        let legacy = storage
+            .peer_probe_plan(&source.agent_token, "", None, now, 60)
+            .unwrap();
+        assert_eq!(legacy.schema_version, LEGACY_PEER_PROBE_SCHEMA_VERSION);
+        assert_eq!(legacy.targets.len(), 1);
+        assert_eq!(legacy.targets[0].node_id, dual.node_id);
+        assert!(legacy.targets[0].address.is_ipv4());
+        assert!(legacy.targets[0].fallback_address.is_none());
+        let rows = storage.peer_latencies(&source.node_id, now, 60).unwrap();
+        let skipped = rows
+            .iter()
+            .find(|row| row.node_id == v6_only.node_id)
+            .unwrap();
+        assert_eq!(skipped.status, "unsupported_family");
+        assert_eq!(skipped.family, Some(6));
+
+        let v4 = storage
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Ipv4),
+                now,
+                60,
+            )
+            .unwrap();
+        assert_eq!(v4.schema_version, PEER_PROBE_SCHEMA_VERSION);
+        assert_eq!(v4.targets, legacy.targets);
+
+        let v6 = storage
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Ipv6),
+                now + 1,
+                60,
+            )
+            .unwrap();
+        assert_eq!(v6.schema_version, PEER_PROBE_SCHEMA_VERSION);
+        assert_eq!(v6.targets.len(), 2);
+        assert!(
+            v6.targets
+                .iter()
+                .all(|target| target.address.is_ipv6() && target.fallback_address.is_none())
+        );
+    }
+
+    #[test]
+    fn reports_keep_both_attempts_and_deduplicate_a_retry_after_reopen() {
+        let (directory, storage, source) = fixture();
+        let now = unix_time_ms().unwrap();
+        heartbeat(&storage, &source, now);
+        let target = enroll(&storage, now);
+        configure(
+            &storage,
+            &target,
+            PeerProbeKind::Icmp,
+            PeerAddressFamily::Auto,
+            now,
+        );
+        let plan = storage
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Both),
+                now,
+                60,
+            )
+            .unwrap();
+        let target_plan = &plan.targets[0];
+        let batch = || PeerProbeBatch {
+            schema_version: PEER_PROBE_SCHEMA_VERSION,
+            issued_at_unix_ms: now,
+            samples: vec![PeerProbeSample {
+                node_id: target.node_id.clone(),
+                address: target_plan.fallback_address.unwrap(),
+                kind: PeerProbeKind::Icmp,
+                status: PeerProbeStatus::Ready,
+                latency_ms: Some(12.0),
+                alternate: Some(PeerProbeObservation {
+                    address: target_plan.address,
+                    status: PeerProbeStatus::Timeout,
+                    latency_ms: None,
+                }),
+            }],
+        };
+        for _ in 0..2 {
+            storage
+                .record_peer_probes(&source.agent_token, batch(), now, 60)
+                .unwrap();
+        }
+        let latest = storage.peer_latencies(&source.node_id, now, 60).unwrap();
+        assert_eq!(latest[0].family, Some(6));
+        assert_eq!(latest[0].latency_ms, Some(12.0));
+        drop(storage);
+
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        let reopened_at = now + 3_000;
+        heartbeat(&storage, &source, reopened_at);
+        heartbeat(&storage, &target, reopened_at);
+        let reopened_plan = storage
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Both),
+                reopened_at,
+                60,
+            )
+            .unwrap();
+        assert_eq!(reopened_plan.targets, plan.targets);
+        storage
+            .record_peer_probes(&source.agent_token, batch(), reopened_at, 60)
+            .unwrap();
+        let db = storage.connection().unwrap();
+        let data = serde_json::to_value(
+            history::read(&db, &source.node_id, &target.node_id, 1, now, 0).unwrap(),
+        )
+        .unwrap();
+        let points = data["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0]["family"], 4);
+        assert_eq!(points[0]["timeouts"], 1);
+        assert!(points[0]["latency_ms"].is_null());
+        assert_eq!(points[1]["family"], 6);
+        assert_eq!(points[1]["successes"], 1);
+        assert_eq!(points[1]["latency_ms"], 12.0);
+    }
+
+    #[test]
+    fn latest_peer_result_survives_when_history_has_no_reserved_space() {
+        let (_directory, storage, source) = fixture();
+        let now = unix_time_ms().unwrap();
+        heartbeat(&storage, &source, now);
+        let target = enroll(&storage, now);
+        configure(
+            &storage,
+            &target,
+            PeerProbeKind::Tcp,
+            PeerAddressFamily::Ipv4,
+            now,
+        );
+        let plan = storage
+            .peer_probe_plan(&source.agent_token, "", None, now, 60)
+            .unwrap();
+        {
+            let db = storage.connection().unwrap();
+            db.execute_batch("VACUUM metrics").unwrap();
+            let pages: i64 = db
+                .query_row("PRAGMA metrics.page_count", [], |row| row.get(0))
+                .unwrap();
+            db.pragma_update(Some("metrics"), "max_page_count", pages)
+                .unwrap();
+            assert!(!history::has_room(&db).unwrap());
+        }
+        report_sample(
+            &storage,
+            &source,
+            plan.targets[0].clone(),
+            now,
+            now,
+            Some(9.0),
+        );
+        let latest = storage.peer_latencies(&source.node_id, now, 60).unwrap();
+        assert_eq!(latest[0].latency_ms, Some(9.0));
+        let db = storage.connection().unwrap();
+        let response = history::read(&db, &source.node_id, &target.node_id, 1, now, 0).unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["points"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
     fn caps_plans_and_results_at_99_assigned_targets() {
         const TARGETS: usize = MAX_PEER_PROBE_TARGETS + 2;
         let (_dir, storage, source) = fixture();
@@ -937,7 +1404,7 @@ mod tests {
             target_ids.insert(target.node_id);
         }
         let mut plan = storage
-            .peer_probe_plan(&source.agent_token, "", now, 60)
+            .peer_probe_plan(&source.agent_token, "", None, now, 60)
             .unwrap();
         let fastest = plan.targets[0].node_id.clone();
         let mut issued = now;
@@ -954,6 +1421,7 @@ mod tests {
                     address: target.address,
                     kind: target.kind,
                     status: PeerProbeStatus::Ready,
+                    alternate: None,
                 })
                 .collect();
             storage
@@ -971,7 +1439,7 @@ mod tests {
             let Some(cursor) = plan.next_after else { break };
             issued += 1;
             plan = storage
-                .peer_probe_plan(&source.agent_token, &cursor, issued, 60)
+                .peer_probe_plan(&source.agent_token, &cursor, None, issued, 60)
                 .unwrap();
         }
         assert_eq!(target_ids.len(), TARGETS - MAX_PEER_PROBE_TARGETS);
@@ -1068,7 +1536,7 @@ mod tests {
             now,
         );
         let to_b = storage
-            .peer_probe_plan(&a.agent_token, "", now, 60)
+            .peer_probe_plan(&a.agent_token, "", None, now, 60)
             .unwrap()
             .targets;
         assert_eq!(to_b.len(), 1);
@@ -1077,7 +1545,7 @@ mod tests {
         assert!(to_b[0].address.is_ipv6());
         assert_eq!(to_b[0].fallback_address, None);
         let to_a = storage
-            .peer_probe_plan(&b.agent_token, "", now, 60)
+            .peer_probe_plan(&b.agent_token, "", None, now, 60)
             .unwrap()
             .targets;
         assert_eq!(to_a.len(), 1);
@@ -1131,7 +1599,7 @@ mod tests {
         }
         target_ids.sort();
         let first = storage
-            .peer_probe_plan(&source.agent_token, "", now, 60)
+            .peer_probe_plan(&source.agent_token, "", None, now, 60)
             .unwrap();
         assert_eq!(
             first
@@ -1146,19 +1614,25 @@ mod tests {
         let cursor = first.next_after.as_deref().unwrap();
         assert_eq!(cursor, first.targets[MAX_PEER_PROBE_BATCH - 1].node_id);
         let second = storage
-            .peer_probe_plan(&source.agent_token, cursor, now, 60)
+            .peer_probe_plan(&source.agent_token, cursor, None, now, 60)
             .unwrap();
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].node_id, target_ids[MAX_PEER_PROBE_BATCH]);
         assert_eq!(second.next_after, None);
         let exhausted = storage
-            .peer_probe_plan(&source.agent_token, &second.targets[0].node_id, now, 60)
+            .peer_probe_plan(
+                &source.agent_token,
+                &second.targets[0].node_id,
+                None,
+                now,
+                60,
+            )
             .unwrap();
         assert_eq!(exhausted.targets, Vec::<PeerProbeTarget>::new());
         assert_eq!(exhausted.next_after, None);
         assert_eq!(
             storage
-                .peer_probe_plan(&source.agent_token, "", now, 60)
+                .peer_probe_plan(&source.agent_token, "", None, now, 60)
                 .unwrap()
                 .targets,
             first.targets
@@ -1167,13 +1641,13 @@ mod tests {
         heartbeat(&storage, &source, later);
         assert_eq!(
             storage
-                .peer_probe_plan(&source.agent_token, "", later, 60)
+                .peer_probe_plan(&source.agent_token, "", None, later, 60)
                 .unwrap()
                 .targets,
             Vec::<PeerProbeTarget>::new(),
         );
         assert!(matches!(
-            storage.peer_probe_plan("invalid", "", now, 60),
+            storage.peer_probe_plan("invalid", "", None, now, 60),
             Err(StorageError::Unauthorized)
         ));
     }
@@ -1194,7 +1668,13 @@ mod tests {
             );
         }
         let plan = storage
-            .peer_probe_plan(&source.agent_token, "", now, 60)
+            .peer_probe_plan(
+                &source.agent_token,
+                "",
+                Some(PeerProbeFamilies::Both),
+                now,
+                60,
+            )
             .unwrap();
         for target in &plan.targets {
             report_sample(&storage, &source, target.clone(), now, now, Some(4.0));

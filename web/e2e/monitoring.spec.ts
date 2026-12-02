@@ -103,9 +103,9 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await expect(page.getByText('e2e-node', { exact: true })).toBeVisible()
   await expect(page.getByText('在线', { exact: true })).toBeVisible()
   await expect(page.getByText('CPU', { exact: true }).first()).toBeVisible()
-  await expect(page.getByRole('tab', { name: '4 小时', exact: true })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '6h', exact: true })).toBeVisible()
   await expect(page.getByText('节点互测', { exact: true })).toBeVisible()
-  await expect(page.getByText(/查看最近 .* 个采样点的数据表/)).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText(/查看最近 .* 个采样点的数据表/)).toHaveCount(0)
 
   const accessibility = await new AxeBuilder({ page }).analyze()
   const seriousViolations = accessibility.violations.filter(({ impact }) =>
@@ -395,7 +395,7 @@ test('the retired network quality URL redirects to the dashboard', async ({ page
   await expect(page.getByRole('link', { name: '查看 e2e-node 节点详情' })).toBeVisible({ timeout: 20_000 })
 })
 
-test('instance history offers the full retained range with an exact custom label', async ({ page }) => {
+test('instance history uses the six shared ranges regardless of full retention', async ({ page }) => {
   await page.route('**/api/public', async (route) => {
     const response = await route.fetch()
     const payload = await response.json()
@@ -404,8 +404,90 @@ test('instance history offers the full retained range with an exact custom label
   })
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
-  await expect(page.getByRole('tab', { name: '4 小时', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: '100 天', exact: true })).toBeVisible()
+  const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
+  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
+})
+
+test('the detail history range drives resource, carrier and directional peer charts', async ({ page }) => {
+  const peer = '00000000-0000-4000-8000-000000000042'
+  await page.route('**/api/v1/nodes/*/peer-latency', route => route.fulfill({
+    json: [
+      {
+        node_id: peer,
+        name: 'Test peer',
+        family: 4,
+        kind: 'icmp',
+        status: 'ready',
+        latency_ms: 12,
+      },
+    ],
+  }))
+  await page.route('**/api/v1/nodes/*/peer-latency/history?*', (route) => {
+    const hours = Number(new URL(route.request().url()).searchParams.get('hours'))
+    const end = Date.now()
+    const width = hours === 24
+      ? 900_000
+      : 300_000
+    return route.fulfill({
+      json: {
+        start_unix_ms: end - hours * 3_600_000,
+        end_unix_ms: end,
+        bucket_ms: width,
+        points: [4, 6].map(family => ({
+          bucket_unix_ms: Math.floor(end / width) * width,
+          family,
+          kind: 'icmp',
+          latency_ms: family === 4
+            ? 12
+            : null,
+          successes: family === 4
+            ? 4
+            : 0,
+          timeouts: 0,
+          failures: 0,
+          unavailable: family === 4
+            ? 0
+            : 1,
+        })),
+      },
+    })
+  })
+  await login(page)
+  await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
+  await expect(page.getByLabel('互测对端节点')).toContainText('Test peer')
+  await expect(page.getByText('0%', { exact: true })).toBeVisible()
+  await expect(page.getByText('无有效样本', { exact: true })).toBeVisible()
+
+  const peerRequest = page.waitForRequest(req => req.url().includes('/peer-latency/history?')
+    && new URL(req.url()).searchParams.get('hours') === '6'
+    && new URL(req.url()).searchParams.get('peer') === peer)
+  const carrierRequest = page.waitForRequest((req) => {
+    const url = new URL(req.url())
+    return /\/api\/v1\/nodes\/[^/]+\/probes$/.test(url.pathname) && url.searchParams.get('hours') === '6'
+  })
+  const loadRequest = page.waitForRequest((req) => {
+    if (!req.url().endsWith('/api/rpc2'))
+      return false
+    const request = req.postDataJSON()
+    return request?.method === 'common:getRecords' && request.params?.type === 'load' && request.params?.hours === 6
+  })
+  const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
+  await ranges.getByRole('tab', { name: '6h', exact: true }).click()
+  await Promise.all([peerRequest, carrierRequest, loadRequest])
+  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按5 分钟汇总')
+
+  const dayHistory = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.pathname.endsWith('/peer-latency/history') && url.searchParams.get('hours') === '24'
+  })
+  const dayTab = ranges.getByRole('tab', { name: '1d', exact: true })
+  await dayTab.click()
+  await expect(dayTab).toHaveAttribute('data-state', 'active')
+  const response = await dayHistory
+  expect(response.ok()).toBe(true)
+  expect((await response.json()).bucket_ms).toBe(900_000)
+  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按15 分钟汇总')
+  await expect(page.getByText(/查看最近.+(条记录|个采样点的数据表)/)).toHaveCount(0)
 })
 
 test('minute history displays counted failures and exact statistics on desktop and mobile', async ({ page }) => {
@@ -476,11 +558,7 @@ test('minute history displays counted failures and exact statistics on desktop a
   const analysis = page.getByRole('region', { name: '延迟数据分析' })
   await analysis.getByText('详细统计', { exact: true }).click()
   await expect(analysis).toContainText('28 ms')
-  await page.getByText('查看最近 1 条记录', { exact: true }).click()
-  const details = page.getByRole('table', { name: '探测结果明细（按服务器接收时间倒序）' })
-  await expect(details).toContainText('分钟汇总 · 10 次，失败 2 次')
-  await expect(details).toContainText('平均延迟 12.5 ms')
-  await expect(details).not.toContainText('失败：timeout')
+  await expect(page.getByText(/查看最近 .* 条记录/)).toHaveCount(0)
   expect(errors).toEqual([])
 })
 
@@ -523,16 +601,9 @@ test('probe history honors Emerald chart defaults and retained range', async ({ 
   })
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
-  const ranges = page.getByRole('tablist', { name: '探测历史时间范围' })
-  await expect(ranges.getByRole('tab')).toHaveText([
-    '1 小时',
-    '6 小时',
-    '12 小时',
-    '1 天',
-    '3 天',
-    '7 天',
-  ])
-  await expect(ranges.getByRole('tab', { name: '3 天' })).toHaveAttribute('data-state', 'active')
+  const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
+  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
+  await expect(ranges.getByRole('tab', { name: '3d' })).toHaveAttribute('data-state', 'active')
   await page.getByText('图表选项与导出', { exact: true }).click()
   await expect(page.getByRole('group', { name: '图表布局' }).getByRole('button', { name: '分图' })).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('button', { name: '自动刷新' })).toBeVisible()
@@ -541,8 +612,8 @@ test('probe history honors Emerald chart defaults and retained range', async ({ 
 
   retentionHours = 24
   await page.reload()
-  await expect(ranges.getByRole('tab')).toHaveText(['1 小时', '6 小时', '12 小时', '1 天'])
-  await expect(ranges.getByRole('tab', { name: '1 小时' })).toHaveAttribute('data-state', 'active')
+  await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
+  await expect(ranges.getByRole('tab', { name: '1h' })).toHaveAttribute('data-state', 'active')
   await expect.poll(() => requests.length).toBe(2)
   expect(requests[1]).toContain('hours=1')
 })
@@ -826,7 +897,7 @@ test('probe auto-refresh pauses without blocking range changes or manual refresh
   await page.clock.runFor(11_000)
   expect(requests).toHaveLength(2)
 
-  await page.getByRole('tablist', { name: '探测历史时间范围' }).getByRole('tab', { name: '6 小时' }).click()
+  await page.getByRole('tablist', { name: '历史图表时间范围' }).getByRole('tab', { name: '6h' }).click()
   await expect.poll(() => requests.length).toBe(3)
   expect(requests[2]).toContain('hours=6')
   await page.getByRole('button', { name: '立即刷新' }).click()

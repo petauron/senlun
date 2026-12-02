@@ -254,6 +254,7 @@ fn validate_pair(db: &Connection) -> Result<()> {
     }
     let version: i64 = db.query_row("PRAGMA metrics.user_version", [], |r| r.get(0))?;
     let expected = match control_version {
+        14.. => 4,
         12.. => 3,
         7.. => 2,
         _ => VERSION,
@@ -312,6 +313,19 @@ pub(super) fn prune_orphans(db: &mut Connection) -> std::result::Result<usize, S
             [],
         )?;
     }
+    if version >= 4 {
+        removed += tx.execute(
+            "DELETE FROM metrics.peer_probe_buckets
+             WHERE (source_id,target_id,resolution_ms,bucket_ms,kind,family) IN (
+                 SELECT source_id,target_id,resolution_ms,bucket_ms,kind,family
+                 FROM metrics.peer_probe_buckets m
+                 WHERE NOT EXISTS(SELECT 1 FROM main.nodes WHERE id=m.source_id)
+                    OR NOT EXISTS(SELECT 1 FROM main.nodes WHERE id=m.target_id)
+                 LIMIT 10000
+             )",
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok(removed)
 }
@@ -337,6 +351,10 @@ pub(super) fn delete_node(
     for table in ["snapshots", "probe_results"] {
         tx.execute(&format!("DELETE FROM hot.{table} WHERE node_id=?1"), [node])?;
     }
+    tx.execute(
+        "DELETE FROM metrics.peer_probe_buckets WHERE source_id=?1 OR target_id=?1",
+        [node],
+    )?;
     tx.commit()?;
     Ok(())
 }

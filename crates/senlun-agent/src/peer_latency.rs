@@ -2,20 +2,21 @@
 
 use std::{
     future::Future,
-    net::{IpAddr, SocketAddr},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::Duration,
 };
 
 use reqwest::{Client, StatusCode, Url};
 use senlun_protocol::{
-    DEFAULT_PEER_PROBE_INTERVAL_SECONDS, MAX_PEER_PROBE_BATCH, MAX_PEER_PROBE_INTERVAL_SECONDS,
-    MAX_PEER_PROBE_TARGETS, MIN_PEER_PROBE_INTERVAL_SECONDS, PEER_PROBE_SCHEMA_VERSION,
-    PeerProbeBatch, PeerProbeKind, PeerProbePlan, PeerProbeSample, PeerProbeStatus,
-    PeerProbeTarget, ProbeKind, ProbeTask,
+    DEFAULT_PEER_PROBE_INTERVAL_SECONDS, LEGACY_PEER_PROBE_SCHEMA_VERSION, MAX_PEER_PROBE_BATCH,
+    MAX_PEER_PROBE_INTERVAL_SECONDS, MAX_PEER_PROBE_TARGETS, MIN_PEER_PROBE_INTERVAL_SECONDS,
+    PEER_PROBE_SCHEMA_VERSION, PeerProbeBatch, PeerProbeFamilies, PeerProbeKind,
+    PeerProbeObservation, PeerProbePlan, PeerProbeSample, PeerProbeStatus, PeerProbeTarget,
 };
 
-use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::Instant};
 
 const MAX_CONCURRENT_PEERS: usize = 4;
 const MAX_ROUND_PAGES: usize = MAX_PEER_PROBE_TARGETS.div_ceil(MAX_PEER_PROBE_BATCH);
@@ -45,14 +46,14 @@ struct RoundOutcome {
     report_failures: usize,
 }
 
-pub(crate) async fn run(client: Client, target_client: Client, service_url: Url, token: String) {
+pub(crate) async fn run(client: Client, service_url: Url, token: String) {
     let Ok(endpoint) = service_url.join("api/v1/agents/peer-latency") else {
         return;
     };
     let mut interval = Duration::from_secs(DEFAULT_PEER_PROBE_INTERVAL_SECONDS);
     loop {
         let started = Instant::now();
-        let outcome = run_round(&client, &target_client, &endpoint, &token).await;
+        let outcome = run_round(&client, &endpoint, &token).await;
         if outcome.unauthorized {
             tracing::warn!("peer latency worker stopping after HTTP 401");
             return;
@@ -70,24 +71,24 @@ pub(crate) async fn run(client: Client, target_client: Client, service_url: Url,
     }
 }
 
-async fn run_round(
-    client: &Client,
-    target_client: &Client,
-    endpoint: &Url,
-    token: &str,
-) -> RoundOutcome {
-    let target_client = target_client.clone();
+async fn run_round(client: &Client, endpoint: &Url, token: &str) -> RoundOutcome {
+    let families = source_families();
     let (report_client, report_url, report_token) =
         (client.clone(), endpoint.clone(), token.to_owned());
     run_round_with(
-        |after| fetch_plan(client, endpoint, token, after),
-        move |target| {
-            let client = target_client.clone();
-            async move {
-                measure(target, |kind, address| {
-                    measure_address(&client, kind, address)
-                })
-                .await
+        |after| fetch_plan(client, endpoint, token, after, families),
+        move |target| async move {
+            if let Some(eligible) = target.clone().with_families(families) {
+                return measure(eligible, measure_address).await;
+            }
+            // Older Services may still send an incompatible target.
+            PeerProbeSample {
+                node_id: target.node_id,
+                address: target.address,
+                kind: target.kind,
+                status: PeerProbeStatus::Unavailable,
+                latency_ms: None,
+                alternate: None,
             }
         },
         move |batch| {
@@ -102,8 +103,37 @@ async fn run_round(
     .await
 }
 
-async fn fetch_plan(client: &Client, endpoint: &Url, token: &str, after: String) -> PlanFetch {
+fn source_families() -> PeerProbeFamilies {
+    // UDP connect only selects a local source address and route. No payload
+    // is sent to these documentation addresses.
+    let has_route = |local: IpAddr, remote: IpAddr| {
+        UdpSocket::bind(SocketAddr::new(local, 0))
+            .and_then(|socket| socket.connect(SocketAddr::new(remote, 443)))
+            .is_ok()
+    };
+    PeerProbeFamilies::from_routes(
+        has_route(
+            Ipv4Addr::UNSPECIFIED.into(),
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+        ),
+        has_route(
+            Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+        ),
+    )
+}
+
+async fn fetch_plan(
+    client: &Client,
+    endpoint: &Url,
+    token: &str,
+    after: String,
+    families: PeerProbeFamilies,
+) -> PlanFetch {
     let mut plan_url = endpoint.clone();
+    plan_url
+        .query_pairs_mut()
+        .append_pair("families", families.as_query());
     if !after.is_empty() {
         plan_url.query_pairs_mut().append_pair("after", &after);
     }
@@ -186,9 +216,11 @@ where
                 break;
             }
         };
-        if plan.schema_version != PEER_PROBE_SCHEMA_VERSION
-            || !(MIN_PEER_PROBE_INTERVAL_SECONDS..=MAX_PEER_PROBE_INTERVAL_SECONDS)
-                .contains(&plan.interval_seconds)
+        if !matches!(
+            plan.schema_version,
+            LEGACY_PEER_PROBE_SCHEMA_VERSION | PEER_PROBE_SCHEMA_VERSION
+        ) || !(MIN_PEER_PROBE_INTERVAL_SECONDS..=MAX_PEER_PROBE_INTERVAL_SECONDS)
+            .contains(&plan.interval_seconds)
             || plan.targets.len() > remaining.min(MAX_PEER_PROBE_BATCH)
             || plan.next_after.as_ref().is_some_and(|cursor| {
                 cursor <= &after
@@ -216,12 +248,17 @@ where
         let mut report = report.clone();
         let slots = Arc::clone(&slots);
         pages.spawn(async move {
-            let samples = probe_queue(plan.targets, slots, probe).await;
+            let mut samples = probe_queue(plan.targets, slots, probe).await;
             if samples.is_empty() {
                 return ReportOutcome::Accepted;
             }
+            if plan.schema_version == LEGACY_PEER_PROBE_SCHEMA_VERSION {
+                for sample in &mut samples {
+                    sample.alternate = None;
+                }
+            }
             report(PeerProbeBatch {
-                schema_version: PEER_PROBE_SCHEMA_VERSION,
+                schema_version: plan.schema_version,
                 issued_at_unix_ms: plan.issued_at_unix_ms,
                 samples,
             })
@@ -285,20 +322,41 @@ async fn measure<F>(
 where
     F: Future<Output = (PeerProbeStatus, Option<f64>)>,
 {
-    let mut address = target.address;
-    let (mut status, mut latency_ms) = probe(target.kind, address).await;
-    if status != PeerProbeStatus::Ready
-        && let Some(fallback) = target.fallback_address
-    {
-        address = fallback;
-        (status, latency_ms) = probe(target.kind, address).await;
-    }
-    PeerProbeSample {
-        node_id: target.node_id,
-        address,
-        kind: target.kind,
+    let (status, latency_ms) = probe(target.kind, target.address).await;
+    let primary = PeerProbeObservation {
+        address: target.address,
         status,
         latency_ms,
+    };
+    let (result, alternate) = match target
+        .fallback_address
+        .filter(|_| status != PeerProbeStatus::Ready)
+    {
+        Some(address) => {
+            let (status, latency_ms) = probe(target.kind, address).await;
+            let fallback = PeerProbeObservation {
+                address,
+                status,
+                latency_ms,
+            };
+            if status == PeerProbeStatus::Ready
+                || (primary.status == PeerProbeStatus::Unavailable
+                    && status != PeerProbeStatus::Unavailable)
+            {
+                (fallback, Some(primary))
+            } else {
+                (primary, Some(fallback))
+            }
+        }
+        None => (primary, None),
+    };
+    PeerProbeSample {
+        node_id: target.node_id,
+        address: result.address,
+        kind: target.kind,
+        status: result.status,
+        latency_ms: result.latency_ms,
+        alternate,
     }
 }
 
@@ -328,48 +386,46 @@ fn outcome_from_latency(result: Result<f64, &'static str>) -> (PeerProbeStatus, 
     }
 }
 
-fn outcome_from_probe_result(
-    result: &senlun_protocol::ProbeResult,
-) -> (PeerProbeStatus, Option<f64>) {
-    if result.success {
-        outcome_from_latency(result.latency_ms.ok_or("probe_failed"))
-    } else {
-        (status_from_error(result.error.as_deref()), None)
-    }
-}
-
-async fn measure_address(
-    client: &Client,
-    kind: PeerProbeKind,
-    address: IpAddr,
-) -> (PeerProbeStatus, Option<f64>) {
+async fn measure_address(kind: PeerProbeKind, address: IpAddr) -> (PeerProbeStatus, Option<f64>) {
     match kind {
         // Peer TCP latency measures a single handshake within the 3s budget
         // without regular probe high-latency retries consuming the remaining window.
         PeerProbeKind::Tcp => {
-            let target = SocketAddr::new(address, 443).to_string();
-            outcome_from_latency(crate::probes::measure_tcp(&target, PROBE_DEADLINE).await)
-        }
-        PeerProbeKind::Icmp => {
-            let task = ProbeTask {
-                id: String::new(),
-                name: "Node latency".into(),
-                kind: ProbeKind::Icmp,
-                target: address.to_string(),
-                interval_seconds: DEFAULT_PEER_PROBE_INTERVAL_SECONDS,
-                timeout_seconds: PROBE_DEADLINE.as_secs(),
-                enabled: true,
-            };
-            match tokio::time::timeout(
+            let started = Instant::now();
+            let result = match tokio::time::timeout(
                 PROBE_DEADLINE,
-                crate::probes::run_probe(client.clone(), task),
+                TcpStream::connect(SocketAddr::new(address, 443)),
             )
             .await
             {
-                Ok(result) => outcome_from_probe_result(&result),
-                Err(_) => (PeerProbeStatus::Timeout, None),
-            }
+                Ok(Ok(_)) => Ok((started.elapsed().as_secs_f64() * 1000.0).floor()),
+                Ok(Err(error)) => Err(peer_tcp_error(error.kind())),
+                Err(_) => Err("timeout"),
+            };
+            outcome_from_latency(result)
         }
+        PeerProbeKind::Icmp => {
+            use crate::system_command::SystemCommand;
+            let result =
+                crate::system_command::run(SystemCommand::PeerPing(address), PROBE_DEADLINE)
+                    .await
+                    .and_then(|output| {
+                        crate::probes::parse_ping_latency(&output).ok_or("response_parse")
+                    });
+            outcome_from_latency(result)
+        }
+    }
+}
+
+fn peer_tcp_error(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::NetworkDown
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::AddrNotAvailable
+        | ErrorKind::PermissionDenied
+        | ErrorKind::Unsupported => "unavailable",
+        ErrorKind::TimedOut => "timeout",
+        _ => "connect",
     }
 }
 
@@ -520,7 +576,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            run(Client::new(), Client::new(), url, "test-token".to_owned()),
+            run(Client::new(), url, "test-token".to_owned()),
         )
         .await
         .expect("worker should stop after HTTP 401");
@@ -549,6 +605,7 @@ mod tests {
                         kind: item.kind,
                         status: PeerProbeStatus::Ready,
                         latency_ms: Some(1.0),
+                        alternate: None,
                     })
                 },
                 |batch| async move {
@@ -593,7 +650,14 @@ mod tests {
 
         let failed_url = serve_status("503 Service Unavailable").await;
         assert!(matches!(
-            fetch_plan(&Client::new(), &failed_url, "token", String::new()).await,
+            fetch_plan(
+                &Client::new(),
+                &failed_url,
+                "token",
+                String::new(),
+                PeerProbeFamilies::Both
+            )
+            .await,
             PlanFetch::Failed
         ));
 
@@ -637,6 +701,7 @@ mod tests {
                     kind: item.kind,
                     status: PeerProbeStatus::Ready,
                     latency_ms: Some(1.0),
+                    alternate: None,
                 })
             },
             |_| ready(ReportOutcome::Failed),
@@ -683,6 +748,7 @@ mod tests {
                         kind: target.kind,
                         status: PeerProbeStatus::Ready,
                         latency_ms: Some(1.0),
+                        alternate: None,
                     }
                 }
             }
@@ -745,6 +811,9 @@ mod tests {
         assert_eq!(sample.address, fallback);
         assert_eq!(sample.status, PeerProbeStatus::Ready);
         assert_eq!(sample.latency_ms, Some(5.0));
+        let first = sample.alternate.expect("IPv4 attempt retained");
+        assert_eq!(first.address, dual_stack.address);
+        assert_eq!(first.status, PeerProbeStatus::Timeout);
 
         let primary = dual_stack.address;
         let sample = measure(dual_stack, |_, address| {
@@ -753,6 +822,36 @@ mod tests {
         })
         .await;
         assert_eq!(sample.address, primary);
+        assert!(sample.alternate.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_fallback_does_not_replace_a_failed_primary() {
+        let mut dual_stack = target(0);
+        let fallback = Ipv6Addr::LOCALHOST.into();
+        dual_stack.fallback_address = Some(fallback);
+        let primary = dual_stack.address;
+        let sample = measure(dual_stack, |_, address| {
+            ready(if address == fallback {
+                (PeerProbeStatus::Unavailable, None)
+            } else {
+                (PeerProbeStatus::Failed, None)
+            })
+        })
+        .await;
+        assert_eq!(sample.address, primary);
+        assert_eq!(sample.status, PeerProbeStatus::Failed);
+        assert_eq!(
+            sample.alternate.unwrap().status,
+            PeerProbeStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn tcp_measurement_distinguishes_local_network_errors_from_remote_failures() {
+        assert_eq!(peer_tcp_error(ErrorKind::NetworkUnreachable), "unavailable");
+        assert_eq!(peer_tcp_error(ErrorKind::ConnectionRefused), "connect");
+        assert_eq!(peer_tcp_error(ErrorKind::TimedOut), "timeout");
     }
 
     #[test]
@@ -783,37 +882,6 @@ mod tests {
         );
         assert_eq!(
             outcome_from_latency(Err("connect")),
-            (PeerProbeStatus::Failed, None)
-        );
-
-        let result = |success: bool, latency_ms: Option<f64>, error: Option<&str>| {
-            senlun_protocol::ProbeResult {
-                task_id: String::new(),
-                sample_id: String::new(),
-                collected_at_unix_ms: 0,
-                latency_ms,
-                success,
-                error: error.map(str::to_owned),
-            }
-        };
-        assert_eq!(
-            outcome_from_probe_result(&result(true, Some(30_000.0), None)),
-            (PeerProbeStatus::Ready, Some(3000.0))
-        );
-        assert_eq!(
-            outcome_from_probe_result(&result(true, None, None)),
-            (PeerProbeStatus::Failed, None)
-        );
-        assert_eq!(
-            outcome_from_probe_result(&result(false, None, Some("timeout"))),
-            (PeerProbeStatus::Timeout, None)
-        );
-        assert_eq!(
-            outcome_from_probe_result(&result(false, None, Some("unavailable"))),
-            (PeerProbeStatus::Unavailable, None)
-        );
-        assert_eq!(
-            outcome_from_probe_result(&result(false, None, Some("probe_failed"))),
             (PeerProbeStatus::Failed, None)
         );
     }

@@ -10,16 +10,9 @@ import VChart from 'vue-echarts'
 import { CardX } from '@/components/ui/card-x'
 import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
-import {
-  DETAIL_RANGE_TAB_PILL,
-  DETAIL_RANGE_TAB_TRIGGER,
-  DETAIL_RANGE_TABS_LIST_BLUR,
-  DETAIL_RANGE_TABS_LIST_PLAIN,
-} from '@/utils/detailTabs'
 import { formatBytes, formatBytesSplit } from '@/utils/helper'
 import { getLoadChartStatusDisplay } from '@/utils/loadChartStatus'
 import { alignRecordsToTimeWindow, historyResolutionLabel } from '@/utils/recordHelper'
@@ -28,25 +21,12 @@ import '@/utils/echarts' // 共享 ECharts 配置
 
 const props = defineProps<{
   uuid: string
+  hours: number
 }>()
 
 const appStore = useAppStore()
 const { pickSurfaceClass } = useBackgroundSurface()
 const nodesStore = useNodesStore()
-
-// 从 publicSettings 获取记录保留时间
-const maxRecordPreserveTime = computed(() => appStore.publicSettings?.record_preserve_time || 720)
-
-// 从 publicSettings.theme_settings 获取数据更新间隔（秒），默认 3 秒
-const dataUpdateInterval = computed(() => {
-  const settings = appStore.publicSettings?.theme_settings
-  const interval = settings?.dataUpdateInterval
-  // 确保值在合理范围内（1-60秒）
-  if (typeof interval === 'number' && interval >= 1 && interval <= 60) {
-    return interval * 1000 // 转换为毫秒
-  }
-  return 3000 // 默认 3 秒
-})
 
 // 使用 store 中的 isDark computed
 const isDark = computed(() => appStore.isDark)
@@ -122,54 +102,15 @@ const chartMarginWithLegend = {
   left: 56,
 }
 
-// 与 Emerald 保持相同的常用时间档位；最长历史按 Service 实际保留期展示。
-const presetViews = [
-  { label: '4 小时', hours: 4 },
-  { label: '1 天', hours: 24 },
-  { label: '7 天', hours: 168 },
-  { label: '30 天', hours: 720 },
-]
-
-// 可用视图列表
-const availableViews = computed(() => {
-  const views: { label: string, hours?: number }[] = [
-    { label: '实时' },
-  ]
-  const maxHours = maxRecordPreserveTime.value
-
-  for (const v of presetViews) {
-    if (maxHours >= v.hours) {
-      views.push({ label: v.label, hours: v.hours })
-    }
-  }
-
-  if (maxHours > 0 && !presetViews.some(view => view.hours === maxHours)) {
-    const label = maxHours % 24 === 0
-      ? `${maxHours / 24} 天`
-      : `${maxHours} 小时`
-    views.push({ label, hours: maxHours })
-  }
-
-  return views
-})
-
-// 当前选中的视图
-const selectedView = ref<string>('实时')
-const selectedHours = computed(() => {
-  const view = availableViews.value.find(v => v.label === selectedView.value)
-  return view?.hours
-})
-const isRealtime = computed(() => selectedView.value === '实时')
-
 // 数据状态
 const remoteData = shallowRef<StatusRecord[]>([])
 const coverage = shallowRef<HistoryCoverage | null>(null)
 const loadedScopeKey = ref<string | null>(null)
 const loading = ref(false)
-const isInitialLoad = ref(true) // 是否为首次加载（用于控制实时模式下的 NSpin 显示）
 const error = ref<string | null>(null)
-const currentScopeKey = computed(() => `${props.uuid}:${selectedView.value}`)
+const currentScopeKey = computed(() => `${props.uuid}:${props.hours}`)
 const coverageMatchesSelection = computed(() => loadedScopeKey.value === currentScopeKey.value)
+const refreshes = computed(() => props.hours === 1)
 
 // 节点信息
 const nodeInfo = computed(() => nodesStore.nodesByUuid.get(props.uuid))
@@ -177,7 +118,6 @@ const nodeInfo = computed(() => nodesStore.nodesByUuid.get(props.uuid))
 // RPC 客户端
 const rpc = getSharedRpc()
 let activeRequest: AbortController | null = null
-let activeScopeKey: string | null = null
 let requestGeneration = 0
 const chartInstances = new Map<string, Pick<EChartsType, 'dispatchAction'>>()
 
@@ -225,14 +165,13 @@ function statusToRecordFormat(records: StatusRecord[]): RecordFormat[] {
 }
 
 async function fetchData(polling = false) {
-  if (document.hidden)
+  if (document.hidden || (polling && activeRequest))
     return
   const uuid = props.uuid
   if (!uuid) {
     activeRequest?.abort()
     requestGeneration++
     activeRequest = null
-    activeScopeKey = null
     remoteData.value = []
     coverage.value = null
     loadedScopeKey.value = null
@@ -240,25 +179,17 @@ async function fetchData(polling = false) {
     return
   }
 
-  const realtime = isRealtime.value
-  const hours = selectedHours.value || 4
   const scopeKey = currentScopeKey.value
-  if (polling && activeRequest && activeScopeKey === scopeKey)
-    return
-
   activeRequest?.abort()
   const controller = new AbortController()
   activeRequest = controller
-  activeScopeKey = scopeKey
   const generation = ++requestGeneration
-  if (!realtime || isInitialLoad.value)
+  if (!polling || !remoteData.value.length)
     loading.value = true
   error.value = null
 
   try {
-    const result = realtime
-      ? await rpc.getNodeRecentStatus(uuid, 150, controller.signal)
-      : await rpc.getLoadRecords(uuid, hours, 1_000, controller.signal)
+    const result = await rpc.getLoadRecords(uuid, props.hours, 1_000, controller.signal)
     if (generation !== requestGeneration)
       return
     const records = result.records || []
@@ -275,7 +206,7 @@ async function fetchData(polling = false) {
     error.value = err instanceof Error
       ? err.message
       : '获取数据失败'
-    if (loadedScopeKey.value !== scopeKey || realtime) {
+    if (loadedScopeKey.value !== scopeKey) {
       remoteData.value = []
       coverage.value = null
       loadedScopeKey.value = null
@@ -284,9 +215,7 @@ async function fetchData(polling = false) {
   finally {
     if (generation === requestGeneration) {
       activeRequest = null
-      activeScopeKey = null
       loading.value = false
-      isInitialLoad.value = false
     }
   }
 }
@@ -295,30 +224,22 @@ async function fetchData(polling = false) {
 
 const chartData = computed(() => {
   const data = statusToRecordFormat(remoteData.value)
-  if (isRealtime.value) {
-    return data
-  }
-
   const requestedWindow = coverage.value
   if (!requestedWindow)
     return data
 
-  const hours = selectedHours.value || 4
-  const minute = 60
-  const hour = minute * 60
-  let intervalSec: number
-
-  if (hours <= 4) {
-    intervalSec = minute
+  const minute = 60_000
+  const resolutionByHours: Record<number, number> = {
+    1: 1,
+    6: 5,
+    12: 5,
+    24: 15,
+    72: 30,
+    168: 60,
   }
-  else if (hours > 120) {
-    intervalSec = hour
-  }
-  else {
-    intervalSec = minute * 15
-  }
-
-  const intervalMs = Math.max(intervalSec * 1_000, requestedWindow.bucket_ms)
+  const intervalMs = Math.max((resolutionByHours[props.hours] ?? 60) * minute, requestedWindow.bucket_ms)
+  const end = requestedWindow.requested_end_unix_ms
+  const start = Math.min(requestedWindow.requested_start_unix_ms, end - props.hours * 60 * minute)
   const emptyTemplate: RecordFormat = {
     client: props.uuid,
     time: '',
@@ -345,8 +266,8 @@ const chartData = computed(() => {
   return alignRecordsToTimeWindow(
     data,
     intervalMs,
-    requestedWindow.requested_start_unix_ms,
-    requestedWindow.requested_end_unix_ms,
+    start,
+    end,
     emptyTemplate,
   )
 })
@@ -362,9 +283,8 @@ const hasConnectionData = computed(() => remoteData.value.some(record =>
   record.connections != null || record.connections_udp != null,
 ))
 const hasProcessData = computed(() => remoteData.value.some(record => record.process != null))
-const tableRows = computed(() => remoteData.value.slice(-100))
 const statusDisplay = computed(() => getLoadChartStatusDisplay({
-  isRealtime: isRealtime.value,
+  isRealtime: refreshes.value,
   loading: loading.value,
   error: remoteData.value.length ? null : error.value,
   hasRecords: remoteData.value.length > 0,
@@ -392,7 +312,7 @@ function formatTime(time: string, showDate: boolean): string {
   if (showDate) {
     return date.format('M/D HH:mm')
   }
-  return date.format(isRealtime.value ? 'HH:mm:ss' : 'HH:mm')
+  return date.format('HH:mm')
 }
 
 function formatTimeForTooltip(time: string, hours: number): string {
@@ -403,7 +323,7 @@ function formatTimeForTooltip(time: string, hours: number): string {
   return date.format('MM/DD HH:mm')
 }
 
-const showDateInAxis = computed(() => (selectedHours.value || 1) >= 24)
+const showDateInAxis = computed(() => props.hours >= 24)
 
 // 通用 X 轴配置
 const baseXAxisConfig = computed(() => ({
@@ -466,7 +386,7 @@ const cpuChartOption = computed(() => ({
       if (!record)
         return ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
       html += '<div style="display:flex;flex-direction:column;gap:4px">'
 
@@ -578,7 +498,7 @@ const memoryChartOption = computed(() => ({
         ? ` (${((swapUsed / swapTotal) * 100).toFixed(1)}%)`
         : ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
       html += '<div style="display:flex;flex-direction:column;gap:4px">'
 
@@ -669,7 +589,7 @@ const diskChartOption = computed(() => ({
         ? ` (${((diskUsed / diskTotal) * 100).toFixed(1)}%)`
         : ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${firstParam.color};margin-right:8px;flex-shrink:0"></span>`
 
       let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
@@ -735,7 +655,7 @@ const networkChartOption = computed(() => ({
       if (!record)
         return ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
       html += '<div style="display:flex;flex-direction:column;gap:4px">'
 
@@ -814,7 +734,7 @@ const connectionsChartOption = computed(() => ({
       if (!record)
         return ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
       html += '<div style="display:flex;flex-direction:column;gap:4px">'
 
@@ -891,7 +811,7 @@ const processChartOption = computed(() => ({
       if (!record)
         return ''
 
-      const timeStr = formatTimeForTooltip(record.time, selectedHours.value || 1)
+      const timeStr = formatTimeForTooltip(record.time, props.hours)
       const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${firstParam.color};margin-right:8px;flex-shrink:0"></span>`
       const displayValue = firstParam.value != null
         ? Math.round(firstParam.value)
@@ -944,21 +864,12 @@ const processChartOption = computed(() => ({
   ],
 }))
 
-// ==================== 实时更新 ====================
-
-// 使用 VueUse 的 useIntervalFn 自动管理定时器
-const { pause: pauseRealtimeUpdate, resume: resumeRealtimeUpdate } = useIntervalFn(
-  () => {
-    if (isRealtime.value)
-      fetchData(true)
-  },
-  dataUpdateInterval,
-  { immediate: false },
-)
-
 const visibility = useDocumentVisibility()
+const { pause: pauseRefresh, resume: resumeRefresh } = useIntervalFn(() => {
+  void fetchData(true)
+}, 60_000, { immediate: false })
 watch([
-  selectedView,
+  () => props.hours,
   () => props.uuid,
   visibility,
 ], ([view, uuid, state], [previousView, previousUuid]) => {
@@ -968,59 +879,36 @@ watch([
     coverage.value = null
     loadedScopeKey.value = null
     error.value = null
-    isInitialLoad.value = true
   }
 
-  if (state === 'visible' && isRealtime.value)
-    resumeRealtimeUpdate()
-  else
-    pauseRealtimeUpdate()
-
   if (state === 'visible') {
-    if (isRealtime.value || !coverageMatchesSelection.value || !remoteData.value.length)
+    if (refreshes.value)
+      resumeRefresh()
+    else
+      pauseRefresh()
+    if (!coverageMatchesSelection.value || !remoteData.value.length)
       void fetchData()
   }
   else {
+    pauseRefresh()
     loading.value = false
     activeRequest?.abort()
     requestGeneration++
     activeRequest = null
-    activeScopeKey = null
   }
 }, { immediate: true })
 
 onBeforeUnmount(() => {
-  pauseRealtimeUpdate()
+  pauseRefresh()
   requestGeneration++
   activeRequest?.abort()
   activeRequest = null
-  activeScopeKey = null
 })
 </script>
 
 <template>
   <div class="flex flex-col gap-4">
-    <!-- 时间选择器 -->
     <div class="flex flex-col items-center gap-2">
-      <Tabs v-model="selectedView" class="w-full items-center">
-        <div class="flex w-full max-w-full overflow-x-auto px-0.5 py-0.5">
-          <TabsList
-            aria-label="资源负载时间范围"
-            class="mx-auto pointer-events-auto"
-            :class="pickSurfaceClass(DETAIL_RANGE_TABS_LIST_PLAIN, DETAIL_RANGE_TABS_LIST_BLUR)"
-          >
-            <TabsTrigger
-              v-for="view in availableViews" :key="view.label" :value="view.label"
-              :class="DETAIL_RANGE_TAB_TRIGGER"
-            >
-              <span data-testid="load-tab-pill" :class="DETAIL_RANGE_TAB_PILL">
-                {{ view.label }}
-              </span>
-            </TabsTrigger>
-          </TabsList>
-        </div>
-      </Tabs>
-
       <div
         class="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs"
         data-testid="load-chart-status"
@@ -1229,68 +1117,6 @@ onBeforeUnmount(() => {
         </CardX>
       </div>
 
-      <details v-if="remoteData.length > 0" class="mt-4 rounded-md bg-background/50 p-3 text-xs">
-        <summary class="min-h-6 cursor-pointer font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          查看最近 {{ tableRows.length }} 个采样点的数据表
-        </summary>
-        <div class="mt-3 overflow-x-auto">
-          <table class="w-full min-w-180 border-collapse text-left tabular-nums">
-            <caption class="sr-only">
-              {{ chartSummary }}
-            </caption>
-            <thead>
-              <tr class="text-muted-foreground">
-                <th scope="col" class="p-2">
-                  时间
-                </th>
-                <th scope="col" class="p-2">
-                  CPU
-                </th>
-                <th scope="col" class="p-2">
-                  负载
-                </th>
-                <th scope="col" class="p-2">
-                  内存
-                </th>
-                <th scope="col" class="p-2">
-                  磁盘
-                </th>
-                <th scope="col" class="p-2">
-                  上传
-                </th>
-                <th scope="col" class="p-2">
-                  下载
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="record in tableRows" :key="record.time" class="border-t border-border/50">
-                <td class="whitespace-nowrap p-2">
-                  {{ new Date(record.time).toLocaleString() }}
-                </td>
-                <td class="p-2">
-                  {{ record.cpu.toFixed(1) }}%
-                </td>
-                <td class="p-2">
-                  {{ record.load.toFixed(2) }}
-                </td>
-                <td class="p-2">
-                  {{ formatBytes(record.ram) }}
-                </td>
-                <td class="p-2">
-                  {{ formatBytes(record.disk) }}
-                </td>
-                <td class="p-2">
-                  {{ formatBytes(record.net_out) }}/s
-                </td>
-                <td class="p-2">
-                  {{ formatBytes(record.net_in) }}/s
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </details>
     </Spinner>
   </div>
 </template>

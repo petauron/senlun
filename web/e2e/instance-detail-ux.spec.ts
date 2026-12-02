@@ -102,9 +102,9 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string }
+      params?: { uuid?: string, hours?: number, type?: string }
     } | null
-    if (body?.method === 'common:getNodeRecentStatus') {
+    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
       const uuid = body.params?.uuid ?? MISSING_V6_NODE_ID
       await route.fulfill({
         json: {
@@ -117,7 +117,7 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
               makeStatusRecord(uuid, checkedAt, 19.4),
             ],
             coverage: {
-              requested_start_unix_ms: checkedAt - 4 * 3_600_000,
+              requested_start_unix_ms: checkedAt - 3_600_000,
               requested_end_unix_ms: checkedAt,
               actual_start_unix_ms: checkedAt - 3_600_000,
               actual_end_unix_ms: checkedAt,
@@ -184,10 +184,10 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
 })
 
 test('load chart shows response-driven coverage window and refresh status without stale leaks', async ({ page }) => {
-  const windowStart = Date.UTC(2026, 4, 10, 8, 0, 0)
+  const windowStart = Date.UTC(2026, 4, 10, 6, 0, 0)
   const windowEnd = Date.UTC(2026, 4, 10, 12, 0, 0)
-  let fourHourRequests = 0
-  let releaseFourHourResponse: (() => void) | undefined
+  let sixHourRequests = 0
+  let releaseSixHourResponse: (() => void) | undefined
 
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
@@ -195,7 +195,7 @@ test('load chart shows response-driven coverage window and refresh status withou
       method?: string
       params?: { uuid?: string, hours?: number, type?: string }
     } | null
-    if (body?.method === 'common:getNodeRecentStatus') {
+    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
       const uuid = body.params?.uuid ?? 'e2e-node'
       await route.fulfill({
         json: {
@@ -225,11 +225,11 @@ test('load chart shows response-driven coverage window and refresh status withou
 
     if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
       const uuid = body.params?.uuid ?? 'e2e-node'
-      const hours = body.params?.hours ?? 4
-      if (hours === 4) {
-        fourHourRequests++
+      const hours = body.params?.hours ?? 1
+      if (hours === 6) {
+        sixHourRequests++
         await new Promise<void>((resolve) => {
-          releaseFourHourResponse = resolve
+          releaseSixHourResponse = resolve
         })
         await route.fulfill({
           json: {
@@ -326,15 +326,15 @@ test('load chart shows response-driven coverage window and refresh status withou
   await expect(statusBar).not.toHaveAttribute('role', 'status')
   await expect(statusBar).not.toHaveAttribute('aria-live', /.+/)
 
-  const rangeList = page.getByRole('tablist', { name: '资源负载时间范围' })
-  const fourHourTab = rangeList.getByRole('tab', { name: '4 小时', exact: true })
-  await fourHourTab.click()
-  await expect.poll(() => releaseFourHourResponse !== undefined).toBe(true)
+  const rangeList = page.getByRole('tablist', { name: '历史图表时间范围' })
+  const sixHourTab = rangeList.getByRole('tab', { name: '6h', exact: true })
+  await sixHourTab.click()
+  await expect.poll(() => releaseSixHourResponse !== undefined).toBe(true)
   await expect(modeBadge).toHaveText('历史快照')
   await expect(coverageText).toHaveText('正在读取覆盖时段…')
   await expect(coverageText).not.toContainText(expectedRange)
 
-  releaseFourHourResponse?.()
+  releaseSixHourResponse?.()
   await expect(modeBadge).toHaveText('历史快照')
   await expect(coverageText).toHaveText(`覆盖时段 ${expectedRange}`)
 
@@ -353,22 +353,22 @@ test('load chart shows response-driven coverage window and refresh status withou
   }
   await resumed
   await expect(coverageText).toHaveText(`覆盖时段 ${expectedRange}`)
-  expect(fourHourRequests).toBe(1)
+  expect(sixHourRequests).toBe(1)
 
-  await rangeList.getByRole('tab', { name: '1 天', exact: true }).click()
+  await rangeList.getByRole('tab', { name: '1d', exact: true }).click()
   await expect(modeBadge).toHaveText('历史快照')
   await expect(coverageText).toHaveText('当前范围暂无采样数据')
   await expect(coverageText).not.toContainText(expectedRange)
 
-  await rangeList.getByRole('tab', { name: '7 天', exact: true }).click()
+  await rangeList.getByRole('tab', { name: '7d', exact: true }).click()
   await expect(modeBadge).toHaveText('历史快照')
   await expect(coverageText).toHaveText('暂未获取覆盖时段')
   await expect(coverageText).not.toContainText(expectedRange)
   await expect(page.getByText('模拟历史读取失败')).toBeVisible()
 
-  await fourHourTab.focus()
+  await sixHourTab.focus()
   await page.keyboard.press('ArrowLeft')
-  await expect(rangeList.getByRole('tab', { name: '实时', exact: true })).toHaveAttribute('data-state', 'active')
+  await expect(rangeList.getByRole('tab', { name: '1h', exact: true })).toHaveAttribute('data-state', 'active')
   await expect(modeBadge).toHaveText('自动刷新中')
 })
 
@@ -474,7 +474,7 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
               makeStatusRecord(uuid, checkedAt, 22.1),
             ],
             coverage: {
-              requested_start_unix_ms: checkedAt - 4 * 3_600_000,
+              requested_start_unix_ms: checkedAt - 6 * 3_600_000,
               requested_end_unix_ms: checkedAt,
               actual_start_unix_ms: checkedAt - 3_600_000,
               actual_end_unix_ms: checkedAt,
@@ -584,16 +584,16 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv4')
   await expect(page.getByRole('button', { name: /touch-scope-node IPv4 三网回程：.*CN2 GIA/ })).toBeVisible()
 
-  // LoadChart time-range tabs reach 44px touch / ~32px visual pill and handle 100 天 without horizontal overflow.
-  const rangeList = page.getByRole('tablist', { name: '资源负载时间范围' })
-  await expect(rangeList.getByRole('tab', { name: '100 天', exact: true })).toBeVisible()
+  // LoadChart time-range tabs reach 44px touch / ~32px visual pill and handle 7d without horizontal overflow.
+  const rangeList = page.getByRole('tablist', { name: '历史图表时间范围' })
+  await expect(rangeList.getByRole('tab', { name: '7d', exact: true })).toBeVisible()
   const tabs = rangeList.getByRole('tab')
   const tabCount = await tabs.count()
   expect(tabCount).toBe(6)
   for (let index = 0; index < tabCount; index += 1) {
     const tab = tabs.nth(index)
     const box = await tab.boundingBox()
-    const pillBox = await tab.getByTestId('load-tab-pill').boundingBox()
+    const pillBox = await tab.getByTestId('history-tab-pill').boundingBox()
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44)
     expect(box?.width ?? 0).toBeGreaterThanOrEqual(44)
     expect(pillBox?.height ?? 0).toBeGreaterThanOrEqual(30)
@@ -603,12 +603,12 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   const noPageOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
   expect(noPageOverflow).toBe(true)
 
-  const hundredDaysTab = rangeList.getByRole('tab', { name: '100 天', exact: true })
-  await hundredDaysTab.scrollIntoViewIfNeeded()
-  await activateControl(hundredDaysTab, hasTouch)
-  await expect(hundredDaysTab).toHaveAttribute('data-state', 'active')
+  const sevenDaysTab = rangeList.getByRole('tab', { name: '7d', exact: true })
+  await sevenDaysTab.scrollIntoViewIfNeeded()
+  await activateControl(sevenDaysTab, hasTouch)
+  await expect(sevenDaysTab).toHaveAttribute('data-state', 'active')
   await expect(rangeList.locator('[role="tab"][data-state="active"]')).toHaveCount(1)
-  const activePillBg = await hundredDaysTab.getByTestId('load-tab-pill').evaluate(element => getComputedStyle(element).backgroundColor)
+  const activePillBg = await sevenDaysTab.getByTestId('history-tab-pill').evaluate(element => getComputedStyle(element).backgroundColor)
   expect(activePillBg).not.toBe('rgba(0, 0, 0, 0)')
 
   // Modals opened from detail page still keep their compact controls (no leak).
@@ -624,7 +624,7 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   // Desktop viewport restores compact sizing on detail controls.
   await page.setViewportSize({ width: 1280, height: 720 })
   await expect.poll(async () => (await detailV4.boundingBox())?.height ?? 999).toBeLessThan(32)
-  await expect.poll(async () => (await rangeList.getByRole('tab', { name: '实时', exact: true }).boundingBox())?.height ?? 999).toBeLessThan(34)
+  await expect.poll(async () => (await rangeList.getByRole('tab', { name: '1h', exact: true }).boundingBox())?.height ?? 999).toBeLessThan(34)
   expect(activeProbeRequests).toEqual([])
 })
 
@@ -688,7 +688,7 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
               makeStatusRecord(uuid, checkedAt, 20.5),
             ],
             coverage: {
-              requested_start_unix_ms: checkedAt - 4 * 3_600_000,
+              requested_start_unix_ms: checkedAt - 6 * 3_600_000,
               requested_end_unix_ms: checkedAt,
               actual_start_unix_ms: checkedAt - 3_600_000,
               actual_end_unix_ms: checkedAt,
@@ -796,14 +796,13 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   const v6Btn = ipGroup.getByRole('button', { name: 'switch-audit-node 显示 IPv6' })
   const unlockPanel = page.getByTestId('unlock-summary-panel')
 
-  const loadRangeList = page.getByRole('tablist', { name: '资源负载时间范围' })
-  const probeRangeList = page.getByRole('tablist', { name: '探测历史时间范围' })
+  const probeRangeList = page.getByRole('tablist', { name: '历史图表时间范围' })
   const metricGroup = page.getByRole('group', { name: '趋势指标' })
   const presetGroup = page.getByRole('group', { name: '线路快捷筛选' })
   const trendSection = page.locator('section[aria-label="线路趋势"]')
   const focusV4Btn = page.getByRole('button', { name: '仅看 Tokyo-V4' })
 
-  await expect(probeRangeList.getByRole('tab', { name: '1 小时', exact: true })).toBeVisible()
+  await expect(probeRangeList.getByRole('tab', { name: '1h', exact: true })).toBeVisible()
   await expect(focusV4Btn).toBeVisible()
 
   if (hasTouch) {
@@ -824,18 +823,18 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
     for (let index = 0; index < probeTabCount; index += 1) {
       const tab = probeTabs.nth(index)
       const box = await tab.boundingBox()
-      const pillBox = await tab.getByTestId('probe-tab-pill').boundingBox()
+      const pillBox = await tab.getByTestId('history-tab-pill').boundingBox()
       expect(box?.height ?? 0).toBeGreaterThanOrEqual(44)
       expect(pillBox?.height ?? 0).toBeGreaterThanOrEqual(30)
       expect(pillBox?.height ?? 999).toBeLessThanOrEqual(34)
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 
-    const probeSixHour = probeRangeList.getByRole('tab', { name: '6 小时', exact: true })
+    const probeSixHour = probeRangeList.getByRole('tab', { name: '6h', exact: true })
     await probeSixHour.tap()
     await expect(probeSixHour).toHaveAttribute('data-state', 'active')
     await expect(probeRangeList.locator('[role="tab"][data-state="active"]')).toHaveCount(1)
-    expect(await probeSixHour.getByTestId('probe-tab-pill').evaluate(element => getComputedStyle(element).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)')
+    expect(await probeSixHour.getByTestId('history-tab-pill').evaluate(element => getComputedStyle(element).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)')
 
     await metricGroup.getByRole('button', { name: '丢包', exact: true }).tap()
     await expect(metricGroup.locator('button[aria-pressed="true"]')).toHaveCount(1)
@@ -873,12 +872,12 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
     await expect(v4Btn).toHaveAttribute('aria-pressed', 'true')
     await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv4')
 
-    // Desktop: active LoadChart and ProbeHistory tabs show visible active background pill.
-    const loadActiveBg = await loadRangeList.getByRole('tab', { name: '实时', exact: true }).evaluate(element => getComputedStyle(element).backgroundColor)
+    // The shared range selector has a visible active pill.
+    const loadActiveBg = await probeRangeList.getByRole('tab', { name: '1h', exact: true }).evaluate(element => getComputedStyle(element).backgroundColor)
     expect(loadActiveBg).not.toBe('rgba(0, 0, 0, 0)')
 
-    const probeOneHour = probeRangeList.getByRole('tab', { name: '1 小时', exact: true })
-    const probeSixHour = probeRangeList.getByRole('tab', { name: '6 小时', exact: true })
+    const probeOneHour = probeRangeList.getByRole('tab', { name: '1h', exact: true })
+    const probeSixHour = probeRangeList.getByRole('tab', { name: '6h', exact: true })
     expect(await probeOneHour.evaluate(element => getComputedStyle(element).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)')
     await probeSixHour.click()
     await expect(probeSixHour).toHaveAttribute('data-state', 'active')
@@ -888,7 +887,7 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
     // Desktop: hovering an already-selected preset button keeps its settled active pill background intact.
     const presetV4 = presetGroup.getByRole('button', { name: 'V4', exact: true })
     const presetV6 = presetGroup.getByRole('button', { name: 'V6', exact: true })
-    const expectedActiveBg = await loadRangeList.getByRole('tab', { name: '实时', exact: true }).evaluate(element => getComputedStyle(element).backgroundColor)
+    const expectedActiveBg = await probeSixHour.evaluate(element => getComputedStyle(element).backgroundColor)
     await presetV4.click()
     await expect(presetV4).toHaveAttribute('aria-pressed', 'true')
     await page.mouse.move(0, 0)
@@ -927,7 +926,7 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   expect(activeProbeRequests).toEqual([])
 })
 
-test('instance detail realtime load poll does not cancel slow in-flight request across ticks and cancels on range switch', async ({ page, hasTouch }) => {
+test('instance detail refreshes one-hour load and cancels pending refresh on range switch', async ({ page, hasTouch }) => {
   const checkedAt = Date.UTC(2026, 4, 10, 12, 0, 0)
   let realtimeRequests = 0
   let historyRequests = 0
@@ -941,13 +940,15 @@ test('instance detail realtime load poll does not cancel slow in-flight request 
       ipv4: '198.51.100.39',
     },
   ])
+  await page.clock.install()
+
   await page.route('**/api/rpc2', async (route) => {
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, type?: string }
+      params?: { uuid?: string, type?: string, hours?: number }
     } | null
-    if (body?.method === 'common:getNodeRecentStatus' && body.params?.uuid === SLOW_POLL_NODE_ID) {
+    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1 && body.params?.uuid === SLOW_POLL_NODE_ID) {
       realtimeRequests += 1
       const seq = realtimeRequests
       if (seq === 2) {
@@ -1007,7 +1008,7 @@ test('instance detail realtime load poll does not cancel slow in-flight request 
               makeStatusRecord(SLOW_POLL_NODE_ID, checkedAt - 1_800_000, 67.8),
             ],
             coverage: {
-              requested_start_unix_ms: checkedAt - 4 * 3_600_000,
+              requested_start_unix_ms: checkedAt - 6 * 3_600_000,
               requested_end_unix_ms: checkedAt,
               actual_start_unix_ms: checkedAt - 3_600_000,
               actual_end_unix_ms: checkedAt - 1_800_000,
@@ -1031,25 +1032,22 @@ test('instance detail realtime load poll does not cancel slow in-flight request 
     await activateControl(nodeLink, hasTouch)
     await expect(page).toHaveURL(new RegExp(`/instance/${SLOW_POLL_NODE_ID}$`))
 
-    // Wait for the initial realtime request, then cross at least one 3s interval tick.
     await expect.poll(() => realtimeRequests, { timeout: 10_000 }).toBe(1)
-    await page.waitForTimeout(3_600)
-    expect(realtimeRequests).toBe(1)
-
-    // Releasing the slow request renders the late-arriving realtime data.
     releaseRealtime.shift()?.()
     await expect(page.getByTestId('load-chart-mode')).toHaveText('自动刷新中')
     await expect(page.getByTestId('load-chart-coverage')).not.toContainText('正在读取覆盖时段')
     await expect(page.getByText('73.4', { exact: true })).toBeVisible()
 
-    // After a failed poll tick (#2), the next tick (#3) retries normally instead of stalling.
+    // A failed refresh leaves the next scheduled refresh available.
+    await page.clock.runFor(60_000)
     await expect.poll(() => realtimeRequests, { timeout: 10_000 }).toBe(2)
     await expect(page.getByText('synthetic poll timeout', { exact: true })).toBeVisible()
+    await page.clock.runFor(60_000)
     await expect.poll(() => realtimeRequests, { timeout: 10_000 }).toBe(3)
 
     // Switching to history cancels the in-flight realtime request and ignores any late response.
-    const loadRangeList = page.getByRole('tablist', { name: '资源负载时间范围' })
-    await activateControl(loadRangeList.getByRole('tab', { name: '4 小时', exact: true }), hasTouch)
+    const loadRangeList = page.getByRole('tablist', { name: '历史图表时间范围' })
+    await activateControl(loadRangeList.getByRole('tab', { name: '6h', exact: true }), hasTouch)
     await expect.poll(() => historyRequests).toBe(1)
     await expect(page.getByTestId('load-chart-mode')).toHaveText('历史快照')
     await expect(page.getByText('67.8', { exact: true })).toBeVisible()
