@@ -47,6 +47,36 @@ pub(crate) fn sample(now: u64, up: u64, down: u64) -> senlun_protocol::SystemSna
 }
 
 #[test]
+fn admin_node_availability_uses_the_configured_offline_window() {
+    let (_dir, storage, node) = fixture();
+    let now = unix_time_ms().unwrap();
+    assert_eq!(
+        storage.admin_state(300).unwrap()["nodes"][0]["online"],
+        false
+    );
+
+    let seen = now - 120_000;
+    let token_hash = crate::storage::hash_token(&node.agent_token);
+    storage
+        .ingest(&token_hash, &sample(seen, 0, 0), seen)
+        .unwrap();
+    assert_eq!(
+        storage.admin_state(90).unwrap()["nodes"][0]["online"],
+        false
+    );
+    assert_eq!(
+        storage.admin_state(300).unwrap()["nodes"][0]["online"],
+        true
+    );
+
+    storage.revoke_node(&node.node_id, now).unwrap();
+    assert_eq!(
+        storage.admin_state(300).unwrap()["nodes"][0]["online"],
+        false
+    );
+}
+
+#[test]
 fn billing_deltas_reset_and_extended_history_survive_new_snapshots() {
     let (_dir, storage, node) = fixture();
     let now = unix_time_ms().unwrap();
@@ -57,24 +87,18 @@ fn billing_deltas_reset_and_extended_history_survive_new_snapshots() {
     storage
         .ingest(&token_hash, &sample(now + 2000, 1100, 2200), now + 2000)
         .unwrap();
-    let current = storage.admin_state().unwrap();
+    let current = admin_state(&storage);
     assert_eq!(current["nodes"][0]["traffic_used_up"], 100);
     assert_eq!(current["nodes"][0]["traffic_used_down"], 200);
     storage.reset_traffic(&node.node_id).unwrap();
     storage
         .ingest(&token_hash, &sample(now + 4000, 1150, 2300), now + 4000)
         .unwrap();
-    assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
-        50
-    );
+    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 50);
     storage
         .ingest(&token_hash, &sample(now + 6000, 20, 30), now + 6000)
         .unwrap();
-    assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
-        50
-    );
+    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 50);
     let history = storage
         .history(&node.node_id, 1, 100, now + 7000, HistoryView::Full)
         .unwrap();
@@ -114,16 +138,13 @@ fn traffic_correction_preserves_deltas_and_rejects_stale_baselines() {
     storage
         .correct_traffic(&node.node_id, &correction, now + 1000)
         .unwrap();
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert_eq!(state["nodes"][0]["traffic_used_up"], 600);
     assert_eq!(state["nodes"][0]["traffic_used_down"], 1000);
     storage
         .ingest(&hash, &sample(now + 2000, 1150, 2300), now + 2000)
         .unwrap();
-    assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
-        650
-    );
+    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 650);
     assert!(
         storage
             .correct_traffic(&node.node_id, &correction, now + 120_001)
@@ -142,10 +163,7 @@ fn traffic_correction_preserves_deltas_and_rejects_stale_baselines() {
             .correct_traffic(&node.node_id, &correction, now + 2000)
             .is_err()
     );
-    assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
-        650
-    );
+    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 650);
     assert!(
         storage
             .audit_events(10)
@@ -173,7 +191,7 @@ fn traffic_counter_decreases_rebaseline_each_direction_without_recounting() {
             .ingest(&token_hash, &sample(now + offset, up, down), now + offset)
             .unwrap();
     }
-    let current = storage.admin_state().unwrap();
+    let current = admin_state(&storage);
     assert_eq!(current["nodes"][0]["traffic_used_up"], 150);
     assert_eq!(current["nodes"][0]["traffic_used_down"], 300);
 }
@@ -368,6 +386,12 @@ use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+fn admin_state(storage: &Storage) -> serde_json::Value {
+    storage
+        .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+        .unwrap()
+}
+
 pub(crate) fn fixture() -> (TempDir, Storage, senlun_protocol::EnrollmentResponse) {
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
@@ -487,7 +511,7 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
         .ingest(&token, &sample(expiry, 0, 0), expiry)
         .unwrap();
     storage.evaluate_alerts(expiry, 90_000).unwrap();
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert!(state["nodes"][0]["estimated_expiry_unix_ms"].is_null());
     assert_eq!(state["incidents"][0]["status"], "firing");
 
@@ -495,7 +519,7 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
     storage.ingest(&token, &sample(now, 0, 0), now).unwrap();
     storage.evaluate_alerts(now, 90_000).unwrap();
     storage.evaluate_alerts(now + 1000, 90_000).unwrap();
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert_eq!(state["nodes"][0]["expired_at_unix_ms"], expiry);
     assert_eq!(state["nodes"][0]["estimated_expiry_unix_ms"], expected);
     assert_eq!(state["incidents"][0]["status"], "resolved");
@@ -541,10 +565,7 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
         .unwrap();
     storage.evaluate_alerts(now + 2000, 90_000).unwrap();
     assert_eq!(options.effective_expiry(), Some(expiry));
-    assert_eq!(
-        storage.admin_state().unwrap()["incidents"][0]["status"],
-        "firing"
-    );
+    assert_eq!(admin_state(&storage)["incidents"][0]["status"], "firing");
 
     let manual = utc_midnight(2028, March, 1);
     options.expired_at_unix_ms = Some(manual);
@@ -579,7 +600,7 @@ fn expiry_extension_skips_legacy_flags_offline_reports_and_missed_cycles() {
         .ingest(&token, &sample(first_report, 0, 0), first_report)
         .unwrap();
     storage.evaluate_alerts(first_report, 90_000).unwrap();
-    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+    assert!(admin_state(&storage)["nodes"][0]["estimated_expiry_unix_ms"].is_null());
 
     options.auto_extend_expiry = Some(true);
     storage
@@ -588,12 +609,12 @@ fn expiry_extension_skips_legacy_flags_offline_reports_and_missed_cycles() {
     storage
         .evaluate_alerts(first_report + 120_000, 90_000)
         .unwrap();
-    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+    assert!(admin_state(&storage)["nodes"][0]["estimated_expiry_unix_ms"].is_null());
 
     let late = utc_midnight(2028, March, 1);
     storage.ingest(&token, &sample(late, 0, 0), late).unwrap();
     storage.evaluate_alerts(late, 90_000).unwrap();
-    assert!(storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"].is_null());
+    assert!(admin_state(&storage)["nodes"][0]["estimated_expiry_unix_ms"].is_null());
 
     // Renewal also runs with no expiry alert rules configured.
     options.expired_at_unix_ms = Some(late);
@@ -604,7 +625,7 @@ fn expiry_extension_skips_legacy_flags_offline_reports_and_missed_cycles() {
     storage.ingest(&token, &sample(fresh, 0, 0), fresh).unwrap();
     storage.evaluate_alerts(fresh, 90_000).unwrap();
     assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["estimated_expiry_unix_ms"],
+        admin_state(&storage)["nodes"][0]["estimated_expiry_unix_ms"],
         utc_midnight(2028, April, 1)
     );
 }
@@ -686,7 +707,7 @@ fn traffic_period_changed_reset_preserves_ledger_and_handles_retries_and_correct
     storage
         .save_node_options(&node.node_id, &mut options)
         .unwrap();
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     let boundary = state["nodes"][0]["traffic_next_reset_unix_ms"]
         .as_u64()
         .unwrap();
@@ -945,13 +966,7 @@ fn hidden_metadata_applies_to_all_public_read_models() {
         storage.probe_history(&node.node_id, None, 1, unix_time_ms().unwrap()),
         Err(StorageError::NotFound)
     ));
-    assert_eq!(
-        storage.admin_state().unwrap()["nodes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(admin_state(&storage)["nodes"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -1262,7 +1277,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     };
     storage.save_probe(&mut second).unwrap();
 
-    let admin = storage.admin_state().unwrap();
+    let admin = admin_state(&storage);
     assert_eq!(admin["probes"][0]["id"], first.id);
     assert_eq!(admin["probes"][1]["id"], second.id);
 
@@ -1284,7 +1299,7 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     assert!(storage.save_probe(&mut second).is_err());
     second.weight = -1;
     storage.save_probe(&mut second).unwrap();
-    let admin = storage.admin_state().unwrap();
+    let admin = admin_state(&storage);
     assert_eq!(admin["probes"][0]["id"], second.id);
     assert_eq!(admin["probes"][0]["weight"], -1);
     let db = storage.connection().unwrap();
@@ -1492,14 +1507,14 @@ fn deleting_the_last_assigned_node_never_turns_a_task_into_global_monitoring() {
     storage
         .delete_node(&node.node_id, unix_time_ms().unwrap())
         .unwrap();
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert_eq!(state["probes"][0]["enabled"], false);
     assert_eq!(state["alert_rules"][0]["enabled"], false);
     storage
         .delete_monitoring_config("channels", &channel.id)
         .unwrap();
     assert_eq!(
-        storage.admin_state().unwrap()["alert_rules"][0]["channel_ids"]
+        admin_state(&storage)["alert_rules"][0]["channel_ids"]
             .as_array()
             .unwrap()
             .len(),
@@ -1525,7 +1540,7 @@ fn public_remark_allows_newlines_and_rejects_other_control_characters() {
         .save_node_options(&node.node_id, &mut multiline)
         .unwrap();
     assert_eq!(multiline.public_remark, "line one\nline two\nline three");
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert_eq!(
         state["nodes"][0]["public_remark"],
         "line one\nline two\nline three"
@@ -1613,7 +1628,7 @@ fn revoked_node_can_be_manually_removed_from_probe_and_alert_rule() {
     rule.enabled = false;
     storage.save_alert_rule(&mut rule).unwrap();
 
-    let state = storage.admin_state().unwrap();
+    let state = admin_state(&storage);
     assert_eq!(state["probes"][0]["node_ids"], json!([second.node_id]));
     assert_eq!(state["alert_rules"][0]["node_ids"], json!([]));
     assert_eq!(state["alert_rules"][0]["enabled"], false);

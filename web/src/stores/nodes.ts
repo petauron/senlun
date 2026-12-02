@@ -2,6 +2,7 @@ import type { Client, NodeProbe, NodeStatus } from '@/utils/rpc'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { parseNodeGroups } from '@/utils/groupHelper'
+import { compareNodeWeight } from '@/utils/nodeHelpers'
 
 /** 流量限制类型 */
 export type TrafficLimitType = 'up' | 'down' | 'min' | 'max' | 'sum'
@@ -317,7 +318,7 @@ const useNodesStore = defineStore('nodes', () => {
    * 按 weight 升序排序节点（weight 越小越靠前）
    */
   function sortNodesByWeight(): void {
-    nodes.value.sort((a, b) => a.weight - b.weight)
+    nodes.value.sort(compareNodeWeight)
   }
 
   /**

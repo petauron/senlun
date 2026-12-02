@@ -376,7 +376,7 @@ async fn validate(state: &AppState, input: &Input) -> Result<IpAddr, ApiError> {
     if !public_ip(ip) || uuid::Uuid::parse_str(&input.uuid).is_err() {
         return Err(ApiError::bad_request("invalid public IP or node"));
     }
-    let admin = state.database(Storage::admin_state).await?;
+    let admin = state.admin_state().await?;
     if admin["settings"]["ip_info_enabled"] != true {
         return Err(ApiError::bad_request("IP information is disabled"));
     }

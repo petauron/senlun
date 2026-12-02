@@ -11,6 +11,14 @@ export interface PriceTagItem {
   suffix?: string
 }
 
+export function compareNodeWeight(a: { weight: number }, b: { weight: number }): number {
+  return a.weight - b.weight
+}
+
+export function compareNodeAvailability(a: { online?: boolean }, b: { online?: boolean }): number {
+  return Number(b.online === true) - Number(a.online === true)
+}
+
 export function hasRegion(region: string | null | undefined): boolean {
   return Boolean(region?.trim())
 }

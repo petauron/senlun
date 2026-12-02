@@ -233,6 +233,12 @@ impl AppState {
         result.map_err(map_storage_error)
     }
 
+    async fn admin_state(&self) -> Result<Value, ApiError> {
+        let offline_after_seconds = self.offline_after_seconds;
+        self.database(move |storage| storage.admin_state(offline_after_seconds))
+            .await
+    }
+
     /// Evaluates monitoring rules and delivers at most four notifications to
     /// HTTPS channels explicitly configured and enabled by the administrator.
     ///
@@ -2175,7 +2181,10 @@ mod tests {
             .unwrap();
         assert_eq!(latest, full.sample_id);
         drop(db);
-        let admin = state.storage.admin_state().unwrap();
+        let admin = state
+            .storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap();
         assert_eq!(admin["nodes"][0]["traffic_used_up"], 42);
         state
             .storage
@@ -2525,10 +2534,15 @@ mod tests {
         }),Some(&secret.token))).await.unwrap();
         let enrolled: EnrollmentResponse =
             serde_json::from_value(response_json(response).await).unwrap();
-        let node = state.storage.admin_state().unwrap()["nodes"][0].clone();
+        let node = state
+            .storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap()["nodes"][0]
+            .clone();
         let mut node = node.as_object().unwrap().clone();
         for key in [
             "disabled",
+            "online",
             "traffic_used_up",
             "traffic_used_down",
             "selected_traffic",
