@@ -2402,7 +2402,10 @@ mod tests {
             .unwrap();
         assert_eq!(latest, full.sample_id);
         drop(db);
-        let admin = state.storage.admin_state().unwrap();
+        let admin = state
+            .storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap();
         assert_eq!(admin["nodes"][0]["traffic_used_up"], 42);
         state
             .storage
@@ -2816,7 +2819,11 @@ mod tests {
         }),Some(&secret.token))).await.unwrap();
         let enrolled: EnrollmentResponse =
             serde_json::from_value(response_json(response).await).unwrap();
-        let node = state.storage.admin_state().unwrap()["nodes"][0].clone();
+        let node = state
+            .storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap()["nodes"][0]
+            .clone();
         let mut node = node.as_object().unwrap().clone();
         for key in [
             "disabled",

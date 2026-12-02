@@ -32,8 +32,11 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 async fn admin_state(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let offline_after_seconds = state.offline_after_seconds;
     Ok(Json(
-        state.database(crate::storage::Storage::admin_state).await?,
+        state
+            .database(move |storage| storage.admin_state(offline_after_seconds))
+            .await?,
     ))
 }
 async fn settings(

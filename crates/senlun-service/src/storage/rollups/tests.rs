@@ -228,7 +228,9 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         .unwrap();
     assert!((merged.records[0]["cpu"].as_f64().unwrap() - 130.0 / 3.0).abs() < 1e-10);
     assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
+        storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap()["nodes"][0]["traffic_used_up"],
         300
     );
     storage
@@ -302,7 +304,9 @@ fn same_minute_restart_retry_and_continuation_preserve_counts_and_integer_ledger
         .unwrap();
     assert_eq!(after.coverage.source_points, 3);
     assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
+        storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap()["nodes"][0]["traffic_used_up"],
         200
     );
 }
@@ -325,7 +329,9 @@ fn abrupt_restart_can_lose_hot_history_but_not_the_committed_traffic_ledger() {
         .ingest(&token, &sample(start + 7000, 300, 600), start + 7000)
         .unwrap();
     assert_eq!(
-        storage.admin_state().unwrap()["nodes"][0]["traffic_used_up"],
+        storage
+            .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
+            .unwrap()["nodes"][0]["traffic_used_up"],
         200
     );
     assert_eq!(

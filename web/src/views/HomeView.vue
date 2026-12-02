@@ -14,6 +14,7 @@ import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { isNodeInGroup, parseNodeGroups } from '@/utils/groupHelper'
+import { compareNodeAvailability } from '@/utils/nodeHelpers'
 import { isRegionMatch } from '@/utils/regionHelper'
 
 defineOptions({ name: 'HomeView' })
@@ -99,11 +100,7 @@ const nodeList = computed(() => {
   if (!appStore.offlineNodesLast)
     return filtered
   // 稳定排序：在线节点在前、离线节点在后，组内保持原有顺序
-  return [...filtered].sort((a, b) => (a.online === b.online
-    ? 0
-    : a.online
-      ? -1
-      : 1))
+  return [...filtered].sort(compareNodeAvailability)
 })
 
 function getNodeItemTransitionKey(node: typeof nodesStore.nodes[number]): string {
