@@ -397,7 +397,11 @@ test('the detail history range drives resource and carrier charts', async ({ pag
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
   const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
-  for (const [label, hours] of [['6h', 6], ['1d', 24]] as const) {
+  const selections = [
+    ['6h', 6],
+    ['1d', 24],
+  ] as const
+  for (const [label, hours] of selections) {
     const carrierRequest = page.waitForRequest((req) => {
       const url = new URL(req.url())
       return /\/api\/v1\/nodes\/[^/]+\/probes$/.test(url.pathname) && url.searchParams.get('hours') === String(hours)
