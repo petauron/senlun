@@ -290,8 +290,7 @@ const hasStaleDerivedTrafficDetails = computed(() => {
   if (!node || !committed)
     return false
   const next = committed.submitted.draft
-  return (next.traffic_source ?? 'local') !== (node.traffic_source ?? 'local')
-    || next.traffic_limit_bytes !== node.traffic_limit_bytes
+  return next.traffic_limit_bytes !== node.traffic_limit_bytes
     || next.traffic_limit_type !== node.traffic_limit_type
     || next.traffic_reset_day !== node.traffic_reset_day
 })
@@ -2086,30 +2085,17 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
               </div>
               <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
                 <dt class="text-muted-foreground">
-                  流量来源
-                </dt>
-                <dd class="space-y-0.5 text-right">
-                  <p class="font-medium text-foreground">
-                    {{ summaryNode.traffic_source === 'provider' ? '服务商记录流量' : '本地网卡周期流量' }}
-                  </p>
-                  <p v-if="hasStaleDerivedTrafficDetails" class="text-xs text-muted-foreground">
-                    状态尚未重新同步；请点击上方“重新同步”获取新配置对应的服务端流量明细。
-                  </p>
-                  <p v-else class="text-xs text-muted-foreground">
-                    {{ trafficSelectionDetails(summaryNode.selected_traffic) }}
-                  </p>
-                </dd>
-              </div>
-              <div class="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
-                <dt class="text-muted-foreground">
                   本地周期额度
                 </dt>
                 <dd class="space-y-0.5 text-right">
                   <p class="font-medium text-foreground">
                     {{ formatNodeQuotaSummary(summaryNode) }}
                   </p>
-                  <p v-if="summaryNode.traffic_source === 'provider'" class="text-xs text-muted-foreground">
-                    仅用于本地统计，不代表服务商额度或计费周期
+                  <p v-if="hasStaleDerivedTrafficDetails" class="text-xs text-muted-foreground">
+                    状态尚未重新同步；请点击上方“重新同步”获取新配置对应的服务端流量明细。
+                  </p>
+                  <p v-else class="text-xs text-muted-foreground">
+                    {{ trafficSelectionDetails(summaryNode.selected_traffic) }}
                   </p>
                   <p v-if="hasStaleDerivedNextReset" class="text-xs text-muted-foreground">
                     本地下次重置：待重新同步后由服务端计算
@@ -2381,12 +2367,6 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
                       流量周期
                     </h3>
                     <div class="grid gap-4 sm:grid-cols-3">
-                      <label class="grid gap-1.5 text-sm sm:col-span-3">卡片、列表及额度告警的数据来源
-                        <SelectControl aria-label="流量数据来源" :model-value="draft.traffic_source ?? 'local'" :disabled="isNodeConfigLocked" :options="[{ value: 'local', label: '本地网卡周期流量' }, { value: 'provider', label: '服务商记录流量' }]" @update:model-value="draft.traffic_source = $event" />
-                      </label>
-                      <p class="text-xs text-muted-foreground sm:col-span-3">
-                        保存后同时应用于此节点的流量显示与额度告警。服务商未配置、过期或失败时不会切回本地；下列额度、计数方式及重置日只用于本地统计。切换会结束旧来源的阈值评估，不发送恢复通知。
-                      </p>
                       <p role="status" class="text-xs text-muted-foreground sm:col-span-3">
                         <template v-if="hasStaleDerivedTrafficDetails">
                           当前流量状态：尚未重新同步；请点击“重新同步”获取新配置对应的服务端明细。

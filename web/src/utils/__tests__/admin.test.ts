@@ -22,7 +22,6 @@ describe('node metadata updates', () => {
       auto_renewal: false,
       auto_extend_expiry: true,
       billing_utc_offset_minutes: 480,
-      traffic_source: 'local',
       traffic_limit_bytes: 1024,
       traffic_limit_type: 'sum',
       traffic_reset_day: 1,

@@ -172,7 +172,7 @@ test('Emerald maps mode renders the bundled world map with node counts', async (
   expect(asset.ok()).toBe(true)
 })
 
-test('home rates, capacity, provider usage and peer availability follow the same fast poll', async ({ page }) => {
+test('home rates, capacity, local traffic usage and peer availability follow the same fast poll', async ({ page }) => {
   const source = '00000000-0000-4000-8000-000000000401'
   const neighbor = '00000000-0000-4000-8000-000000000402'
   const peer = '00000000-0000-4000-8000-000000000403'
@@ -196,19 +196,6 @@ test('home rates, capacity, provider usage and peer availability follow the same
         status: 'ready',
         latency_ms: 17,
         expires_at_unix_ms: now + 600_000,
-      },
-      external_traffic: {
-        name: 'Provider A',
-        status: 'ok',
-        last_success_unix_ms: now,
-        snapshot: {
-          used_bytes: 2,
-          limit_bytes: 16,
-          up_bytes: 1,
-          down_bytes: 1,
-          fetched_at_unix_ms: now,
-          reset_at: null,
-        },
       },
     },
     {
@@ -262,19 +249,24 @@ test('home rates, capacity, provider usage and peer availability follow the same
       disk: version ? 16 : 64,
       disk_total: version ? 128 : 256,
       selected_traffic: {
-        source: 'provider',
-        provider_name: version ? 'Provider B' : 'Provider A',
+        source: 'local',
         status: version === 2
-          ? 'disabled'
+          ? 'no_data'
           : 'ready',
-        used_bytes: used,
+        used_bytes: version === 2
+          ? null
+          : used,
         limit_bytes: 32,
-        up_bytes: null,
-        down_bytes: null,
+        up_bytes: version === 2
+          ? null
+          : 4,
+        down_bytes: version === 2
+          ? null
+          : used - 4,
         percentage: version === 2
           ? null
           : used / 32 * 100,
-        last_success_unix_ms: now,
+        last_success_unix_ms: null,
         reset_at: null,
       },
     }
@@ -312,7 +304,6 @@ test('home rates, capacity, provider usage and peer availability follow the same
       const rows = document.querySelectorAll<HTMLTableRowElement>('[aria-label="地区节点速率"] tbody tr')
       const card = document.querySelector('[data-testid="node-card"] a[aria-label="查看 frame-source 节点详情"]')
         ?.closest('[data-testid="node-card"]')
-      const provider = card?.querySelector('[aria-label="服务商记录流量"]')
       const value = (element?: Element | null) => element?.textContent?.trim().replace(/\s+/g, ' ') ?? null
       return {
         headline,
@@ -324,10 +315,7 @@ test('home rates, capacity, provider usage and peer availability follow the same
         rows: Array.from(rows, row => Array.from(row.cells, cell => cell.textContent?.trim())),
         memory: value(card?.querySelector('[data-testid="memory-usage"]')),
         disk: value(card?.querySelector('[data-testid="disk-usage"]')),
-        usage: value(card?.querySelector('[role="group"][aria-label^="服务商流量，"]')),
-        providerVisible: provider?.checkVisibility() ?? false,
-        providerName: value(provider?.querySelector('[title]')),
-        providerUsage: value(provider?.querySelector('[data-testid="provider-usage"]')),
+        usage: value(card?.querySelector('[role="group"][aria-label^="本地流量，"]')),
         peer: value(card?.querySelector('[data-testid="peer-latency"]'))?.replace(/\s/g, ''),
         status: value(card?.querySelector('[role="status"][title]')),
       }
@@ -354,11 +342,8 @@ test('home rates, capacity, provider usage and peer availability follow the same
     memory: '32 B / 128 B',
     disk: '64 B / 256 B',
     usage: '8 B / 32B',
-    providerVisible: true,
-    providerName: '服务商流量 · Provider A',
-    providerUsage: '8 B / 32B',
     peer: '节点互测frame-peerTCP17ms',
-    status: '周期未知，按服务商快照计费值',
+    status: null,
   })
   const fastFrames = [
     {
@@ -370,10 +355,8 @@ test('home rates, capacity, provider usage and peer availability follow the same
         ['frame-source', '50 B/s', '60 B/s'],
         ['frame-neighbor', '离线', '—'],
       ],
-      providerVisible: true,
-      providerName: '服务商流量 · Provider B',
-      providerUsage: '12 B / 32B',
-      status: '周期未知，按服务商快照计费值',
+      usage: '12 B / 32B',
+      status: null,
     },
     {
       headline: '↑120↓140B/s',
@@ -384,10 +367,8 @@ test('home rates, capacity, provider usage and peer availability follow the same
         ['frame-source', '90 B/s', '100 B/s'],
         ['frame-neighbor', '30 B/s', '40 B/s'],
       ],
-      providerVisible: false,
-      providerName: null,
-      providerUsage: null,
-      status: '服务商同步已停用，显示上次值',
+      usage: '暂无用量 / 32B',
+      status: '尚无本周期本地采样',
     },
   ]
   for (const expected of fastFrames) {
@@ -401,7 +382,6 @@ test('home rates, capacity, provider usage and peer availability follow the same
       ...expanded,
       memory: '96 B / 256 B',
       disk: '16 B / 128 B',
-      usage: '12 B / 32B',
       peer: '节点互测暂无有效结果',
     })
   }

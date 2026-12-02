@@ -179,19 +179,9 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TrafficSource {
-    #[default]
-    Local,
-    Provider,
-}
-
 #[derive(Serialize)]
 pub(crate) struct SelectedTraffic {
-    pub source: TrafficSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) provider_name: Option<String>,
+    pub source: &'static str,
     pub status: &'static str,
     pub used_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
@@ -232,7 +222,6 @@ pub(crate) struct NodeOptions {
     pub billing_utc_offset_minutes: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_expiry_unix_ms: Option<u64>,
-    pub traffic_source: TrafficSource,
     pub traffic_limit_bytes: u64,
     pub traffic_limit_type: String,
     pub traffic_reset_day: u8,
@@ -614,9 +603,6 @@ impl Storage {
         options.ip_unlocks = previous
             .as_ref()
             .map_or_else(Vec::new, |old| old.ip_unlocks.clone());
-        let old_source = previous
-            .as_ref()
-            .map_or(TrafficSource::Local, |old| old.traffic_source);
         // Use stored transition state, never client-supplied internal fields.
         options.traffic_reset_transition = previous
             .as_ref()
@@ -628,13 +614,6 @@ impl Storage {
                 effective_at_ms: next_period_start(now, options.traffic_reset_day)
                     .ok_or(StorageError::InvalidInput("cannot calculate traffic reset"))?,
             });
-        }
-        if old_source != options.traffic_source {
-            crate::notifications::retire_traffic_evaluation(
-                &tx,
-                id,
-                crate::storage::unix_time_ms()?,
-            )?;
         }
         tx.execute("INSERT INTO node_options(node_id,data) VALUES(?1,?2) ON CONFLICT(node_id) DO UPDATE SET data=excluded.data",params![id,encode(options)?])?;
         configuration_audit(&tx, "node.metadata.update", id)?;
@@ -1493,114 +1472,42 @@ pub(crate) fn selected_traffic(
     options: Option<&NodeOptions>,
     now: u64,
 ) -> Result<SelectedTraffic, StorageError> {
-    let (local, external) = if options.is_some_and(|o| o.traffic_source == TrafficSource::Provider)
-    {
-        (
-            None,
-            crate::external_traffic::read_node_traffic_summary(db, node)?,
-        )
-    } else {
-        (local_usage(db, node, options, now)?, None)
-    };
-    Ok(select_traffic(options, now, local, external.as_ref()))
+    let local = local_usage(db, node, options, now)?;
+    Ok(select_traffic(options, local))
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn select_traffic(
-    options: Option<&NodeOptions>,
-    now: u64,
-    local: Option<(u64, u64)>,
-    external: Option<&crate::external_traffic::StoredTrafficSummary>,
-) -> SelectedTraffic {
-    let source = options.map_or(TrafficSource::Local, |options| options.traffic_source);
+fn select_traffic(options: Option<&NodeOptions>, local: Option<(u64, u64)>) -> SelectedTraffic {
+    let limit = options.map_or(0, |options| options.traffic_limit_bytes);
     let mut result = SelectedTraffic {
-        source,
-        provider_name: None,
-        status: "unconfigured",
+        source: "local",
+        status: "no_data",
         used_bytes: None,
-        limit_bytes: None,
+        limit_bytes: Some(limit),
         up_bytes: None,
         down_bytes: None,
         percentage: None,
         last_success_unix_ms: None,
         reset_at: None,
     };
-    if source == TrafficSource::Local {
-        let limit = options.map_or(0, |options| options.traffic_limit_bytes);
-        result.limit_bytes = Some(limit);
-        let Some((up, down)) = local else {
-            result.status = "no_data";
-            return result;
-        };
-        let used = match options.map_or("sum", |options| options.traffic_limit_type.as_str()) {
-            "up" => up,
-            "down" => down,
-            "min" => up.min(down),
-            "max" => up.max(down),
-            _ => up.saturating_add(down),
-        };
-        result.used_bytes = Some(used);
-        result.up_bytes = Some(up);
-        result.down_bytes = Some(down);
-        result.status = if limit > 0 { "ready" } else { "unlimited" };
-    } else {
-        let Some(summary) = external else {
-            return result;
-        };
-        apply_provider_traffic(&mut result, summary, now);
-    }
+    let Some((up, down)) = local else {
+        return result;
+    };
+    let used = match options.map_or("sum", |options| options.traffic_limit_type.as_str()) {
+        "up" => up,
+        "down" => down,
+        "min" => up.min(down),
+        "max" => up.max(down),
+        _ => up.saturating_add(down),
+    };
+    result.used_bytes = Some(used);
+    result.up_bytes = Some(up);
+    result.down_bytes = Some(down);
+    result.status = if limit > 0 { "ready" } else { "unlimited" };
     if result.status == "ready" {
-        result.percentage = result
-            .used_bytes
-            .zip(result.limit_bytes)
-            .map(|(used, limit)| used as f64 / limit as f64 * 100.0);
+        result.percentage = Some(used as f64 / limit as f64 * 100.0);
     }
     result
-}
-
-fn apply_provider_traffic(
-    result: &mut SelectedTraffic,
-    summary: &crate::external_traffic::StoredTrafficSummary,
-    now: u64,
-) {
-    if !summary.config_corrupt && summary.enabled && !summary.name.is_empty() {
-        result.provider_name = Some(summary.name.clone());
-    }
-    if !summary.snapshot_corrupt {
-        result.last_success_unix_ms =
-            (summary.last_success_ms > 0).then_some(unsigned(summary.last_success_ms));
-        if let Some(snapshot) = &summary.snapshot {
-            result.used_bytes = Some(snapshot.used_bytes);
-            result.limit_bytes = snapshot.limit_bytes;
-            result.up_bytes = Some(snapshot.up_bytes);
-            result.down_bytes = Some(snapshot.down_bytes);
-            result.reset_at.clone_from(&snapshot.reset_at);
-        }
-    }
-    let failed_status = summary.status != "ok" && summary.status != "pending";
-    result.status = if summary.config_corrupt {
-        "sync_failed"
-    } else if !summary.enabled {
-        "disabled"
-    } else if summary.status == "authentication_required"
-        || summary.status == "credential_unavailable"
-    {
-        "authentication_required"
-    } else if summary.snapshot_corrupt || failed_status {
-        "sync_failed"
-    } else if result.used_bytes.is_none() {
-        "no_data"
-    } else if summary.status != "ok"
-        || summary.last_success_ms <= 0
-        || unsigned(summary.last_success_ms) > now
-        || now.saturating_sub(unsigned(summary.last_success_ms)) > 90 * 60 * 1_000
-    {
-        "stale"
-    } else if result.limit_bytes.is_none_or(|limit| limit == 0) {
-        "quota_missing"
-    } else {
-        "ready"
-    };
 }
 
 fn selected_tasks<'a>(
@@ -1707,34 +1614,19 @@ pub(crate) fn dashboard_probe_tasks(db: &Connection) -> Result<Vec<ProbeDefiniti
 
 pub(crate) struct NodeMetadata {
     local: Option<(u64, u64)>,
-    external: Option<crate::external_traffic::StoredTrafficSummary>,
     pub(crate) selected: SelectedTraffic,
 }
 
 pub(crate) struct TrafficBatch {
     periods: HashMap<String, (i64, i64, i64)>,
-    external: HashMap<String, crate::external_traffic::StoredTrafficSummary>,
 }
 
 impl TrafficBatch {
-    // Statuses expose local counters even when the selected source is a provider.
-    // Clients expose configured external summaries even for locally billed nodes.
     pub(crate) fn load<'a>(
         db: &Connection,
-        nodes: impl Iterator<Item = (&'a str, Option<&'a NodeOptions>, bool)>,
-        clients: bool,
+        node_ids: impl Iterator<Item = &'a str>,
     ) -> Result<Self, StorageError> {
-        let mut local_ids = Vec::new();
-        let mut external_ids = Vec::new();
-        for (id, options, status) in nodes {
-            let provider = options.is_some_and(|o| o.traffic_source == TrafficSource::Provider);
-            if status || !provider {
-                local_ids.push(id);
-            }
-            if clients || provider {
-                external_ids.push(id);
-            }
-        }
+        let local_ids: Vec<&str> = node_ids.collect();
         let mut periods = HashMap::new();
         if !local_ids.is_empty() {
             let mut statement = db.prepare_cached(
@@ -1746,10 +1638,7 @@ impl TrafficBatch {
             })?;
             periods = rows.collect::<Result<_, _>>()?;
         }
-        Ok(Self {
-            periods,
-            external: crate::external_traffic::traffic_summaries(db, &external_ids)?,
-        })
+        Ok(Self { periods })
     }
 
     pub(crate) fn take(
@@ -1762,7 +1651,7 @@ impl TrafficBatch {
             .periods
             .remove(id)
             .and_then(|row| usage_for_cycle(row, options, now));
-        NodeMetadata::new(local, self.external.remove(id), options, now)
+        NodeMetadata::new(local, options)
     }
 }
 
@@ -1774,26 +1663,12 @@ impl NodeMetadata {
         now: u64,
     ) -> Result<Self, StorageError> {
         let local = local_usage(db, id, Some(options), now)?;
-        let external = if options.traffic_source == TrafficSource::Provider {
-            crate::external_traffic::read_node_traffic_summary(db, id)?
-        } else {
-            None
-        };
-        Ok(Self::new(local, external, Some(options), now))
+        Ok(Self::new(local, Some(options)))
     }
 
-    fn new(
-        local: Option<(u64, u64)>,
-        external: Option<crate::external_traffic::StoredTrafficSummary>,
-        options: Option<&NodeOptions>,
-        now: u64,
-    ) -> Self {
-        let selected = select_traffic(options, now, local, external.as_ref());
-        Self {
-            local,
-            external,
-            selected,
-        }
+    fn new(local: Option<(u64, u64)>, options: Option<&NodeOptions>) -> Self {
+        let selected = select_traffic(options, local);
+        Self { local, selected }
     }
 
     pub(crate) fn decorate_client(
@@ -1803,26 +1678,12 @@ impl NodeMetadata {
         extensions: Option<&Value>,
         include_selected: bool,
     ) {
-        if let Some(summary) = self.external.as_ref().filter(|s| s.enabled) {
-            let last_success = if summary.snapshot_corrupt {
-                0
-            } else {
-                unsigned(summary.last_success_ms)
-            };
-            value["external_traffic"] = json!({
-                "snapshot": summary.snapshot,
-                "name": summary.name,
-                "status": summary.status,
-                "last_success_unix_ms": last_success,
-            });
-        }
         if include_selected {
             value["selected_traffic"] = json!(self.selected);
         }
         if let Some(o) = options {
             crate::return_routes::decorate(o, value);
             crate::ip_unlock::decorate(o, value);
-            value["traffic_source"] = json!(o.traffic_source);
             value["name"] = json!(o.name);
             if !o.region.is_empty() {
                 value["region"] = json!(o.region);

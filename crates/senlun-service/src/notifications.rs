@@ -11,7 +11,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    control::{AlertRule, Channel, NodeOptions, TrafficBatch, TrafficSource, validate_webhook},
+    control::{AlertRule, Channel, NodeOptions, TrafficBatch, validate_webhook},
     storage::{Storage, StorageError},
 };
 
@@ -41,7 +41,6 @@ struct NodeState {
     memory: Option<f64>,
     disk: Option<f64>,
     traffic: Option<f64>,
-    traffic_source: TrafficSource,
     expiry: Option<u64>,
 }
 
@@ -305,25 +304,6 @@ impl Storage {
     }
 }
 
-// Source/resource edits end only current traffic evaluations, never monitoring history.
-pub(crate) fn retire_traffic_evaluation(
-    tx: &Transaction<'_>,
-    node_id: &str,
-    now: u64,
-) -> Result<(), StorageError> {
-    tx.execute("DELETE FROM alert_deliveries WHERE incident_id IN (SELECT i.id FROM alert_incidents i JOIN alert_rules r ON r.id=i.rule_id WHERE i.node_id=?1 AND json_extract(r.data,'$.metric')='traffic')", [node_id])?;
-    tx.execute(
-        "UPDATE alert_incidents
-         SET status='superseded',
-             message=message || ' [Traffic source changed; previous evaluation ended without recovery]',
-             updated_at_ms=?2,last_sent_at_ms=0,firing_notified=0,recovery_pending=0
-         WHERE node_id=?1 AND (status IN ('pending','firing') OR recovery_pending!=0)
-           AND rule_id IN (SELECT id FROM alert_rules WHERE json_extract(data,'$.metric')='traffic')",
-        params![node_id, integer(now)],
-    )?;
-    Ok(())
-}
-
 // Percentages are approximate display/threshold values; byte counters stay exact in storage.
 #[allow(clippy::cast_precision_loss)]
 fn load_nodes(
@@ -384,9 +364,6 @@ fn load_nodes(
                 memory: percentage(row.get(6)?, row.get(7)?),
                 disk: percentage(row.get(8)?, row.get(9)?),
                 traffic: None,
-                traffic_source: options
-                    .as_ref()
-                    .map_or(TrafficSource::Local, |o| o.traffic_source),
                 expiry: options.as_ref().and_then(NodeOptions::effective_expiry),
             },
         );
@@ -394,13 +371,7 @@ fn load_nodes(
             targets.push((id, options));
         }
     }
-    let mut batch = TrafficBatch::load(
-        db,
-        targets
-            .iter()
-            .map(|(id, o)| (id.as_str(), o.as_ref(), false)),
-        false,
-    )?;
+    let mut batch = TrafficBatch::load(db, targets.iter().map(|(id, _)| id.as_str()))?;
     for (id, options) in targets {
         if let Some(node) = nodes.get_mut(&id) {
             let selected = batch.take(&id, options.as_ref(), now_ms).selected;
@@ -601,7 +572,7 @@ fn evaluate_node(
     if incident.status == "pending" && ready {
         incident.status = "firing".into();
     }
-    let reason = alert_reason(&rule.metric, node.traffic_source);
+    let reason = alert_reason(&rule.metric);
     let message = format!("{}: {}: {reason}", node.name, rule.name);
     tx.execute(
         "UPDATE alert_incidents
@@ -636,15 +607,12 @@ fn evaluate_node(
     Ok(())
 }
 
-fn alert_reason(metric: &str, source: TrafficSource) -> &'static str {
+fn alert_reason(metric: &str) -> &'static str {
     match metric {
         "offline" => "node is offline",
         "cpu" => "CPU usage exceeded the configured threshold",
         "memory" => "memory usage exceeded the configured threshold",
         "disk" => "disk usage exceeded the configured threshold",
-        "traffic" if source == TrafficSource::Provider => {
-            "provider traffic usage exceeded the configured threshold"
-        }
         "traffic" => "local traffic usage exceeded the configured threshold",
         "expiry" => "node expiry is within the configured warning window",
         _ => "monitoring rule triggered",
@@ -871,7 +839,6 @@ mod tests {
             memory: Some(80.0),
             disk: None,
             traffic: Some(99.0),
-            traffic_source: TrafficSource::Local,
             expiry: Some(86_400_000),
         }
     }
@@ -920,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn nontraffic_rules_do_not_require_either_traffic_table() {
+    fn nontraffic_rules_do_not_require_traffic_table() {
         let (_dir, storage, _) = configured_storage();
         let mut disabled = rule("traffic");
         disabled.id.clear();
@@ -929,10 +896,7 @@ mod tests {
         storage
             .connection()
             .unwrap()
-            .execute_batch(
-                "DROP TABLE metrics.traffic_periods;
-                 DROP TABLE external_traffic_sources",
-            )
+            .execute_batch("DROP TABLE metrics.traffic_periods")
             .unwrap();
         storage.evaluate_alerts(110_000, 90_000).unwrap();
         assert_eq!(incident_status(&storage), "pending");
@@ -940,30 +904,32 @@ mod tests {
 
     #[test]
     fn mixed_rules_only_read_traffic_for_assigned_nodes() {
-        let (_dir, storage, provider) = configured_storage();
-        let local = crate::control_tests::enroll_node(&storage);
+        let (_dir, storage, assigned) = configured_storage();
+        let unassigned = crate::control_tests::enroll_node(&storage);
         let now = crate::storage::unix_time_ms().unwrap();
         storage
             .ingest(
-                &crate::storage::hash_token(&local.agent_token),
+                &crate::storage::hash_token(&unassigned.agent_token),
                 &crate::control_tests::sample(now, 0, 0),
                 now,
             )
             .unwrap();
-        storage
-            .save_node_options(
-                &provider,
-                &mut NodeOptions {
-                    name: "provider".into(),
-                    currency: "USD".into(),
-                    traffic_source: TrafficSource::Provider,
-                    traffic_limit_type: "sum".into(),
-                    traffic_reset_day: 1,
-                    ..NodeOptions::default()
-                },
-            )
-            .unwrap();
-        set_provider_traffic(&storage, &provider, 95, now, "ok");
+        for id in [&assigned, &unassigned.node_id] {
+            storage
+                .save_node_options(
+                    id,
+                    &mut NodeOptions {
+                        name: "node".into(),
+                        currency: "USD".into(),
+                        traffic_limit_bytes: 100,
+                        traffic_limit_type: "sum".into(),
+                        traffic_reset_day: 1,
+                        ..NodeOptions::default()
+                    },
+                )
+                .unwrap();
+            set_local_traffic(&storage, id, 95, now);
+        }
         let mut cpu = rule("cpu");
         cpu.id.clear();
         cpu.threshold = 5.0;
@@ -972,31 +938,15 @@ mod tests {
         let mut traffic = rule("traffic");
         traffic.id.clear();
         traffic.duration_seconds = 0;
-        traffic.node_ids.push(provider.clone());
+        traffic.node_ids.push(assigned.clone());
         storage.save_alert_rule(&mut traffic).unwrap();
-        // The unassigned local ledger must never be opened, even with a site-wide CPU rule.
-        storage
-            .connection()
-            .unwrap()
-            .execute("DROP TABLE metrics.traffic_periods", [])
-            .unwrap();
         storage.evaluate_alerts(now, 90_000).unwrap();
         assert_eq!(incident_flags(&storage, &traffic.id).0, "firing");
         assert_eq!(incident_flags(&storage, &cpu.id).0, "firing");
         let db = storage.connection().unwrap();
-        let usage = |time| {
-            let nodes = load_nodes(&db, time, &[cpu.clone(), traffic.clone()]).unwrap();
-            assert_eq!(nodes[&local.node_id].traffic, None);
-            nodes[&provider].traffic
-        };
-        assert_eq!(usage(now + 90 * 60 * 1000), Some(95.0));
-        assert_eq!(usage(now + 90 * 60 * 1000 + 1), None);
-        db.execute(
-            "UPDATE external_traffic_sources SET snapshot='broken' WHERE node_id=?1",
-            [&provider],
-        )
-        .unwrap();
-        assert_eq!(usage(now), None);
+        let nodes = load_nodes(&db, now, &[cpu, traffic]).unwrap();
+        assert_eq!(nodes[&unassigned.node_id].traffic, None);
+        assert_eq!(nodes[&assigned].traffic, Some(95.0));
     }
 
     #[test]
@@ -1674,53 +1624,22 @@ mod tests {
         );
     }
 
-    fn set_provider_traffic(
-        storage: &Storage,
-        node_id: &str,
-        used_bytes: u64,
-        ts: u64,
-        status: &str,
-    ) {
-        let config_json = json!({
-            "name": "provider-a",
-            "enabled": true,
-            "auth_mode": "none",
-            "traffic_url": "https://example.invalid/usage",
-            "login_url": "",
-            "refresh_url": "",
-            "username_field": "",
-            "password_field": "",
-            "refresh_token_field": "",
-            "access_pointer": "",
-            "refresh_pointer": "",
-            "up_pointer": "/up",
-            "down_pointer": "/down",
-            "used_pointer": "/used",
-            "limit_pointer": "/limit",
-            "limit_unit": "bytes",
-            "reset_pointer": "",
-        })
-        .to_string();
-        let snapshot_json = json!({
-            "up_bytes": used_bytes / 2,
-            "down_bytes": used_bytes - used_bytes / 2,
-            "used_bytes": used_bytes,
-            "limit_bytes": 100,
-            "reset_at": null,
-            "fetched_at_unix_ms": ts,
-        })
-        .to_string();
+    fn set_local_traffic(storage: &Storage, node_id: &str, used_bytes: u64, ts: u64) {
+        let cycle = crate::control::period_start(ts, 1);
+        let up = used_bytes / 2;
+        let down = used_bytes - up;
         storage
             .connection()
             .unwrap()
             .execute(
-                "INSERT INTO external_traffic_sources(
-                     node_id,config,credential,snapshot,last_attempt_ms,last_success_ms,generation,status
-                 ) VALUES(?1,?2,X'',?3,?4,?4,'gen-1',?5)
+                "INSERT INTO metrics.traffic_periods(
+                     node_id,cycle_start_ms,raw_up,raw_down,used_up,used_down
+                 ) VALUES(?1,?2,?3,?4,?3,?4)
                  ON CONFLICT(node_id) DO UPDATE SET
-                     snapshot=excluded.snapshot,last_attempt_ms=excluded.last_attempt_ms,
-                     last_success_ms=excluded.last_success_ms,status=excluded.status",
-                params![node_id, config_json, snapshot_json, integer(ts), status],
+                     cycle_start_ms=excluded.cycle_start_ms,
+                     raw_up=excluded.raw_up,raw_down=excluded.raw_down,
+                     used_up=excluded.used_up,used_down=excluded.used_down",
+                params![node_id, integer(cycle), integer(up), integer(down)],
             )
             .unwrap();
     }
@@ -1737,7 +1656,7 @@ mod tests {
             id: node_id.clone(),
             name: "traffic-node".into(),
             currency: "USD".into(),
-            traffic_source: TrafficSource::Provider,
+            traffic_limit_bytes: 100,
             traffic_limit_type: "sum".into(),
             traffic_reset_day: 1,
             ..NodeOptions::default()
@@ -1745,7 +1664,7 @@ mod tests {
         storage.save_node_options(&node_id, &mut options).unwrap();
         let mut traffic_rule = rule("traffic");
         traffic_rule.id.clear();
-        traffic_rule.name = "provider-quota".into();
+        traffic_rule.name = "local-quota".into();
         traffic_rule.node_ids = vec![node_id.clone()];
         traffic_rule.threshold = 50.0;
         traffic_rule.duration_seconds = 0;
@@ -1755,21 +1674,23 @@ mod tests {
 
         // Fire and deliver initial firing notification, then enqueue a cooldown reminder.
         set_node_seen(&storage, &node_id, 100_000);
-        set_provider_traffic(&storage, &node_id, 90, 100_000, "ok");
+        set_local_traffic(&storage, &node_id, 90, 100_000);
         storage.evaluate_alerts(100_000, 90_000).unwrap();
         let first = storage.pending_deliveries(100_000).unwrap().pop().unwrap();
         storage.delivery_result(&first.id, true, 100_001).unwrap();
 
         set_node_seen(&storage, &node_id, 161_000);
-        set_provider_traffic(&storage, &node_id, 90, 161_000, "ok");
+        set_local_traffic(&storage, &node_id, 90, 161_000);
         storage.evaluate_alerts(161_000, 90_000).unwrap();
         assert_eq!(
             incident_flags(&storage, &traffic_rule.id),
             ("firing".into(), 161_000, 1, 0)
         );
 
-        // Temporary unknown state cancels the queued reminder but preserves firing_notified.
-        set_provider_traffic(&storage, &node_id, 90, 161_000, "provider_unavailable");
+        // Temporary unknown state (no quota configured) cancels the queued reminder
+        // while preserving firing_notified.
+        options.traffic_limit_bytes = 0;
+        storage.save_node_options(&node_id, &mut options).unwrap();
         storage.evaluate_alerts(162_000, 90_000).unwrap();
         assert_eq!(
             incident_flags(&storage, &traffic_rule.id),
@@ -1778,7 +1699,9 @@ mod tests {
         assert!(storage.pending_deliveries(162_000).unwrap().is_empty());
 
         // Returning to a known healthy percentage must still send recovery.
-        set_provider_traffic(&storage, &node_id, 10, 163_000, "ok");
+        options.traffic_limit_bytes = 100;
+        storage.save_node_options(&node_id, &mut options).unwrap();
+        set_local_traffic(&storage, &node_id, 10, 163_000);
         storage.evaluate_alerts(163_000, 90_000).unwrap();
         assert_eq!(
             incident_flags(&storage, &traffic_rule.id),
