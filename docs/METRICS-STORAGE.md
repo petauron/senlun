@@ -92,17 +92,11 @@ when the point budget requires it. Load coverage reports the coarsest archived
 resolution as `source_resolution_ms` when present. Probe results report the
 per-record resolution and the coarsest source resolution for the chart.
 
-## Migration, cleanup and recovery
+## Schema, cleanup and recovery
 
-The forward-only control/metrics schema pair is **12 / 3**. Before upgrading a
-released store, startup creates a private, matched backup of both databases and
-their identity/version manifest. The tier upgrade creates the archive tables
-and commits both schema markers atomically under exclusive rollback journals
-with FULL durability. Existing minutes remain readable immediately and are
-promoted during regular maintenance. Older schema pairs go through the
-existing raw-to-minute conversion before this upgrade.
-Invalid source data, full databases and integrity failures fail closed. There is
-no automatic downgrade.
+The control/metrics schema pair is **15 / 5**. Fresh databases initialize
+directly at `15 / 5`; unknown newer versions and unsupported legacy schemas fail
+closed. There is no automatic downgrade.
 
 History pruning runs separately from ingestion. Deletion of nodes/tasks also
 removes both hot and persisted monitoring data. Deleted raw pages become reusable

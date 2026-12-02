@@ -46,4 +46,4 @@ VOLUME ["/var/lib/senlun"]
 EXPOSE 8080
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/senlun-service"]
-CMD ["migrate-and-serve"]
+CMD ["serve"]

@@ -144,7 +144,7 @@ OAuth session. All POST calls preserve cookies and send `Origin` and
 
 | Endpoint | JSON request | Success |
 | --- | --- | --- |
-| `POST /api/auth/setup` | `{token, username, password}` | Status object and session cookie |
+| `POST /api/auth/setup` | `{username, password}` | Status object and session cookie |
 | `POST /api/auth/login` | `{username, password, code?}` | Status object and session cookie |
 | `POST /api/auth/logout` | `{}` | `{ok:true}` and cleared session cookie |
 | `POST /api/auth/password` | `{current_password, new_password, code?}` | `{ok:true}` and all sessions revoked |
@@ -165,9 +165,8 @@ existing migrated database and fails closed when its tables are absent.
 
 `deploy/service.env.example` documents systemd settings. The initial-setup Compose
 example is `deploy/docker-compose.yml`; it requires an explicitly selected image
-built from this revision and an HTTPS public origin. Older releases may still
-require an initialization token. OAuth entries remain commented until explicitly
-configured.
+built from this revision and an HTTPS public origin. OAuth entries remain
+commented until explicitly configured.
 
 Implementation references: [RustCrypto Argon2](https://docs.rs/argon2/0.5.3/argon2/),
 [totp-rs](https://github.com/constantoine/totp-rs), and

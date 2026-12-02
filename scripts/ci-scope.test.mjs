@@ -78,7 +78,7 @@ function release(overrides = {}) {
 }
 
 test('documentation, deploy tooling and untested packaging notices select no code jobs', () => {
-  const scope = classifyPaths(['docs/MONITORING.md', 'README.md', 'deploy/install-systemd.sh', '.env.example', 'compat/luminaplus/LICENSE', 'scripts/benchmark-storage.py', 'scripts/brand-names.test.mjs']);
+  const scope = classifyPaths(['docs/MONITORING.md', 'README.md', 'deploy/install-systemd.sh', '.env.example', '.editorconfig']);
   assert.deepEqual(jobs(scope), []);
 });
 
@@ -150,11 +150,7 @@ test('dependency and toolchain changes add security and container packaging cove
   assert.equal(classifyPaths(['scripts/rust-licenses.mjs']).stdlibLicenses, true);
 });
 
-test('test-consumed assets and Web-dependent release tests keep their coverage', () => {
-  const theme = classifyPaths(['compat/luminaplus/LuminaPlus-v1.3.5-senlun.zip']);
-  assert.deepEqual(jobs(theme), ['e2e', 'rust']);
-  assert.equal(theme.rustPackages, '-p senlun-service');
-  assert.deepEqual(theme.e2eProjects, DESKTOP_E2E_PROJECTS);
+test('Web-dependent release tests keep their coverage', () => {
   assert.deepEqual(jobs(classifyPaths(['scripts/release-source.mjs'])), ['web']);
 });
 

@@ -169,17 +169,6 @@ No full-process cache or arbitrary command facility is maintained. The default
 host-reporting interval is three seconds, adjustable centrally within 1–300 seconds.
 Size retention and database capacity for the chosen interval before production use.
 
-## Upgrade boundary
-
-Database schema v3 is forward-only and requires a successful private SQLite backup
-before migration. Enrollment/credential protocol remains v2; config and probes are
-separately versioned schema v1. Upgrade the Service before Agents, after configuring
-the public URL and bootstrap token. A rollback to a schema-v2 Service requires
-stopping writers and restoring its pre-migration backup, not opening the v3 database
-with the old executable. Do not publish this branch until its added local/CI
-regressions and regenerated Web/license assets have been validated.
-
-
 ## Shanghai return routes and Net.Coffee scores
 
 The built-in node card, list and detail keep their existing tags and periodic

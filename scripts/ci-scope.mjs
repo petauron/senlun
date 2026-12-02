@@ -41,16 +41,11 @@ const RULES = [
   { match: prefix('.github/workflows/'), jobs: FULL },
   { match: exact('.github/dependabot.yml', 'scripts/ci-scope.mjs', 'scripts/ci-scope.test.mjs', '.gitignore'), jobs: FULL },
   // Fast repository checks for these files run unconditionally in `changes`.
-  { match: exact('.env.example', 'scripts/brand-names.test.mjs'), jobs: [] },
+  { match: exact('.env.example', '.editorconfig'), jobs: [] },
   { match: prefix('deploy/'), jobs: [] },
   // Release-source tests need the Web toolchain's YAML parser and also assert on
   // the Agent publication script, Release Please config and both Dockerfiles.
   { match: exact('scripts/release-source.mjs', 'scripts/release-source.test.mjs', 'scripts/publish-agent-draft.sh'), jobs: ['web'] },
-  // The Service compiles and serves the bundled theme package in its tests.
-  { match: path => /^compat\/luminaplus\/.+\.zip$/.test(path), jobs: ['rust', 'e2e'], crate: 'senlun-service', e2e: 'desktop' },
-  // Manual tools and remaining release packaging have no CI-executable coverage.
-  { match: exact('scripts/benchmark-storage.py', '.editorconfig'), jobs: [] },
-  { match: prefix('compat/'), jobs: [] },
   { match: exact('web/UPSTREAM.md', 'web/THIRD_PARTY_NOTICES.md'), jobs: ['web'] },
   { match: path => /^web\/LICENSE\./.test(path), jobs: ['web'] },
   { match: prefix('docs/', '.github/ISSUE_TEMPLATE/'), jobs: [] },

@@ -1,8 +1,5 @@
 # Senlun
 
-Formerly Pulse. See [the in-place brand migration](BRANDING.md) before upgrading
-an existing installation. Names change; node identity and history stay intact.
-
 Senlun is a focused, self-hosted server health monitor built for low and predictable memory usage.
 
 The project consists of a Rust Service, a Rust Agent, a shared versioned protocol, and a static Web interface derived directly from Komari Theme Emerald. Its scope intentionally excludes general server administration.
@@ -49,10 +46,9 @@ Senlun now provides an end-to-end monitoring path:
 
 Published `0.x` releases also include administrator setup/login, private reads,
 TOTP and optional GitHub OAuth, an Emerald management area, bounded network probes,
-alerts, asset fields, monthly traffic accounting, optional extended metrics,
-administrator-installed Komari-style theme bundles, and a bounded read-only
-monitoring API compatibility layer. See [authentication setup](docs/AUTH.md),
-[monitoring administration](docs/MONITORING.md), and [theme support](docs/THEMES.md).
+alerts, asset fields, monthly traffic accounting, and optional extended metrics.
+See [authentication setup](docs/AUTH.md) and
+[monitoring administration](docs/MONITORING.md).
 
 ### Run the Service
 
@@ -111,9 +107,9 @@ with the bundled systemd installer, or the Service image with Docker Compose.
 Follow [the standalone installation guide](docs/STANDALONE.md) for the complete
 Service → administrator → Agent flow. Vastora is an optional package manager:
 it installs and upgrades artifacts and publishes access entries; Senlun owns
-its accounts, enrollment, monitoring settings, themes and data.
+its accounts, enrollment, monitoring settings and data.
 
-Official Linux binary archives use a Debian 12 (glibc 2.36) runtime baseline. Both the Service and Agent must start in a clean Debian 12 runtime in CI and release jobs. For musl-based distributions or older runtimes, use the container or build from source.
+Official Linux binary archives build `senlun-service` against a Debian 12 (glibc 2.36) runtime baseline and `senlun-agent` as a static musl binary. Both binaries are verified in CI and release jobs. For non-glibc Service environments, use the container or build from source.
 
 Each release publishes archives containing both binaries, systemd units, and reversible install/rollback scripts, alongside checksums, provenance attestations, and SPDX SBOMs. A non-root Service container is also available. See [docs/OPERATIONS.md](docs/OPERATIONS.md) for deployment, TLS/access-control, enrollment, credential rotation/revocation, backup/restore, upgrade, rollback, and uninstall procedures.
 
