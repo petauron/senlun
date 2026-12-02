@@ -245,6 +245,29 @@ impl Storage {
                 rollups::tiers::migrate(&transaction)?;
             }
             if version < 13 {
+                let now = to_i64(unix_time_ms()?)?;
+                transaction.execute(
+                    "DELETE FROM alert_deliveries
+                     WHERE incident_id IN (
+                         SELECT i.id
+                         FROM alert_incidents i
+                         JOIN alert_rules r ON r.id = i.rule_id
+                         JOIN node_options o ON o.node_id = i.node_id
+                         WHERE json_extract(r.data, '$.metric') = 'traffic'
+                           AND json_extract(o.data, '$.traffic_source') = 'provider'
+                     )",
+                    [],
+                )?;
+                transaction.execute(
+                    "UPDATE alert_incidents
+                     SET status='superseded',
+                         message=message || ' [External traffic removed; previous evaluation ended without recovery]',
+                         updated_at_ms=?1,last_sent_at_ms=0,firing_notified=0,recovery_pending=0
+                     WHERE (status IN ('pending','firing') OR recovery_pending!=0)
+                       AND rule_id IN (SELECT id FROM alert_rules WHERE json_extract(data,'$.metric')='traffic')
+                       AND node_id IN (SELECT node_id FROM node_options WHERE json_extract(data,'$.traffic_source')='provider')",
+                    [now],
+                )?;
                 transaction.execute_batch(
                     "DROP TABLE IF EXISTS external_traffic_sources;
                      UPDATE node_options

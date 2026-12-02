@@ -247,6 +247,7 @@ fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
     let path = directory.path().join("senlun.db");
     let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
     let enrolled = crate::control_tests::enroll_node(&storage);
+    let local_node = crate::control_tests::enroll_node(&storage);
     {
         let db = storage.connection().unwrap();
         db.execute_batch(
@@ -278,6 +279,46 @@ fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
             ],
         )
         .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO node_options(node_id,data) VALUES(?1,?2)",
+            [
+                local_node.node_id.as_str(),
+                r#"{"name":"Node B","currency":"USD","traffic_source":"local","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":1}"#,
+            ],
+        )
+        .unwrap();
+        let channel = r#"{"id":"ch-1","name":"wh","kind":"webhook","url":"https://example.invalid/wh","enabled":true}"#;
+        let rule = r#"{"id":"rule-traffic","name":"quota","node_ids":[],"metric":"traffic","threshold":80.0,"duration_seconds":0,"cooldown_seconds":60,"channel_ids":["ch-1"],"enabled":true}"#;
+        db.execute("INSERT INTO alert_channels(id,data) VALUES('ch-1',?1)", [channel])
+            .unwrap();
+        db.execute("INSERT INTO alert_rules(id,data) VALUES('rule-traffic',?1)", [rule])
+            .unwrap();
+        db.execute(
+            "INSERT INTO alert_incidents(
+                 id,node_id,rule_id,status,message,opened_at_ms,updated_at_ms,last_sent_at_ms,firing_notified,recovery_pending
+             ) VALUES('inc-provider',?1,'rule-traffic','firing','Node A: quota',1000,2000,1500,1,0)",
+            [&enrolled.node_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO alert_incidents(
+                 id,node_id,rule_id,status,message,opened_at_ms,updated_at_ms,last_sent_at_ms,firing_notified,recovery_pending
+             ) VALUES('inc-local',?1,'rule-traffic','firing','Node B: quota',1000,2000,1500,1,0)",
+            [&local_node.node_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO alert_deliveries(id,incident_id,channel_id,payload,attempts,next_attempt_ms,created_at_ms)
+             VALUES('del-provider','inc-provider','ch-1','{}',0,2000,1500)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO alert_deliveries(id,incident_id,channel_id,payload,attempts,next_attempt_ms,created_at_ms)
+             VALUES('del-local','inc-local','ch-1','{}',0,2000,1500)",
+            [],
+        )
+        .unwrap();
     }
     drop(storage);
 
@@ -301,10 +342,45 @@ fn schema_thirteen_migration_removes_external_traffic_table_and_node_option() {
         assert!(options.get("traffic_source").is_none());
         assert_eq!(options["traffic_limit_bytes"], 500);
         assert_eq!(options["traffic_reset_day"], 15);
+
+        let provider_inc: (String, i64, i64, i64) = db
+            .query_row(
+                "SELECT status,last_sent_at_ms,firing_notified,recovery_pending
+                 FROM alert_incidents WHERE id='inc-provider'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(provider_inc, ("superseded".into(), 0, 0, 0));
+
+        let local_inc: (String, i64, i64, i64) = db
+            .query_row(
+                "SELECT status,last_sent_at_ms,firing_notified,recovery_pending
+                 FROM alert_incidents WHERE id='inc-local'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(local_inc, ("firing".into(), 1500, 1, 0));
+
+        let remaining_deliveries: Vec<String> = db
+            .prepare("SELECT id FROM alert_deliveries ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining_deliveries, vec!["del-local"]);
     }
     let state = migrated.admin_state().unwrap();
-    assert_eq!(state["nodes"][0]["traffic_limit_bytes"], 500);
-    assert_eq!(state["nodes"][0]["selected_traffic"]["source"], "local");
+    let provider_node = state["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == enrolled.node_id)
+        .unwrap();
+    assert_eq!(provider_node["traffic_limit_bytes"], 500);
+    assert_eq!(provider_node["selected_traffic"]["source"], "local");
     drop(migrated);
 
     let backups = migration_backups(directory.path());

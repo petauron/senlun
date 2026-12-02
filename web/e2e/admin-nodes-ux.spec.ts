@@ -40,7 +40,7 @@ function buildSyntheticNodes(baseNode: Record<string, unknown>, extraCount = 0) 
     name: `Scroll Node ${index + 1}`,
     region: 'EU',
     group: 'Europe',
-    hidden: true,
+    hidden: false,
     disabled: false,
     public_remark: `Synthetic list item ${index + 1}`,
   }))
@@ -98,6 +98,7 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.getByRole('button', { name: '生成一次性注册令牌' })).toBeHidden()
 
   const searchInput = page.getByLabel('搜索节点')
+  const regionFilter = page.getByRole('combobox', { name: '地区', exact: true })
   const statusFilter = page.getByRole('combobox', { name: '节点状态', exact: true })
   await statusFilter.click()
   await expect(page.getByRole('option', { name: '全部', exact: true })).toBeVisible()
@@ -155,8 +156,8 @@ test('node management supports searchable/filterable workflows, context restorat
     await expect(page.getByRole('status').filter({ hasText: '已重新同步最新状态' })).toBeVisible()
 
     // Viewing monitor (/instance/:id) and navigating back restores search, filter, and selected non-first node context.
-    await statusFilter.click()
-    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
+    await regionFilter.click()
+    await page.getByRole('option', { name: 'EU · 欧盟（14）', exact: true }).click()
     await searchInput.fill('Scroll Node 12')
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
@@ -165,7 +166,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.goBack()
     await expect(page).toHaveURL(/section=nodes&node=dd000021-/)
     await expect(searchInput).toHaveValue('Scroll Node 12')
-    await expect(statusFilter).toContainText('已隐藏')
+    await expect(regionFilter).toContainText('EU · 欧盟')
     await expect(page.getByRole('heading', { name: 'Scroll Node 12', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '清空', exact: true }).click()
     await list.getByRole('button', { name: /Alpha SG/ }).click()
@@ -177,9 +178,9 @@ test('node management supports searchable/filterable workflows, context restorat
     const listOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     expect(listOverflow).toBeLessThanOrEqual(0)
 
-    await statusFilter.click()
-    await page.getByRole('option', { name: '已隐藏', exact: true }).click()
-    await expect(statusFilter).toContainText('已隐藏')
+    await regionFilter.click()
+    await page.getByRole('option', { name: 'EU · 欧盟（14）', exact: true }).click()
+    await expect(regionFilter).toContainText('EU · 欧盟')
     await searchInput.fill('Scroll Node')
     await expect(list.getByRole('button')).toHaveCount(14)
 
@@ -229,7 +230,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await backButton.click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(statusFilter).toContainText('已隐藏')
+    await expect(regionFilter).toContainText('EU · 欧盟')
     await expect(page.getByRole('status').filter({ hasText: '已保存节点「Scroll Node 12」' })).toBeVisible()
     const returnedButton = list.getByRole('button', { name: /Scroll Node 12/ })
     await expect(returnedButton).toBeFocused()
@@ -250,7 +251,7 @@ test('node management supports searchable/filterable workflows, context restorat
     await page.getByRole('button', { name: '返回节点列表' }).click()
     await expect(page).toHaveURL('/admin?section=nodes')
     await expect(searchInput).toHaveValue('Scroll Node')
-    await expect(statusFilter).toContainText('已隐藏')
+    await expect(regionFilter).toContainText('EU · 欧盟')
     await expect(list.getByRole('button', { name: /Scroll Node 12/ })).toBeFocused()
     await list.getByRole('button', { name: /Scroll Node 12/ }).click()
   }
@@ -900,7 +901,7 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
       await page.goto('/admin?section=nodes&node=30000028-0000-0000-0000-000000000000')
       await expect(page.getByRole('heading', { name: 'Fleet EU 3', exact: true })).toBeVisible()
       await expect(page.getByText('30000028', { exact: true })).toBeVisible()
-      await expect(page.getByText('本地网卡周期流量', { exact: true })).toBeVisible()
+      await expect(page.getByText('本地周期额度', { exact: true })).toBeVisible()
       const eu3Row = list.getByRole('button', { name: /Fleet EU 3/ })
       await expect(eu3Row).toHaveAttribute('aria-current', 'true')
       await expect.poll(async () => {
