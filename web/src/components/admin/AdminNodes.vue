@@ -2552,10 +2552,10 @@ async function resyncDanger(entry?: PendingUncertainDangerLock): Promise<void> {
         <p v-else-if="activeConfirmUncertain" role="alert" class="text-sm text-destructive">
           {{ formatPendingAlert(activeConfirmUncertain.message, activeConfirmUncertain.resyncError) }}
         </p>
-        <p v-else-if="dangerError" role="alert" class="text-sm text-destructive">
+        <p v-else-if="confirmTarget && dangerError" role="alert" class="text-sm text-destructive">
           {{ dangerError }}
         </p>
-        <p v-if="!confirmTargetInvalidReason && !activeConfirmUncertain && dangerSuccess" role="status" class="text-sm text-success">
+        <p v-if="confirmTarget && !confirmTargetInvalidReason && !activeConfirmUncertain && dangerSuccess" role="status" class="text-sm text-success">
           {{ dangerSuccess }}
         </p>
         <DialogFooter>

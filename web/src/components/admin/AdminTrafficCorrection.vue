@@ -139,13 +139,13 @@ async function save(): Promise<void> {
           <DialogTitle>校正本周期本地流量</DialogTitle>
           <DialogDescription>{{ node.name }} · {{ node.id }}。只修改当前周期累计，不修改运营商用量、历史、额度、重置日或 Agent 原始计数。</DialogDescription>
         </DialogHeader>
-        <p v-if="error" role="alert" class="text-sm text-destructive">
+        <p v-if="opened && error" role="alert" class="text-sm text-destructive">
           {{ error }}
         </p>
-        <p v-if="error && !context" class="text-sm text-muted-foreground">
+        <p v-if="opened && error && !context" class="text-sm text-muted-foreground">
           请刷新采样并确认当前值；请求超时时也可能已保存，勿直接重复提交。
         </p>
-        <p v-if="busy" role="status" class="text-sm text-muted-foreground">
+        <p v-if="opened && busy" role="status" class="text-sm text-muted-foreground">
           正在处理…
         </p>
         <Button type="button" variant="outline" class="min-h-11 w-fit" :disabled="busy" @click="load()">

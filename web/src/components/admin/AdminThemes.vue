@@ -825,10 +825,10 @@ onBeforeUnmount(() => {
         <p v-else-if="activeRemovingUncertain" role="alert" class="text-sm text-destructive">
           {{ formatPendingAlert(activeRemovingUncertain.message, activeRemovingUncertain.resyncError) }}
         </p>
-        <p v-else-if="deleteError" role="alert" class="text-sm text-destructive">
+        <p v-else-if="removingTarget && deleteError" role="alert" class="text-sm text-destructive">
           {{ deleteError }}
         </p>
-        <p v-if="!removingTargetBlockedReason && !activeRemovingUncertain && deleteSuccess" role="status" class="text-sm text-success">
+        <p v-if="removingTarget && !removingTargetBlockedReason && !activeRemovingUncertain && deleteSuccess" role="status" class="text-sm text-success">
           {{ deleteSuccess }}
         </p>
         <DialogFooter>
@@ -836,7 +836,7 @@ onBeforeUnmount(() => {
             取消
           </Button>
           <Button
-            v-if="showDialogResync && !removingTargetBlockedReason"
+            v-if="removingTarget && showDialogResync && !removingTargetBlockedReason"
             type="button"
             variant="outline"
             class="min-h-11"
