@@ -40,11 +40,23 @@ export interface SelectedTraffic {
   reset_at: string | null
 }
 
+export type IpClassificationType = 'native' | 'broadcast' | 'anycast' | 'unknown'
+export type IpClassificationSource = 'provider_verdict' | 'country_comparison' | 'unavailable'
+
+export interface IpClassification {
+  type: IpClassificationType
+  label: string
+  geolocated_country_code?: string | null
+  registered_country_code?: string | null
+  source?: IpClassificationSource | null
+}
+
 export interface IpScore {
   family: 4 | 6
   score: number | null
   provider: string
   updated_at_unix_ms: number | null
+  classification?: IpClassification | null
 }
 
 export interface ReturnRoute {
