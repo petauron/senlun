@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.4...senlun-agent-v0.3.0) (2026-12-02)
+
+
+### Features
+
+* **release:** package the independent Senlun Agent release ([8fed987](https://github.com/petauron/senlun/commit/8fed9879bd7dd47ad811e3921fbe7301114d1ee4))
+
+
+### Bug Fixes
+
+* **agent:** require google probe signal before reporting google unlock normal ([#420](https://github.com/petauron/senlun/issues/420)) ([75f1518](https://github.com/petauron/senlun/commit/75f15188d833e2d0f9bcb123333223dba9092fec)), closes [#301](https://github.com/petauron/senlun/issues/301)
+
 ## [0.2.4](https://github.com/petauron/senlun/compare/senlun-agent-v0.2.3...senlun-agent-v0.2.4) (2026-11-30)
 
 

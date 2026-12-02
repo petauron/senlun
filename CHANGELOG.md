@@ -4,6 +4,26 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.10.0](https://github.com/petauron/senlun/compare/v0.9.0...v0.10.0) (2026-12-02)
+
+
+### Features
+
+* display IP classification in IP quality badge and dialog ([#418](https://github.com/petauron/senlun/issues/418)) ([2ff748a](https://github.com/petauron/senlun/commit/2ff748a2cad16a24115c96fbbb615002d859086d)), closes [#417](https://github.com/petauron/senlun/issues/417)
+* estimate node expiry using calendar billing cycles ([#409](https://github.com/petauron/senlun/issues/409)) ([fce1f00](https://github.com/petauron/senlun/commit/fce1f005405da2d6c4ebb16ae0defa6c7ba345c1)), closes [#408](https://github.com/petauron/senlun/issues/408)
+* **release:** package the independent Senlun Agent release ([8fed987](https://github.com/petauron/senlun/commit/8fed9879bd7dd47ad811e3921fbe7301114d1ee4))
+* remove external provider traffic integration ([#419](https://github.com/petauron/senlun/issues/419)) ([8dce714](https://github.com/petauron/senlun/commit/8dce7143464dbb7a5842c3ed2f4a1401d7e74019)), closes [#70](https://github.com/petauron/senlun/issues/70)
+* **service:** retire an enrolled monitoring identity ([#411](https://github.com/petauron/senlun/issues/411)) ([73a87ee](https://github.com/petauron/senlun/commit/73a87ee37600144013dfbd59db82afc255243f23))
+
+
+### Bug Fixes
+
+* **agent:** require google probe signal before reporting google unlock normal ([#420](https://github.com/petauron/senlun/issues/420)) ([75f1518](https://github.com/petauron/senlun/commit/75f15188d833e2d0f9bcb123333223dba9092fec)), closes [#301](https://github.com/petauron/senlun/issues/301)
+* **deps-dev:** bump cross-spawn from 7.0.6 to 7.1.2 in /web ([#404](https://github.com/petauron/senlun/issues/404)) ([5cb3e14](https://github.com/petauron/senlun/commit/5cb3e14f056476e757ff5a115a42df64ef4b6257))
+* **deps:** bump the web-minor-patch group in /web with 10 updates ([#415](https://github.com/petauron/senlun/issues/415)) ([fc29251](https://github.com/petauron/senlun/commit/fc292511c6bf61893a054204ffb75638c93807da))
+* **deps:** bump zip from 9.8.1 to 9.9.0 in the cargo-minor-patch group ([#414](https://github.com/petauron/senlun/issues/414)) ([687bea5](https://github.com/petauron/senlun/commit/687bea57d7d4cd4f46378c0bee12d5d7a0ebc50a))
+* **web:** explain unlock check wait states ([33592bc](https://github.com/petauron/senlun/commit/33592bcc50db5eb8afc74637d72b3c88246df812))
+
 ## [0.9.0](https://github.com/petauron/senlun/compare/v0.8.4...v0.9.0) (2026-12-01)
 
 
