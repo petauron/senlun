@@ -2506,7 +2506,7 @@ mod tests {
             .unwrap();
         assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
         for ip in ["127.0.0.1", "1.1.1.1"] {
-            let body = json!({"uuid": Uuid::new_v4(), "ip": ip}).to_string();
+            let body = json!({"uuid": Uuid::new_v4().to_string(), "ip": ip}).to_string();
             let response = router(state.clone())
                 .oneshot(
                     Request::builder()
@@ -2584,7 +2584,7 @@ mod tests {
         );
         for body in [
             json!({"uuid": enrolled.node_id, "ip": "8.8.8.8"}),
-            json!({"uuid": Uuid::new_v4(), "ip": "1.1.1.1"}),
+            json!({"uuid": Uuid::new_v4().to_string(), "ip": "1.1.1.1"}),
         ] {
             let response = router(state.clone())
                 .oneshot(
