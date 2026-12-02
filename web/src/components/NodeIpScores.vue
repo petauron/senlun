@@ -189,7 +189,9 @@ async function refresh() {
       ? '暂未获取新结果，请稍后重试。'
       : result.data.reputation.trust_score === null
         ? classification && classification.type !== 'unknown'
-          ? '已更新 IP 分类，暂时没有可用评分。'
+          ? result.meta.cache === 'hit'
+            ? '已复用保存的 IP 分类，暂时没有可用评分。'
+            : '已更新 IP 分类，暂时没有可用评分。'
           : '暂时没有可用评分。'
         : result.meta.cache === 'hit'
           ? '已复用保存的评分，检测时间保持不变。'

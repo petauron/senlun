@@ -1155,7 +1155,11 @@ mod tests {
                 "source": "provider_verdict"
             })
         );
-        assert!(visitor["ip_scores"][1]["classification"].get("confidence").is_none());
+        assert!(
+            visitor["ip_scores"][1]["classification"]
+                .get("confidence")
+                .is_none()
+        );
 
         let invalid = Entry {
             data: json!({"classification": {"type": "synthetic"}}),
