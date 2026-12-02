@@ -52,10 +52,7 @@ impl ProbeRunner {
             token,
             sender,
         ));
-        Ok(Self {
-            interval,
-            worker,
-        })
+        Ok(Self { interval, worker })
     }
 }
 

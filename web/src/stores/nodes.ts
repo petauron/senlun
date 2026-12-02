@@ -139,13 +139,6 @@ const useNodesStore = defineStore('nodes', () => {
       : []
   }))
 
-  const homeNodesByUuid = computed(() => {
-    const members = new Map<string, NodeData>()
-    for (const node of homeNodes.value)
-      members.set(node.uuid, node)
-    return members
-  })
-
   /** 所有分组 */
   const groups = computed(() => {
     const groupSet = new Set<string>()
@@ -438,7 +431,6 @@ const useNodesStore = defineStore('nodes', () => {
     nodes,
     homeNodeIds,
     homeNodes,
-    homeNodesByUuid,
     dashboardReady,
     detailState,
     wsConnectionState,

@@ -793,7 +793,7 @@ fn forward_migration_preserves_counts_peaks_and_ledger_and_keeps_paired_backup()
     assert_eq!(
         db.query_row("PRAGMA metrics.user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     let ledger: (i64, i64) = db
         .query_row("SELECT used_up,used_down FROM traffic_periods", [], |r| {

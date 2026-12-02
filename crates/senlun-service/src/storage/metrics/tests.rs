@@ -268,7 +268,13 @@ fn newer_version_of_either_file_fails_closed() {
 }
 
 #[test]
-fn migrating_the_v14_pair_removes_peer_data_and_backs_up_both_files() {
+fn retiring_peer_data_preserves_monitoring_and_backs_up_both_files() {
+    for (control_version, metrics_version) in [(13, 3), (14, 4)] {
+        verify_peer_data_retirement(control_version, metrics_version);
+    }
+}
+
+fn verify_peer_data_retirement(control_version: i64, metrics_version: i64) {
     let directory = tempfile::tempdir().unwrap();
     let control = directory.path().join("senlun.db");
     let maximum_size = 64 * 1024 * 1024;
@@ -285,13 +291,20 @@ fn migrating_the_v14_pair_removes_peer_data_and_backs_up_both_files() {
                WHERE id=1;
                INSERT INTO probe_tasks VALUES('task-a','{}');
                INSERT INTO metrics.probe_minutes(node_id,task_id,bucket_ms,samples,data)
-               VALUES('node-a','task-a',0,1,'{}');
-               CREATE TABLE metrics.peer_probe_buckets (source_id TEXT, target_id TEXT);
-               INSERT INTO metrics.peer_probe_buckets VALUES('node-a','node-b');
-               PRAGMA main.user_version=14;
-               PRAGMA metrics.user_version=4;"#,
+               VALUES('node-a','task-a',0,1,'{}');"#,
         )
         .unwrap();
+        if control_version == 14 {
+            db.execute_batch(
+                "CREATE TABLE metrics.peer_probe_buckets (source_id TEXT, target_id TEXT);
+                 INSERT INTO metrics.peer_probe_buckets VALUES('node-a','node-b');",
+            )
+            .unwrap();
+        }
+        db.pragma_update(Some("main"), "user_version", control_version)
+            .unwrap();
+        db.pragma_update(Some("metrics"), "user_version", metrics_version)
+            .unwrap();
     }
     drop(storage);
 
@@ -332,13 +345,15 @@ fn migrating_the_v14_pair_removes_peer_data_and_backs_up_both_files() {
         .expect("paired migration backup");
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(backup.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["control_schema"], 14);
-    assert_eq!(manifest["metrics_schema"], 4);
+    assert_eq!(manifest["control_schema"], control_version);
+    assert_eq!(manifest["metrics_schema"], metrics_version);
     let metrics_backup = Connection::open(backup.join("senlun.metrics.db")).unwrap();
-    let buckets: i64 = metrics_backup
-        .query_row("SELECT count(*) FROM peer_probe_buckets", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(buckets, 1);
+    if control_version == 14 {
+        let buckets: i64 = metrics_backup
+            .query_row("SELECT count(*) FROM peer_probe_buckets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(buckets, 1);
+    }
 }
 
 #[test]
