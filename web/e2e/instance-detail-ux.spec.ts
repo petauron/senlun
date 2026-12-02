@@ -405,6 +405,13 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
           score: 92,
           provider: 'Net.Coffee',
           updated_at_unix_ms: checkedAt,
+          classification: {
+            type: 'native',
+            label: '原生 IP',
+            geolocated_country_code: 'SG',
+            registered_country_code: 'SG',
+            source: 'country_comparison',
+          },
         },
       ],
       ip_unlocks: [
@@ -495,10 +502,14 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   const compactToggleBox = await compactToggle.boundingBox()
   expect(compactToggleBox?.height ?? 999).toBeLessThanOrEqual(24)
 
-  // IP quality modal switch remains compact (no leak).
-  await card.getByRole('button', { name: /touch-scope-node IPv4 IP 评分 .*查看详情/ }).click()
+  // IP quality modal switch remains compact (no leak) and displays IP classification.
+  const ipTrigger = card.getByRole('button', { name: /touch-scope-node IPv4 IP 评分 .*原生 IP.*查看详情/ })
+  await expect(ipTrigger).toContainText('原生')
+  await ipTrigger.click()
   const ipDialog = page.getByRole('dialog', { name: 'IP 质量' })
   await expect(ipDialog).toBeVisible()
+  await expect(ipDialog).toContainText('原生 IP')
+  await expect(ipDialog).toContainText('注册 SG · 定位 SG')
   const ipDialogV4Box = await ipDialog.getByRole('button', { name: 'touch-scope-node 显示 IPv4' }).boundingBox()
   expect(ipDialogV4Box?.height ?? 999).toBeLessThan(32)
   await page.keyboard.press('Escape')

@@ -9,7 +9,7 @@ use senlun_protocol::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use time::{Date, Month, OffsetDateTime};
+use time::{Date, Month, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::storage::{DashboardView, Storage, StorageError, hash_token};
@@ -18,6 +18,7 @@ const MAX_CONFIG_ROWS: usize = 128;
 const MAX_CHANNELS: usize = 16;
 const MAX_NODE_ASSIGNMENTS: usize = 10_000;
 const MAX_INCIDENTS: usize = 1_000;
+const MAX_EXPIRY_MS: u64 = 32_503_680_000_000;
 
 const PROBE_DUPLICATE_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM probe_results WHERE node_id=?1 AND sample_id=?2)
@@ -225,12 +226,24 @@ pub(crate) struct NodeOptions {
     pub billing_cycle_days: u32,
     pub expired_at_unix_ms: Option<u64>,
     pub auto_renewal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_extend_expiry: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_utc_offset_minutes: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_expiry_unix_ms: Option<u64>,
     pub traffic_source: TrafficSource,
     pub traffic_limit_bytes: u64,
     pub traffic_limit_type: String,
     pub traffic_reset_day: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) traffic_reset_transition: Option<TrafficResetTransition>,
+}
+
+impl NodeOptions {
+    pub(crate) fn effective_expiry(&self) -> Option<u64> {
+        self.estimated_expiry_unix_ms.or(self.expired_at_unix_ms)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -554,7 +567,10 @@ impl Storage {
             || !["sum", "up", "down", "min", "max"].contains(&options.traffic_limit_type.as_str())
             || options
                 .expired_at_unix_ms
-                .is_some_and(|v| v > 32_503_680_000_000)
+                .is_some_and(|v| v > MAX_EXPIRY_MS)
+            || options
+                .billing_utc_offset_minutes
+                .is_some_and(|minutes| !(-840..=840).contains(&minutes))
         {
             return Err(StorageError::InvalidInput("invalid node metadata"));
         }
@@ -562,6 +578,25 @@ impl Storage {
         let tx = db.transaction()?;
         verify_nodes(&tx, &[id.to_owned()])?;
         let previous = options_or_none(&tx, id)?;
+        if options.auto_extend_expiry.is_none() {
+            options.auto_extend_expiry = previous.as_ref().and_then(|old| old.auto_extend_expiry);
+        }
+        let same_expiry = previous
+            .as_ref()
+            .filter(|old| old.expired_at_unix_ms == options.expired_at_unix_ms);
+        // Once recorded, keep the calendar offset across unrelated edits.
+        if options.expired_at_unix_ms.is_none() {
+            options.billing_utc_offset_minutes = None;
+        } else if let Some(old) = same_expiry.filter(|old| {
+            old.auto_extend_expiry == Some(true) || old.billing_utc_offset_minutes.is_some()
+        }) {
+            options.billing_utc_offset_minutes = old.billing_utc_offset_minutes;
+        }
+        // Client metadata saves cannot replace a computed date. Disabling
+        // extension or editing the recorded due date restores the manual date.
+        options.estimated_expiry_unix_ms = same_expiry
+            .filter(|_| options.auto_extend_expiry == Some(true))
+            .and_then(|old| old.estimated_expiry_unix_ms);
         if options.peer_probe.is_none() {
             options.peer_probe = previous.as_ref().and_then(|old| old.peer_probe);
         }
@@ -1208,13 +1243,116 @@ pub(crate) fn validate_webhook(raw: &str) -> Result<reqwest::Url, StorageError> 
     Ok(url)
 }
 
-fn monthly_boundary(year: i32, month: Month, day: u8) -> Option<u64> {
-    let date = (1..=day.clamp(1, 31))
+fn clamped_date(year: i32, month: Month, day: u8) -> Option<Date> {
+    (1..=day.clamp(1, 31))
         .rev()
-        .find_map(|candidate| Date::from_calendar_date(year, month, candidate).ok())?;
+        .find_map(|candidate| Date::from_calendar_date(year, month, candidate).ok())
+}
+
+fn monthly_boundary(year: i32, month: Month, day: u8) -> Option<u64> {
+    let date = clamped_date(year, month, day)?;
     u64::try_from(date.midnight().assume_utc().unix_timestamp())
         .ok()?
         .checked_mul(1000)
+}
+
+pub(crate) fn next_expiry(
+    baseline_ms: u64,
+    expiry_ms: u64,
+    days: u32,
+    offset_minutes: i16,
+) -> Option<u64> {
+    // Interpret existing billing periods like Komari.
+    let months = match days {
+        0 => return None,
+        27..=32 => 1,
+        87..=95 => 3,
+        175..=185 => 6,
+        360..=370 => 12,
+        720..=750 => 24,
+        1080..=1150 => 36,
+        1800..=1850 => 60,
+        _ => return expiry_ms.checked_add(u64::from(days) * 86_400_000),
+    };
+    let offset = UtcOffset::from_whole_seconds(i32::from(offset_minutes) * 60).ok()?;
+    let expiry = OffsetDateTime::from_unix_timestamp_nanos(i128::from(expiry_ms) * 1_000_000)
+        .ok()?
+        .to_offset(offset);
+    let anchor = OffsetDateTime::from_unix_timestamp(integer(baseline_ms / 1000))
+        .ok()?
+        .to_offset(offset);
+    // Keep the original billing day after a short month clamps a date to its end.
+    let month_index = i32::from(u8::from(expiry.month())) - 1 + months;
+    let year = expiry.year() + month_index / 12;
+    let month = Month::try_from(u8::try_from(month_index % 12 + 1).ok()?).ok()?;
+    let date = clamped_date(year, month, anchor.day())?;
+    u64::try_from(expiry.replace_date(date).unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+pub(crate) fn advance_expiry_estimates(
+    tx: &Transaction<'_>,
+    now_ms: u64,
+    offline_after_ms: u64,
+) -> Result<(), StorageError> {
+    let due = {
+        let mut query = tx.prepare_cached(
+            "SELECT o.node_id,
+                    json_extract(o.data,'$.expired_at_unix_ms'),
+                    coalesce(json_extract(o.data,'$.estimated_expiry_unix_ms'),
+                             json_extract(o.data,'$.expired_at_unix_ms')),
+                    json_extract(o.data,'$.billing_cycle_days'),
+                    coalesce(json_extract(o.data,'$.billing_utc_offset_minutes'),0)
+             FROM node_options o JOIN nodes n ON n.id=o.node_id
+             JOIN metrics.node_state s ON s.node_id=o.node_id
+             WHERE n.disabled_at_ms IS NULL
+               AND json_extract(o.data,'$.auto_extend_expiry')=1
+               AND json_extract(o.data,'$.expired_at_unix_ms') IS NOT NULL
+               AND json_extract(o.data,'$.billing_cycle_days') BETWEEN 1 AND 36500
+               AND s.last_seen_at_ms BETWEEN ?1 AND ?2
+               AND s.last_seen_at_ms > coalesce(json_extract(o.data,'$.estimated_expiry_unix_ms'),
+                                                json_extract(o.data,'$.expired_at_unix_ms'))
+             LIMIT 1000",
+        )?;
+        let rows = query.query_map(
+            params![
+                integer(now_ms.saturating_sub(offline_after_ms)),
+                integer(now_ms)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, i16>(4)?,
+                ))
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, baseline, expiry, days, offset_minutes) in due {
+        let expiry = unsigned(expiry);
+        let Some(next) = next_expiry(unsigned(baseline), expiry, days, offset_minutes)
+            .filter(|next| *next > now_ms && *next <= MAX_EXPIRY_MS)
+        else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE node_options SET data=json_set(data,'$.estimated_expiry_unix_ms',?2)
+             WHERE node_id=?1",
+            params![id, integer(next)],
+        )?;
+        configuration_audit(
+            tx,
+            "node.expiry.estimated",
+            &format!(
+                "{id}: {} -> {}",
+                crate::storage::format_timestamp(expiry),
+                crate::storage::format_timestamp(next)
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn period_start(now: u64, day: u8) -> u64 {
@@ -1699,10 +1837,13 @@ impl NodeMetadata {
             value["billing_cycle"] = json!(o.billing_cycle_days);
             value["auto_renewal"] = json!(o.auto_renewal);
             value["expired_at"] = json!(
-                o.expired_at_unix_ms
+                o.effective_expiry()
                     .map(crate::storage::format_timestamp)
                     .unwrap_or_default()
             );
+            if o.estimated_expiry_unix_ms.is_some() {
+                value["expiry_estimated"] = json!(true);
+            }
             value["traffic_limit"] = json!(o.traffic_limit_bytes);
             value["traffic_limit_type"] = json!(o.traffic_limit_type);
         }

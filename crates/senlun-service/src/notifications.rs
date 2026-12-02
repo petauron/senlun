@@ -120,6 +120,7 @@ impl Storage {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let offline_after_ms = crate::control::effective_offline_ms(&tx, offline_after_ms)?;
+        crate::control::advance_expiry_estimates(&tx, now_ms, offline_after_ms)?;
         let enabled: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM alert_rules WHERE json_extract(data,'$.enabled')=1)",
             [],
@@ -386,7 +387,7 @@ fn load_nodes(
                 traffic_source: options
                     .as_ref()
                     .map_or(TrafficSource::Local, |o| o.traffic_source),
-                expiry: options.as_ref().and_then(|o| o.expired_at_unix_ms),
+                expiry: options.as_ref().and_then(NodeOptions::effective_expiry),
             },
         );
         if needs_traffic {

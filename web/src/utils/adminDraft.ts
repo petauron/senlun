@@ -106,6 +106,7 @@ export function isNodeDraftDirty(
     && sameText(a.currency, b.currency)
     && sameNumericValue(a.billing_cycle_days, b.billing_cycle_days)
     && a.auto_renewal === b.auto_renewal
+    && (a.auto_extend_expiry ?? false) === (b.auto_extend_expiry ?? false)
     && (a.traffic_source ?? 'local') === (b.traffic_source ?? 'local')
     && a.traffic_limit_type === b.traffic_limit_type
     && sameNumericValue(a.traffic_reset_day, b.traffic_reset_day)
@@ -166,6 +167,7 @@ export function formatNodeDraftBackup(
     `费用与周期：${d.price} ${d.currency} / ${d.billing_cycle_days} 天`,
     `到期时间（本地时间）：${current.expires || '（空）'}`,
     `自动续费标记：${autoRenewalText}`,
+    `在线后自动顺延到期日：${d.auto_extend_expiry ? '是' : '否'}`,
     `流量数据来源：${trafficSourceText}`,
     `每周期额度（GiB）：${current.quotaGiB}`,
     `流量计数方式：${d.traffic_limit_type}`,

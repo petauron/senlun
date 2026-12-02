@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { NodeData } from '@/stores/nodes'
-import type { Client } from '@/utils/rpc'
+import type { Client, IpClassification } from '@/utils/rpc'
 import { Icon } from '@iconify/vue'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import NodeIpVersionSwitch from '@/components/NodeIpVersionSwitch.vue'
@@ -9,9 +9,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
-import { getSharedApi } from '@/utils/api'
+import { ApiError, getSharedApi } from '@/utils/api'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices } from '@/utils/ipUnlock'
-import { getIpScoreGrade, nodeBadgeClass } from '@/utils/nodeBadges'
+import { getIpClassificationDisplay, getIpScoreGrade, nodeBadgeClass, normalizeIpClassification } from '@/utils/nodeBadges'
 
 const props = withDefaults(defineProps<{ node: NodeData, showChinaBadge?: boolean }>(), {
   showChinaBadge: true,
@@ -34,6 +34,10 @@ const score = computed(() => {
     : null
 })
 const grade = computed(() => getIpScoreGrade(score.value))
+const classificationInfo = computed(() => getIpClassificationDisplay(
+  entry.value?.classification,
+  Boolean(entry.value?.updated_at_unix_ms),
+))
 const displayScore = computed(() => score.value ?? '—')
 const routeReport = computed(() => props.node.return_routes?.find(report => report.family === family.value))
 const unlockReport = computed(() => props.node.ip_unlocks?.find(report => report.family === family.value))
@@ -42,6 +46,15 @@ const unlockCurrent = computed(() => props.node.ip_unlock_checks?.find(check => 
 const unlockBusy = computed(() => submittingUnlock.value || !!unlockActive.value)
 const unlockReady = computed(() => props.node.online && !!address.value && props.node.ip_unlock_capability === 'ready')
 const googleInfo = computed(() => getGoogleUnlockDisplay(unlockReport.value))
+const triggerAriaLabel = computed(() => {
+  const parts = [`${props.node.name} IPv${family.value} IP 评分 ${displayScore.value} ${grade.value.label}`]
+  if (classificationInfo.value.known)
+    parts.push(classificationInfo.value.label)
+  if (googleInfo.value.isChina)
+    parts.push('Google 已送中')
+  parts.push('查看详情')
+  return parts.join('，')
+})
 const unlockServices = computed(() => getOrderedUnlockServices(unlockReport.value, family.value))
 const visible = computed(() => Boolean(props.node.ip_scores?.length || props.node.ip_unlocks?.length || props.node.ipv4 || props.node.ipv6))
 
@@ -146,13 +159,20 @@ async function refresh() {
   busy.value = true
   message.value = ''
   try {
-    const result = await getSharedApi().post<{ data: { reputation: { trust_score: number | null } }, meta: { cache: string, updated_at: string, stale: boolean, warning: string | null } }>('admin/ip-info/v1/refresh', { uuid, ip })
+    const result = await getSharedApi().post<{
+      data: {
+        reputation: { trust_score: number | null }
+        classification?: IpClassification | null
+      }
+      meta: { cache: string, updated_at: string, stale: boolean, warning: string | null }
+    }>('admin/ip-info/v1/refresh', { uuid, ip })
     const current = nodesStore.nodes.find(node => node.uuid === uuid)
     const currentAddress = selectedFamily === 4
       ? current?.ipv4
       : current?.ipv6
     if (!current || currentAddress !== ip)
       return
+    const classification = normalizeIpClassification(result.data.classification)
     current.ip_scores = [
       ...(current.ip_scores ?? []).filter(old => old.family !== selectedFamily),
       {
@@ -160,6 +180,7 @@ async function refresh() {
         score: result.data.reputation.trust_score,
         provider: 'Net.Coffee',
         updated_at_unix_ms: Date.parse(result.meta.updated_at),
+        classification,
       },
     ]
     if (family.value !== selectedFamily)
@@ -167,7 +188,11 @@ async function refresh() {
     message.value = result.meta.stale || result.meta.warning
       ? '暂未获取新结果，请稍后重试。'
       : result.data.reputation.trust_score === null
-        ? '暂时没有可用评分。'
+        ? classification && classification.type !== 'unknown'
+          ? result.meta.cache === 'hit'
+            ? '已复用保存的 IP 分类，暂时没有可用评分。'
+            : '已更新 IP 分类，暂时没有可用评分。'
+          : '暂时没有可用评分。'
         : result.meta.cache === 'hit'
           ? '已复用保存的评分，检测时间保持不变。'
           : '评分已更新。'
@@ -195,9 +220,15 @@ async function detectUnlock() {
       message.value = '已发起轻量解锁探测，探针领取后返回结果（通常 15–30 秒）。'
     }
   }
-  catch {
-    if (!disposed && props.node.uuid === uuid && family.value === selectedFamily)
-      message.value = '暂未发起解锁检测，请确认节点在线及探针已更新，或稍后重试。'
+  catch (error) {
+    if (!disposed && props.node.uuid === uuid && family.value === selectedFamily) {
+      if (error instanceof ApiError && error.statusCode === 429)
+        message.value = '解锁检测请求过于频繁，请稍后重试。'
+      else if (error instanceof ApiError && error.statusCode === 409 && error.message === 'unlock_check_busy')
+        message.value = '解锁检测进行中，请等待完成后再试。'
+      else
+        message.value = '暂未发起解锁检测，请确认节点在线及探针已更新，或稍后重试。'
+    }
   }
   finally {
     submittingUnlock.value = false
@@ -211,11 +242,16 @@ async function detectUnlock() {
       <button
         type="button"
         class="ip-quality-trigger relative transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 before:absolute before:inset-x-0 before:-inset-y-2"
-        :data-rating="grade.label" :class="[nodeBadgeClass, grade.tone]" :aria-label="`${node.name} IPv${family} IP 评分 ${displayScore} ${grade.label}${googleInfo.isChina ? '，Google 已送中' : ''}，查看详情`"
+        :data-rating="grade.label" :class="[nodeBadgeClass, grade.tone]" :aria-label="triggerAriaLabel"
         @click.stop @keydown.stop
       >
         <span class="font-bold tabular-nums"><span class="score-prefix">IP</span> {{ displayScore }}</span>
         <span class="font-medium">{{ grade.label }}</span>
+        <span
+          v-if="classificationInfo.known"
+          class="ip-classification-flag rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+          :class="classificationInfo.tone"
+        >{{ classificationInfo.shortLabel }}</span>
         <span
           v-if="showChinaBadge && googleInfo.isChina"
           class="ip-cn-flag rounded-full border border-red-500/35 bg-[#fce4ec] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#c62828] dark:border-[#f85149]/35 dark:bg-[#2d1416] dark:text-[#f85149]"
@@ -228,10 +264,20 @@ async function detectUnlock() {
         <DialogDescription>{{ node.name }} · IPv{{ family }}</DialogDescription>
       </DialogHeader>
       <div class="flex flex-wrap items-center justify-between gap-2 border-y border-border py-4">
-        <div class="quality-reading flex items-baseline gap-2" :data-rating="grade.label">
-          <strong class="text-4xl tabular-nums">{{ displayScore }}</strong>
-          <span class="text-xs text-muted-foreground">/100</span>
-          <span class="text-sm font-semibold">{{ grade.label }}</span>
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1.5">
+          <div class="quality-reading flex items-baseline gap-2" :data-rating="grade.label">
+            <strong class="text-4xl tabular-nums">{{ displayScore }}</strong>
+            <span class="text-xs text-muted-foreground">/100</span>
+            <span class="text-sm font-semibold">{{ grade.label }}</span>
+          </div>
+          <span
+            v-if="classificationInfo.known"
+            class="self-center rounded-full border px-2 py-0.5 text-[11px] font-semibold leading-none"
+            :class="classificationInfo.tone"
+            :title="classificationInfo.detail || classificationInfo.label"
+          >
+            {{ classificationInfo.label }}
+          </span>
         </div>
         <NodeIpVersionSwitch :node="node" />
       </div>
@@ -271,6 +317,11 @@ async function detectUnlock() {
         </div>
       </div>
       <dl class="quality-meta">
+        <dt>IP 类型</dt>
+        <dd>
+          <span>{{ classificationInfo.label }}</span>
+          <span v-if="classificationInfo.detail" class="ml-1 text-[11px] text-muted-foreground">({{ classificationInfo.detail }})</span>
+        </dd>
         <dt>评分来源</dt><dd>Net.Coffee</dd>
         <dt>评分更新</dt><dd>{{ entry?.updated_at_unix_ms ? new Date(entry.updated_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
         <dt>解锁更新</dt><dd>{{ unlockReport?.checked_at_unix_ms ? new Date(unlockReport.checked_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>

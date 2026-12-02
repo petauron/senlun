@@ -53,7 +53,9 @@ mod traffic_correction;
 pub use auth::{AuthConfig, GithubOAuthConfig};
 use ingest::IngestOutcome;
 use snapshot_validation::SnapshotMetrics;
-pub use storage::{AuditEvent, EnrollmentRecord, EnrollmentSecret, NodeReportingRecord};
+pub use storage::{
+    AuditEvent, EnrollmentRecord, EnrollmentSecret, NodeReportingRecord, NodeRetirementRecord,
+};
 use storage::{
     DashboardView, HistorySeries, HistoryView, RETENTION_PRUNE_BATCH_SIZE, Storage, StorageError,
     hash_token, signed_difference, unix_time_ms,
@@ -413,6 +415,18 @@ impl Administration {
     /// Returns an error when the node does not exist or the database operation fails.
     pub fn revoke_node(&self, node_id: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         Ok(self.storage.revoke_node(node_id, unix_time_ms()?)?)
+    }
+
+    /// Retires the single node proven by the supplied enrollment records.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing, ambiguous or unconsumed-only evidence.
+    pub fn retire_enrollments(
+        &self,
+        ids: &[String],
+    ) -> Result<NodeRetirementRecord, Box<dyn Error + Send + Sync>> {
+        Ok(self.storage.retire_enrollments(ids, unix_time_ms()?)?)
     }
 
     /// Permanently deletes a node and its stored snapshots.

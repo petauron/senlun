@@ -17,7 +17,7 @@ import { useNodeFormatters } from '@/composables/useNodeFormatters'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, formatTrafficQuota, getStatus } from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
-import { getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
+import { formatNodeExpiryDate, getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
@@ -45,9 +45,7 @@ const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 const offlineTime = computed(() => formatDateTime(props.node.time))
 const appStore = useAppStore()
 const priceTags = computed(() => getPriceTags(props.node, appStore.lang))
-const expiredDate = computed(() => props.node.expired_at && Number.isFinite(Date.parse(props.node.expired_at))
-  ? formatDateTime(props.node.expired_at, 'YYYY-MM-DD')
-  : '')
+const expiredDate = computed(() => formatNodeExpiryDate(props.node))
 
 const cpuStatus = computed(() => getStatus(props.node.cpu ?? 0))
 const memPercentage = computed(() => getMemPercentage(props.node))

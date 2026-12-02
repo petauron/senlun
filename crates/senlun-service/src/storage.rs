@@ -123,6 +123,13 @@ pub struct EnrollmentRecord {
     pub node_active: bool,
 }
 
+/// Persisted revocation of the exact enrolled node.
+#[derive(Debug, Serialize)]
+pub struct NodeRetirementRecord {
+    pub node_id: String,
+    pub disabled_at_unix_ms: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditEvent {
     pub happened_at_unix_ms: u64,
@@ -450,9 +457,86 @@ impl Storage {
         })
     }
 
+    // Resolve all supplied registration evidence in one write transaction.
+    // An expired but consumed token still proves the original node identity.
+    pub(crate) fn retire_enrollments(
+        &self,
+        ids: &[String],
+        now_ms: u64,
+    ) -> Result<NodeRetirementRecord, StorageError> {
+        if ids.is_empty() || ids.len() > 64 {
+            return Err(StorageError::Unauthorized);
+        }
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        if unique.len() != ids.len() || ids.iter().any(|id| Uuid::parse_str(id).is_err()) {
+            return Err(StorageError::Unauthorized);
+        }
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut node_id = None;
+        for id in ids {
+            let (consumed, owner, exists): (Option<i64>, Option<String>, bool) = transaction
+                .query_row(
+                    "SELECT e.consumed_at_ms, e.node_id, n.id IS NOT NULL
+                     FROM enrollment_tokens e LEFT JOIN nodes n ON n.id=e.node_id
+                     WHERE e.id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(StorageError::NotFound)?;
+            if consumed.is_none() && owner.is_none() {
+                continue;
+            }
+            let owner = owner.filter(|_| consumed.is_some() && exists);
+            if owner.is_none() || node_id.is_some() && node_id != owner {
+                return Err(StorageError::Unauthorized);
+            }
+            node_id = owner;
+        }
+        let node_id = node_id.ok_or(StorageError::Unauthorized)?;
+        let now = to_i64(now_ms)?;
+        for id in ids {
+            let changed = transaction.execute(
+                "UPDATE enrollment_tokens SET expires_at_ms=?2
+                 WHERE id=?1 AND consumed_at_ms IS NULL AND expires_at_ms>?2",
+                params![id, now],
+            )?;
+            if changed != 0 {
+                insert_audit_transaction(&transaction, now_ms, "enrollment.revoke", id)?;
+            }
+        }
+        Self::revoke_node_in(&transaction, &node_id, now_ms)?;
+        let disabled_at: i64 = transaction.query_row(
+            "SELECT disabled_at_ms FROM nodes WHERE id=?1 AND disabled_at_ms IS NOT NULL",
+            [&node_id],
+            |row| row.get(0),
+        )?;
+        transaction.commit()?;
+        crate::peer_latency::invalidate_node(&connection, &node_id);
+        Ok(NodeRetirementRecord {
+            node_id,
+            disabled_at_unix_ms: from_i64(disabled_at),
+        })
+    }
+
     pub(crate) fn revoke_node(&self, node_id: &str, now_ms: u64) -> Result<(), StorageError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        if !Self::revoke_node_in(&transaction, node_id, now_ms)? {
+            return Err(StorageError::NotFound);
+        }
+        transaction.commit()?;
+        crate::peer_latency::invalidate_node(&connection, node_id);
+        Ok(())
+    }
+
+    fn revoke_node_in(
+        transaction: &Transaction<'_>,
+        node_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StorageError> {
         let changed = transaction.execute(
             "UPDATE nodes
              SET disabled_at_ms = ?2, token_hash = ?3, updated_at_ms = ?2
@@ -463,13 +547,10 @@ impl Storage {
                 hash_token(&format!("revoked-{}", Uuid::new_v4()))
             ],
         )?;
-        if changed == 0 {
-            return Err(StorageError::NotFound);
+        if changed != 0 {
+            insert_audit_transaction(transaction, now_ms, "node.revoke", node_id)?;
         }
-        insert_audit_transaction(&transaction, now_ms, "node.revoke", node_id)?;
-        transaction.commit()?;
-        crate::peer_latency::invalidate_node(&connection, node_id);
-        Ok(())
+        Ok(changed != 0)
     }
 
     pub(crate) fn delete_node(&self, node_id: &str, now_ms: u64) -> Result<(), StorageError> {
@@ -2126,6 +2207,66 @@ mod tests {
         assert!(deleted.node_id.is_none());
         assert!(!deleted.node_active);
         assert_eq!(deleted.consumed_at_unix_ms, Some(2_000));
+    }
+
+    #[test]
+    fn enrolled_node_retirement_is_atomic_and_replayable() {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        let first = storage.create_enrollment(60, 1_000).unwrap();
+        let second = storage.create_enrollment(60, 1_000).unwrap();
+        let unused = storage.create_enrollment(60, 1_000).unwrap();
+        let original = storage
+            .enroll(&request(), &hash_token(&first.token), 10, 2_000)
+            .unwrap();
+        storage
+            .enroll(&request(), &hash_token(&second.token), 10, 2_000)
+            .unwrap();
+        storage
+            .ingest(
+                &hash_token(&original.agent_token),
+                &sample(Uuid::new_v4().to_string(), 3_000),
+                3_000,
+            )
+            .unwrap();
+        assert!(
+            storage
+                .retire_enrollments(std::slice::from_ref(&unused.id), 4_000)
+                .is_err()
+        );
+        assert!(
+            storage
+                .retire_enrollments(&[first.id.clone(), second.id.clone()], 4_000)
+                .is_err()
+        );
+        assert!(storage.inspect_enrollment(&first.id).unwrap().node_active);
+        assert!(storage.inspect_enrollment(&second.id).unwrap().node_active);
+        let ids = [first.id.clone(), unused.id.clone()];
+        let retired = storage.retire_enrollments(&ids, 5_000).unwrap();
+        assert_eq!(retired.node_id, original.node_id);
+        assert_eq!(retired.disabled_at_unix_ms, 5_000);
+        let replay = storage.retire_enrollments(&ids, 6_000).unwrap();
+        assert_eq!(replay.node_id, retired.node_id);
+        assert_eq!(replay.disabled_at_unix_ms, retired.disabled_at_unix_ms);
+        assert_eq!(
+            storage
+                .inspect_enrollment(&unused.id)
+                .unwrap()
+                .expires_at_unix_ms,
+            5_000
+        );
+        assert!(!storage.inspect_enrollment(&first.id).unwrap().node_active);
+        assert!(storage.inspect_enrollment(&second.id).unwrap().node_active);
+        let samples: i64 = storage
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM snapshots WHERE node_id=?1",
+                [&retired.node_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 1);
     }
 
     #[test]

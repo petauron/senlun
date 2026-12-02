@@ -45,16 +45,26 @@ case "$agent_draft" in true|false) ;; *) exit 1 ;; esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-gh release download "$RELEASE_TAG" --dir "$work" --pattern "senlun-$RELEASE_TAG-linux-*.tar.gz" --pattern "senlun-$RELEASE_TAG-linux-*.spdx.json" --pattern SHA256SUMS
-grep -F "  senlun-$RELEASE_TAG-linux-" "$work/SHA256SUMS" > "$work/agent-sums"
+# New releases carry independently packaged Agent assets. A historical draft
+# recovery still uses the exact archives attested by its original release.
+source_assets=$(gh release view "$RELEASE_TAG" --json assets)
+if printf '%s' "$source_assets" | jq -e --arg prefix "$AGENT_TAG-linux-" 'any(.assets[]; .name | startswith($prefix))' >/dev/null; then
+  archive_prefix="$AGENT_TAG"
+  architectures="amd64 arm64"
+else
+  archive_prefix="senlun-$RELEASE_TAG"
+  architectures="x86_64 aarch64"
+fi
+gh release download "$RELEASE_TAG" --dir "$work" --pattern "$archive_prefix-linux-*.tar.gz" --pattern "$archive_prefix-linux-*.spdx.json" --pattern SHA256SUMS
+grep -F "  $archive_prefix-linux-" "$work/SHA256SUMS" > "$work/agent-sums"
 test "$(wc -l < "$work/agent-sums")" -eq 4
-for arch in x86_64 aarch64; do
+for arch in $architectures; do
   for suffix in tar.gz spdx.json; do
-    name="senlun-$RELEASE_TAG-linux-$arch.$suffix"
+    name="$archive_prefix-linux-$arch.$suffix"
     test -s "$work/$name"
     test "$(grep -Fc "  $name" "$work/agent-sums")" -eq 1
   done
-  file="$work/senlun-$RELEASE_TAG-linux-$arch.tar.gz"
+  file="$work/$archive_prefix-linux-$arch.tar.gz"
   gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
     --source-ref refs/heads/main --deny-self-hosted-runners --format json > "$work/attestation.json"

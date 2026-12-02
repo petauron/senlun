@@ -14,9 +14,9 @@ import { ProgressThin } from '@/components/ui/progress-thin'
 import { useBackgroundSurface } from '@/composables/useBackgroundSurface'
 import { useNodeFormatters } from '@/composables/useNodeFormatters'
 import { useAppStore } from '@/stores/app'
-import { formatDateTime, formatTrafficQuota, getStatus } from '@/utils/helper'
+import { formatTrafficQuota, getStatus } from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
-import { formatOfflineTime, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
+import { formatNodeExpiryDate, formatOfflineTime, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
@@ -52,7 +52,7 @@ const columns: ColumnConfig[] = [
   {
     key: 'quality',
     label: 'IP 质量',
-    width: '196px',
+    width: '236px',
     sortable: false,
   },
   {
@@ -335,7 +335,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
                 </DataTooltip>
                 <DataTooltip
                   v-if="getPriceTags(node, appStore.lang, 'list').length" placement="left"
-                  :content="node.expired_at && Number.isFinite(Date.parse(node.expired_at)) ? formatDateTime(node.expired_at, 'YYYY-MM-DD') : ''"
+                  :content="formatNodeExpiryDate(node)"
                   content-class="whitespace-nowrap"
                   class="relative z-10 min-w-0"
                 >
