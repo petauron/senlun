@@ -264,20 +264,20 @@ fn seed_v12_external_traffic_fixture(storage: &Storage, provider_id: &str, local
         [provider_id],
     )
     .unwrap();
+    let provider_options = format!(
+        r#"{{"id":"{provider_id}","name":"Node A","currency":"USD","traffic_source":"provider","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":15}}"#
+    );
+    let local_options = format!(
+        r#"{{"id":"{local_id}","name":"Node B","currency":"USD","traffic_source":"local","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":1}}"#
+    );
     db.execute(
         "INSERT OR REPLACE INTO node_options(node_id,data) VALUES(?1,?2)",
-        [
-            provider_id,
-            r#"{"name":"Node A","currency":"USD","traffic_source":"provider","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":15}"#,
-        ],
+        [provider_id, provider_options.as_str()],
     )
     .unwrap();
     db.execute(
         "INSERT OR REPLACE INTO node_options(node_id,data) VALUES(?1,?2)",
-        [
-            local_id,
-            r#"{"name":"Node B","currency":"USD","traffic_source":"local","traffic_limit_bytes":500,"traffic_limit_type":"sum","traffic_reset_day":1}"#,
-        ],
+        [local_id, local_options.as_str()],
     )
     .unwrap();
     let channel = r#"{"id":"ch-1","name":"wh","kind":"webhook","url":"https://example.invalid/wh","enabled":true}"#;
