@@ -99,7 +99,10 @@ export function createSyntheticNodeRpc(
     const statuses = projectStatuses(original.statuses, uuid)
     await route.fulfill({
       response,
-      json: { ...payload, result: { ...original, clients, statuses } },
+      json: {
+        ...payload,
+        result: { ...original, clients, statuses },
+      },
     })
   }
 }

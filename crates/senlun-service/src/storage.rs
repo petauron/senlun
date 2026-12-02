@@ -173,7 +173,8 @@ impl Storage {
         }
         if version == 0 {
             let objects: i64 =
-                connection.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
+                connection
+                    .query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
             if objects != 0 {
                 return Err("refusing to initialize into a non-empty unversioned database".into());
             }

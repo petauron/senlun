@@ -1321,7 +1321,12 @@ mod tests {
             json!(statuses)
         );
         assert_eq!(
-            node_rpc(&state, "common:getNodesLatestStatus", json!({"uuid":second})).await["result"],
+            node_rpc(
+                &state,
+                "common:getNodesLatestStatus",
+                json!({"uuid":second})
+            )
+            .await["result"],
             statuses[&second]
         );
         for id in [&hidden, &revoked, &Uuid::new_v4().to_string()] {
@@ -1336,7 +1341,10 @@ mod tests {
             json!({"uuids":[hidden,second,revoked,second]}),
         )
         .await;
-        assert_eq!(selected["result"], json!({(second.as_str()): statuses[&second]}));
+        assert_eq!(
+            selected["result"],
+            json!({(second.as_str()): statuses[&second]})
+        );
         let (total, all) = state.storage.native_nodes(0, 10, 90).unwrap();
         assert_eq!(total, 2);
         assert_eq!(all[0]["client"]["id"], first);

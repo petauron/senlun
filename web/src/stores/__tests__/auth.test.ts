@@ -255,7 +255,7 @@ describe('auth store session lifecycle', () => {
   })
 })
 
-describe('OAuth TOTP recovery helper', () => {
+describe('oauth TOTP recovery helper', () => {
   it('recovers to standard login when oauth_totp=required is stale after server expiry', () => {
     expect(resolveOAuthTotpViewState('required', null, false)).toEqual({
       active: true,

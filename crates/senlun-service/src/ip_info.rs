@@ -3,12 +3,7 @@ use crate::{
     ApiError, AppState,
     storage::{Storage, StorageError, format_timestamp},
 };
-use axum::{
-    Json, Router,
-    extract::State,
-    http::HeaderMap,
-    routing::post,
-};
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};

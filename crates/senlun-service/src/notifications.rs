@@ -572,12 +572,7 @@ fn alert_reason(metric: &str) -> &'static str {
 
 // Elapsed seconds and fractional days are presentation/threshold values, not stored counters.
 #[allow(clippy::cast_precision_loss)]
-fn condition(
-    rule: &AlertRule,
-    node: &NodeState,
-    now: u64,
-    offline_after: u64,
-) -> Option<bool> {
+fn condition(rule: &AlertRule, node: &NodeState, now: u64, offline_after: u64) -> Option<bool> {
     let online = node
         .last_seen
         .is_some_and(|seen| now.saturating_sub(seen) <= offline_after);

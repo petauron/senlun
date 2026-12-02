@@ -82,7 +82,12 @@ export function getPriceTags(node: NodeData, view: 'card' | 'list' = 'card'): Pr
   const days = getDaysUntilExpired(node.expired_at)
   const status = getExpireStatus(node.expired_at)
   if (view === 'list' && status !== 'long_term') {
-    tags.push({ text: `${days >= 0 ? '+' : ''}${days}天`, highlight: true })
+    tags.push({
+      text: `${days >= 0
+        ? '+'
+        : ''}${days}天`,
+      highlight: true,
+    })
   }
   else if (status === 'expired') {
     tags.push({ text: '已过期', highlight: true })
