@@ -2620,6 +2620,7 @@ mod tests {
 
         let legacy_dir = tempdir().unwrap();
         let legacy_db = legacy_dir.path().join("senlun.db");
+        prepare_database_path(&legacy_db).unwrap();
         let conn = Connection::open(&legacy_db).unwrap();
         conn.pragma_update(None, "user_version", 14).unwrap();
         drop(conn);
@@ -2627,6 +2628,9 @@ mod tests {
             .err()
             .expect("legacy schema should fail closed")
             .to_string();
-        assert!(error.contains("unsupported legacy database schema version"));
+        assert!(
+            error.contains("unsupported legacy database schema version"),
+            "unexpected error: {error}"
+        );
     }
 }
