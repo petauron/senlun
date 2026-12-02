@@ -371,10 +371,11 @@ struct GoogleSearchProbe {
     ok: bool,
 }
 
-async fn probe_google_and_youtube(client: &Client) -> (GoogleUnlockStatus, UnlockServiceStatus) {
-    let ((yt_region, yt_cn, yt_status), google_probe) =
-        tokio::join!(probe_youtube(client), probe_google_search(client));
-
+fn combine_google_and_youtube(
+    youtube_probe: (Option<String>, bool, &'static str),
+    google_probe: GoogleSearchProbe,
+) -> (GoogleUnlockStatus, UnlockServiceStatus) {
+    let (yt_region, yt_cn, yt_status) = youtube_probe;
     let google = if yt_cn || google_probe.china {
         GoogleUnlockStatus {
             status: "china".to_owned(),
@@ -385,7 +386,7 @@ async fn probe_google_and_youtube(client: &Client) -> (GoogleUnlockStatus, Unloc
             status: "captcha".to_owned(),
             region: yt_region.clone().or(google_probe.region),
         }
-    } else if yt_region.is_some() || google_probe.region.is_some() || google_probe.ok {
+    } else if google_probe.ok || google_probe.region.is_some() {
         GoogleUnlockStatus {
             status: "normal".to_owned(),
             region: yt_region.clone().or(google_probe.region),
@@ -408,6 +409,12 @@ async fn probe_google_and_youtube(client: &Client) -> (GoogleUnlockStatus, Unloc
         access_type: None,
     };
     (google, youtube)
+}
+
+async fn probe_google_and_youtube(client: &Client) -> (GoogleUnlockStatus, UnlockServiceStatus) {
+    let (youtube_probe, google_probe) =
+        tokio::join!(probe_youtube(client), probe_google_search(client));
+    combine_google_and_youtube(youtube_probe, google_probe)
 }
 
 async fn probe_youtube(client: &Client) -> (Option<String>, bool, &'static str) {
@@ -1379,5 +1386,57 @@ mod tests {
             serve_once("200 OK", r#"{"region":"JP"}"#).await,
             TikTokFetch::Body(r#"{"region":"JP"}"#.to_owned())
         );
+    }
+
+    #[test]
+    fn google_unlock_requires_google_probe_signal_for_normal() {
+        let probe = |china, captcha, region: Option<&str>, ok| GoogleSearchProbe {
+            china,
+            captcha,
+            region: region.map(str::to_owned),
+            ok,
+        };
+
+        let yt = (Some("JP".to_owned()), false, "unlocked");
+        let g = probe(false, false, None, false);
+        let (google, youtube) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "unknown");
+        assert_eq!(google.region, None);
+        assert_eq!(youtube.status, "unlocked");
+        assert_eq!(youtube.region.as_deref(), Some("JP"));
+
+        let yt = (Some("DE".to_owned()), false, "unknown");
+        let g = probe(false, false, None, false);
+        let (google, youtube) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "unknown");
+        assert_eq!(google.region, None);
+        assert_eq!(youtube.status, "unknown");
+        assert_eq!(youtube.region.as_deref(), Some("DE"));
+
+        let yt = (Some("JP".to_owned()), false, "unlocked");
+        let g = probe(false, false, None, true);
+        let (google, _) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "normal");
+        assert_eq!(google.region.as_deref(), Some("JP"));
+
+        let yt = (None, false, "unknown");
+        let g = probe(false, false, Some("HK"), false);
+        let (google, _) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "normal");
+        assert_eq!(google.region.as_deref(), Some("HK"));
+
+        let yt = (Some("CN".to_owned()), true, "china");
+        let g = probe(false, true, Some("US"), true);
+        let (google, youtube) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "china");
+        assert_eq!(google.region.as_deref(), Some("CN"));
+        assert_eq!(youtube.status, "china");
+        assert_eq!(youtube.region.as_deref(), Some("CN"));
+
+        let yt = (Some("US".to_owned()), false, "unlocked");
+        let g = probe(false, true, None, false);
+        let (google, _) = combine_google_and_youtube(yt, g);
+        assert_eq!(google.status, "captcha");
+        assert_eq!(google.region.as_deref(), Some("US"));
     }
 }
