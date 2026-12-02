@@ -2833,6 +2833,7 @@ mod tests {
         let mut node = node.as_object().unwrap().clone();
         for key in [
             "disabled",
+            "online",
             "traffic_used_up",
             "traffic_used_down",
             "selected_traffic",
