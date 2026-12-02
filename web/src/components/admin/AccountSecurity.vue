@@ -359,7 +359,7 @@ async function execute(): Promise<void> {
           <DialogTitle>{{ confirm === 'password' ? '确认修改密码' : '确认关闭两步验证' }}</DialogTitle>
           <DialogDescription>此操作会注销全部会话。{{ confirm === 'disable' ? '关闭后登录将不再需要身份验证器。' : '请确保已保存新密码。' }}</DialogDescription>
         </DialogHeader>
-        <p v-if="error" role="alert" class="text-sm text-destructive">
+        <p v-if="confirm && error" role="alert" class="text-sm text-destructive">
           {{ error }}
         </p>
         <DialogFooter>
