@@ -217,11 +217,12 @@ export function filterManagedNodes(
     && matchesNodeSearch(node, query),
   )
   // Equal weights on the dashboard keep the order of the UUID-keyed client response.
-  return filtered.sort((a, b) =>
-    (offlineNodesLast ? compareNodeAvailability(a, b) : 0)
-    || compareNodeWeight(a, b)
-    || a.id.localeCompare(b.id),
-  )
+  return filtered.sort((a, b) => {
+    const availability = offlineNodesLast
+      ? compareNodeAvailability(a, b)
+      : 0
+    return availability || compareNodeWeight(a, b) || a.id.localeCompare(b.id)
+  })
 }
 
 export function buildNodeRegionFilterOptions(

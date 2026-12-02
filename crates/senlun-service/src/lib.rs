@@ -244,6 +244,12 @@ impl AppState {
         result.map_err(map_storage_error)
     }
 
+    async fn admin_state(&self) -> Result<Value, ApiError> {
+        let offline_after_seconds = self.offline_after_seconds;
+        self.database(move |storage| storage.admin_state(offline_after_seconds))
+            .await
+    }
+
     /// Evaluates monitoring rules and delivers at most four notifications to
     /// HTTPS channels explicitly configured and enabled by the administrator.
     ///

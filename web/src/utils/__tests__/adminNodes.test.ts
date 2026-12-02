@@ -81,12 +81,44 @@ describe('adminNodes search, filter, selection, and danger action helpers', () =
 
   it('keeps dashboard weight order through filters and optionally puts offline nodes last', () => {
     const fleet = [
-      makeNode({ id: 'c', name: 'Edge SG C', weight: 10, online: true }),
-      makeNode({ id: 'b', name: 'Edge SG B', weight: -5, online: false }),
-      makeNode({ id: 'a', name: 'Edge SG A', weight: 10, online: true }),
-      makeNode({ id: 'd', name: 'Edge JP', region: 'JP', weight: 0, online: true }),
-      makeNode({ id: 'e', name: 'Edge SG E', weight: 0, hidden: true, online: true }),
-      makeNode({ id: 'f', name: 'Edge SG F', weight: -1, disabled: true }),
+      makeNode({
+        id: 'c',
+        name: 'Edge SG C',
+        weight: 10,
+        online: true,
+      }),
+      makeNode({
+        id: 'b',
+        name: 'Edge SG B',
+        weight: -5,
+        online: false,
+      }),
+      makeNode({
+        id: 'a',
+        name: 'Edge SG A',
+        weight: 10,
+        online: true,
+      }),
+      makeNode({
+        id: 'd',
+        name: 'Edge JP',
+        region: 'JP',
+        weight: 0,
+        online: true,
+      }),
+      makeNode({
+        id: 'e',
+        name: 'Edge SG E',
+        weight: 0,
+        hidden: true,
+        online: true,
+      }),
+      makeNode({
+        id: 'f',
+        name: 'Edge SG F',
+        weight: -1,
+        disabled: true,
+      }),
     ]
     expect(filterManagedNodes(fleet, '', 'all').map(node => node.id)).toEqual(['b', 'f', 'd', 'e', 'a', 'c'])
     expect(filterManagedNodes(fleet, 'edge', 'all', 'region:SG', true).map(node => node.id)).toEqual(['e', 'a', 'c', 'b', 'f'])

@@ -69,7 +69,7 @@ pub(crate) async fn ping_tasks(State(state): State<AppState>) -> Result<Json<Val
 pub(crate) async fn admin_ping_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    let admin = state.database(Storage::admin_state).await?;
+    let admin = state.admin_state().await?;
     let raw = admin["probes"]
         .as_array()
         .ok_or_else(|| ApiError::unavailable("probe data unavailable"))?;
@@ -78,7 +78,7 @@ pub(crate) async fn admin_ping_tasks(
 }
 
 pub(crate) async fn admin_clients(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let admin = state.database(Storage::admin_state).await?;
+    let admin = state.admin_state().await?;
     let raw = admin["nodes"]
         .as_array()
         .ok_or_else(|| ApiError::unavailable("node data unavailable"))?;
