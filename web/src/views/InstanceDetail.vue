@@ -37,7 +37,6 @@ import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
 const LoadChart = defineAsyncComponent(() => import('@/components/LoadChart.vue'))
 const ProbeHistory = defineAsyncComponent(() => import('@/components/ProbeHistory.vue'))
-const PeerLatencyPanel = defineAsyncComponent(() => import('@/components/PeerLatencyPanel.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -436,10 +435,7 @@ const trafficProgressStyle = computed(() => ({
         </div>
 
         <LoadChart :uuid="data.uuid" :hours="historyHours" />
-        <div class="space-y-4">
-          <ProbeHistory :uuid="data.uuid" :selected-hours="historyHours" detail-interactions />
-          <PeerLatencyPanel :node-id="data.uuid" :hours="historyHours" />
-        </div>
+        <ProbeHistory :uuid="data.uuid" :selected-hours="historyHours" detail-interactions />
       </section>
     </template>
   </div>

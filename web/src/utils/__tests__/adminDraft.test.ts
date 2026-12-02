@@ -30,11 +30,6 @@ function nodeFixture(overrides: Partial<ManagedNode> = {}): ManagedNode {
     traffic_limit_bytes: 1024 ** 3,
     traffic_limit_type: 'sum',
     traffic_reset_day: 1,
-    peer_probe: {
-      kind: 'tcp',
-      family: 'auto',
-      disabled: false,
-    },
     ...overrides,
   }
 }
@@ -91,7 +86,7 @@ describe('admin draft comparison and server sync helpers', () => {
     }, snapshot)).toBe(true)
   })
 
-  it('formats a complete read-only backup snapshot including billing, expiry, traffic, peer probe, IP, remark, and unadded tag text', () => {
+  it('formats a complete read-only backup snapshot including billing, expiry, traffic, IP, remark, and unadded tag text', () => {
     const snapshot = createNodeDraftSnapshot(nodeFixture({
       ipv4: '203.0.113.10',
       ipv6: '2001:db8::1',
@@ -110,7 +105,6 @@ describe('admin draft comparison and server sync helpers', () => {
     expect(backup).toContain('待添加标签（尚未点击添加）：PendingTag<violet>')
     expect(backup).toContain('公网 IPv4：203.0.113.10')
     expect(backup).toContain('公网 IPv6：2001:db8::1')
-    expect(backup).toContain('节点互测：TCP / auto')
     expect(backup).toContain('费用与周期：88.5 EUR / 90 天')
     expect(backup).toContain('到期时间（本地时间）：2026-12-31T23:59')
     expect(backup).toContain('自动续费标记：是')
@@ -153,7 +147,6 @@ describe('admin draft comparison and server sync helpers', () => {
       site_name: 'Senlun',
       private_site: true,
       agent_interval_seconds: 3,
-      peer_probe_interval_seconds: 60,
       earth_view_mode: 'earth',
     }
     const baseline = normalizeSiteSettings(raw)

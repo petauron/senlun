@@ -76,7 +76,7 @@ inputs change.
 release packaging to `release.yml` unless packaging or dependency inputs change.
 `scripts/ci-scope.mjs` (tested on every run) maps changed paths to jobs:
 Web sources run Web checks and both browser viewports; allowlisted standalone
-Agent collectors (`ip_unlock`, `return_routes`, `peer_latency`) and Agent CLI
+Agent collectors (`ip_unlock`, `return_routes`) and Agent CLI
 tests run `-p senlun-agent` Clippy and tests only; Service, protocol and live
 Agent reporting sources run crate-scoped Rust checks plus desktop browser flows;
 dependency,

@@ -330,21 +330,6 @@ export function formatActiveNodeFilterCriteria(input: {
   return parts
 }
 
-export function formatNodePeerProbeSummary(node: ManagedNode): string {
-  const probe = node.peer_probe
-  if (probe?.disabled)
-    return '已停用'
-  const kindLabel = probe?.kind === 'icmp'
-    ? 'ICMP Ping'
-    : 'TCP 443'
-  const familyLabel = probe?.family === 'ipv4'
-    ? 'IPv4'
-    : probe?.family === 'ipv6'
-      ? 'IPv6'
-      : '自动（优先 IPv4）'
-  return `${kindLabel} · ${familyLabel}`
-}
-
 export function formatNodeQuotaSummary(node: ManagedNode): string {
   const bytes = node.traffic_limit_bytes ?? 0
   const quotaText = bytes > 0

@@ -941,7 +941,6 @@ fn tier_upgrade_keeps_existing_minutes_readable_before_compaction() {
         db.execute_batch(
             "DROP TABLE metrics.snapshot_rollups;
              DROP TABLE metrics.probe_rollups;
-             DROP TABLE metrics.peer_probe_buckets;
              PRAGMA main.user_version=11;
              PRAGMA metrics.user_version=2;",
         )

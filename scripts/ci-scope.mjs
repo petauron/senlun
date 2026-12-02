@@ -75,7 +75,6 @@ const RULES = [
       'crates/senlun-agent/src/ip_unlock.rs',
       'crates/senlun-agent/src/return_routes.rs',
       'crates/senlun-agent/src/shanghai-routes.sh',
-      'crates/senlun-agent/src/peer_latency.rs',
     ),
     jobs: ['rust'],
     crate: 'senlun-agent',

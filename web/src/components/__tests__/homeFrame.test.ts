@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, createSSRApp, effectScope, nextTick, reactive, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import NodeCard from '@/components/NodeCard.vue'
-import NodeProbePanel from '@/components/NodeProbePanel.vue'
 import { useRegionTraffic } from '@/composables/useRegionTraffic'
 import { useNodesStore } from '@/stores/nodes'
 
@@ -86,9 +85,9 @@ function selectTraffic(overrides: Partial<SelectedTraffic> = {}) {
 
 let pinia: ReturnType<typeof createPinia>
 
-function renderSource(component: typeof NodeCard | typeof NodeProbePanel) {
+function renderSource() {
   const node = useNodesStore(pinia).nodesByUuid.get('a')!
-  return renderToString(createSSRApp(component, { node }).use(pinia))
+  return renderToString(createSSRApp(NodeCard, { node }).use(pinia))
 }
 
 beforeEach(() => {
@@ -165,9 +164,9 @@ describe('node card local traffic', () => {
 
   it('renders local amounts and progress bars on each fast poll', async () => {
     selectTraffic()
-    expect(await renderSource(NodeCard)).toMatch(/4 B\s*\/\s*32B/)
+    expect(await renderSource()).toMatch(/4 B\s*\/\s*32B/)
     selectTraffic({ used_bytes: 8, limit_bytes: 40, percentage: 20 })
-    const current = await renderSource(NodeCard)
+    const current = await renderSource()
     expect(current).toMatch(/8 B\s*\/\s*40B/)
     expect(current.match(/data-testid="traffic-progress"/g)).toHaveLength(1)
     expect(current).toMatch(/width:\s*20%/)
@@ -182,7 +181,7 @@ describe('node card local traffic', () => {
       down_bytes: null,
       percentage: null,
     })
-    const pending = await renderSource(NodeCard)
+    const pending = await renderSource()
     expect(pending).toContain('尚无本周期本地采样')
     expect(pending).toContain('aria-label="流量额度使用率不可判定"')
     expect(pending).not.toContain('data-testid="traffic-progress"')
@@ -194,47 +193,10 @@ describe('node card local traffic', () => {
       limit_bytes: 0,
       percentage: null,
     })
-    const html = await renderSource(NodeCard)
+    const html = await renderSource()
     expect(html).toMatch(/4 B\s*\/\s*∞/)
     expect(html).toContain('本地未设额度')
     expect(html).not.toContain('data-testid="traffic-progress"')
-  })
-})
-
-describe('node probe panel peer status', () => {
-  it('keeps a live cross-group peer and removes offline and detail-only peers', async () => {
-    const store = useNodesStore()
-    const client: Client = {
-      ...source,
-      peer_latency: {
-        node_id: 'b',
-        name: 'target',
-        kind: 'tcp',
-        family: 4,
-        status: 'ready',
-        latency_ms: 17,
-        expires_at_unix_ms: Date.now() + 60_000,
-      },
-    }
-    store.upsertNode('a', client, null)
-    update('a', { online: true })
-    expect(store.dashboardReady).toBe(false)
-    expect(await renderSource(NodeProbePanel)).toContain('17 ms')
-
-    store.initNodes({ a: client, b: target }, {})
-    update('a', { online: true })
-    update('b', { online: true })
-    expect(await renderSource(NodeProbePanel)).toContain('17 ms')
-    store.clearNodeStatus('b')
-    expect(await renderSource(NodeProbePanel)).toContain('暂无有效结果')
-
-    store.initNodes({ a: client }, {})
-    update('a', { online: true })
-    store.upsertNode('b', target, null)
-    update('b', { online: true })
-    expect(store.nodesByUuid.get('b')?.online).toBe(true)
-    expect(store.homeNodesByUuid.has('b')).toBe(false)
-    expect(await renderSource(NodeProbePanel)).toContain('暂无有效结果')
   })
 })
 
@@ -260,7 +222,7 @@ describe('node card IP classification badge', () => {
       ],
     }
     store.initNodes({ a: baseClient }, {})
-    const broadcastHtml = await renderSource(NodeCard)
+    const broadcastHtml = await renderSource()
     expect(broadcastHtml).toContain('ip-classification-flag')
     expect(broadcastHtml).toContain('>广播<')
     expect(broadcastHtml).toContain('广播 IP')
@@ -284,7 +246,7 @@ describe('node card IP classification badge', () => {
       ],
     }
     store.initNodes({ a: unknownClient }, {})
-    const unknownHtml = await renderSource(NodeCard)
+    const unknownHtml = await renderSource()
     expect(unknownHtml).not.toContain('ip-classification-flag')
   })
 })

@@ -23,7 +23,6 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await expect(card).toContainText('e2e-node')
   await expect(card.locator(':scope > div:first-child > div:first-child')).toHaveText('e2e-node')
   await expect(card.getByLabel(/^最近 .+的平均延迟与探测结果，每格约 \d+ 分钟$/)).toBeVisible()
-  await expect(card.getByText('节点互测', { exact: true })).toHaveCount(1)
   await expect(card.locator('.grid.grid-cols-2 > div').nth(3).locator('.truncate').first()).toHaveCSS('white-space', 'nowrap')
   const flag = card.getByRole('img', { name: 'SG', exact: true })
   await expect(flag).toHaveAttribute('src', '/assets/flags/sg.svg')
@@ -104,7 +103,6 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await expect(page.getByText('在线', { exact: true })).toBeVisible()
   await expect(page.getByText('CPU', { exact: true }).first()).toBeVisible()
   await expect(page.getByRole('tab', { name: '6h', exact: true })).toBeVisible()
-  await expect(page.getByText('节点互测', { exact: true })).toBeVisible()
   await expect(page.getByText(/查看最近 .* 个采样点的数据表/)).toHaveCount(0)
 
   const accessibility = await new AxeBuilder({ page }).analyze()
@@ -172,15 +170,14 @@ test('Emerald maps mode renders the bundled world map with node counts', async (
   expect(asset.ok()).toBe(true)
 })
 
-test('home rates, capacity, local traffic usage and peer availability follow the same fast poll', async ({ page }) => {
+test('home rates, capacity, and local traffic usage follow the same fast poll', async ({ page }) => {
   const source = '00000000-0000-4000-8000-000000000401'
   const neighbor = '00000000-0000-4000-8000-000000000402'
-  const peer = '00000000-0000-4000-8000-000000000403'
+  const otherGroupNode = '00000000-0000-4000-8000-000000000403'
   const japanIds = [
     '00000000-0000-4000-8000-000000000404',
     '00000000-0000-4000-8000-000000000405',
   ]
-  const now = Date.now()
   let frame = 0
   const serveNodes = createSyntheticNodeRpc([
     {
@@ -188,15 +185,6 @@ test('home rates, capacity, local traffic usage and peer availability follow the
       name: 'frame-source',
       region: 'SG',
       group: 'Frame',
-      peer_latency: {
-        node_id: peer,
-        name: 'frame-peer',
-        kind: 'tcp',
-        family: 4,
-        status: 'ready',
-        latency_ms: 17,
-        expires_at_unix_ms: now + 600_000,
-      },
     },
     {
       uuid: neighbor,
@@ -205,8 +193,8 @@ test('home rates, capacity, local traffic usage and peer availability follow the
       group: 'Frame',
     },
     {
-      uuid: peer,
-      name: 'frame-peer',
+      uuid: otherGroupNode,
+      name: 'frame-other-group',
       region: 'JP',
       group: 'Other',
     },
@@ -218,7 +206,7 @@ test('home rates, capacity, local traffic usage and peer availability follow the
     })),
   ], undefined, (uuid, status, latest) => {
     const version = latest ? frame : 0
-    if (uuid === peer)
+    if (uuid === otherGroupNode)
       return { ...status, online: version === 0 }
     if (japanIds.includes(uuid)) {
       return {
@@ -291,7 +279,7 @@ test('home rates, capacity, local traffic usage and peer availability follow the
   const region = page.getByTestId('earth-map').locator('button[data-code="SG"]')
   await region.click()
   await region.focus()
-  await expect(page.getByRole('link', { name: '查看 frame-peer 节点详情' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: '查看 frame-other-group 节点详情' })).toHaveCount(0)
 
   // Capture the other readouts on the first animation frame with the new headline.
   async function readFrame(total: string) {
@@ -316,7 +304,6 @@ test('home rates, capacity, local traffic usage and peer availability follow the
         memory: value(card?.querySelector('[data-testid="memory-usage"]')),
         disk: value(card?.querySelector('[data-testid="disk-usage"]')),
         usage: value(card?.querySelector('[role="group"][aria-label^="本地流量，"]')),
-        peer: value(card?.querySelector('[data-testid="peer-latency"]'))?.replace(/\s/g, ''),
         status: value(card?.querySelector('[role="status"][title]')),
       }
     }, total, { polling: 'raf' })
@@ -342,7 +329,6 @@ test('home rates, capacity, local traffic usage and peer availability follow the
     memory: '32 B / 128 B',
     disk: '64 B / 256 B',
     usage: '8 B / 32B',
-    peer: '节点互测frame-peerTCP17ms',
     status: null,
   })
   const fastFrames = [
@@ -382,7 +368,6 @@ test('home rates, capacity, local traffic usage and peer availability follow the
       ...expanded,
       memory: '96 B / 256 B',
       disk: '16 B / 128 B',
-      peer: '节点互测暂无有效结果',
     })
   }
 })
@@ -408,85 +393,26 @@ test('instance history uses the six shared ranges regardless of full retention',
   await expect(ranges.getByRole('tab')).toHaveText(['1h', '6h', '12h', '1d', '3d', '7d'])
 })
 
-test('the detail history range drives resource, carrier and directional peer charts', async ({ page }) => {
-  const peer = '00000000-0000-4000-8000-000000000042'
-  await page.route('**/api/v1/nodes/*/peer-latency', route => route.fulfill({
-    json: [
-      {
-        node_id: peer,
-        name: 'Test peer',
-        family: 4,
-        kind: 'icmp',
-        status: 'ready',
-        latency_ms: 12,
-      },
-    ],
-  }))
-  await page.route('**/api/v1/nodes/*/peer-latency/history?*', (route) => {
-    const hours = Number(new URL(route.request().url()).searchParams.get('hours'))
-    const end = Date.now()
-    const width = hours === 24
-      ? 900_000
-      : 300_000
-    return route.fulfill({
-      json: {
-        start_unix_ms: end - hours * 3_600_000,
-        end_unix_ms: end,
-        bucket_ms: width,
-        points: [4, 6].map(family => ({
-          bucket_unix_ms: Math.floor(end / width) * width,
-          family,
-          kind: 'icmp',
-          latency_ms: family === 4
-            ? 12
-            : null,
-          successes: family === 4
-            ? 4
-            : 0,
-          timeouts: 0,
-          failures: 0,
-          unavailable: family === 4
-            ? 0
-            : 1,
-        })),
-      },
-    })
-  })
+test('the detail history range drives resource and carrier charts', async ({ page }) => {
   await login(page)
   await page.getByRole('link', { name: '查看 e2e-node 节点详情' }).click()
-  await expect(page.getByLabel('互测对端节点')).toContainText('Test peer')
-  await expect(page.getByText('0%', { exact: true })).toBeVisible()
-  await expect(page.getByText('无有效样本', { exact: true })).toBeVisible()
-
-  const peerRequest = page.waitForRequest(req => req.url().includes('/peer-latency/history?')
-    && new URL(req.url()).searchParams.get('hours') === '6'
-    && new URL(req.url()).searchParams.get('peer') === peer)
-  const carrierRequest = page.waitForRequest((req) => {
-    const url = new URL(req.url())
-    return /\/api\/v1\/nodes\/[^/]+\/probes$/.test(url.pathname) && url.searchParams.get('hours') === '6'
-  })
-  const loadRequest = page.waitForRequest((req) => {
-    if (!req.url().endsWith('/api/rpc2'))
-      return false
-    const request = req.postDataJSON()
-    return request?.method === 'common:getRecords' && request.params?.type === 'load' && request.params?.hours === 6
-  })
   const ranges = page.getByRole('tablist', { name: '历史图表时间范围' })
-  await ranges.getByRole('tab', { name: '6h', exact: true }).click()
-  await Promise.all([peerRequest, carrierRequest, loadRequest])
-  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按5 分钟汇总')
-
-  const dayHistory = page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return url.pathname.endsWith('/peer-latency/history') && url.searchParams.get('hours') === '24'
-  })
-  const dayTab = ranges.getByRole('tab', { name: '1d', exact: true })
-  await dayTab.click()
-  await expect(dayTab).toHaveAttribute('data-state', 'active')
-  const response = await dayHistory
-  expect(response.ok()).toBe(true)
-  expect((await response.json()).bucket_ms).toBe(900_000)
-  await expect(page.getByTestId('peer-history-resolution')).toHaveText('按15 分钟汇总')
+  for (const [label, hours] of [['6h', 6], ['1d', 24]] as const) {
+    const carrierRequest = page.waitForRequest((req) => {
+      const url = new URL(req.url())
+      return /\/api\/v1\/nodes\/[^/]+\/probes$/.test(url.pathname) && url.searchParams.get('hours') === String(hours)
+    })
+    const loadRequest = page.waitForRequest((req) => {
+      if (!req.url().endsWith('/api/rpc2'))
+        return false
+      const request = req.postDataJSON()
+      return request?.method === 'common:getRecords' && request.params?.type === 'load' && request.params?.hours === hours
+    })
+    const tab = ranges.getByRole('tab', { name: label, exact: true })
+    await tab.click()
+    await Promise.all([carrierRequest, loadRequest])
+    await expect(tab).toHaveAttribute('data-state', 'active')
+  }
   await expect(page.getByText(/查看最近.+(条记录|个采样点的数据表)/)).toHaveCount(0)
 })
 
