@@ -52,7 +52,7 @@ const columns: ColumnConfig[] = [
   {
     key: 'quality',
     label: 'IP 质量',
-    width: '196px',
+    width: '236px',
     sortable: false,
   },
   {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { NodeData } from '@/stores/nodes'
-import type { Client } from '@/utils/rpc'
+import type { Client, IpClassification } from '@/utils/rpc'
 import { Icon } from '@iconify/vue'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import NodeIpVersionSwitch from '@/components/NodeIpVersionSwitch.vue'
@@ -9,6 +9,7 @@ import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { getSharedApi } from '@/utils/api'
+import { normalizeIpClassification } from '@/utils/nodeBadges'
 
 const props = withDefaults(defineProps<{ node: NodeData, compact?: boolean, mobileTouchTarget?: boolean }>(), {
   compact: false,
@@ -127,7 +128,13 @@ async function detect() {
     const result = await getSharedApi().post<NetworkState>(`admin/nodes/${encodeURIComponent(uuid)}/return-routes/check`, { family: selectedFamily })
     apply(uuid, result)
     try {
-      const score = await getSharedApi().post<{ data: { reputation: { trust_score: number | null } }, meta: { updated_at: string } }>('admin/ip-info/v1/refresh', { uuid, ip })
+      const score = await getSharedApi().post<{
+        data: {
+          reputation: { trust_score: number | null }
+          classification?: IpClassification | null
+        }
+        meta: { updated_at: string }
+      }>('admin/ip-info/v1/refresh', { uuid, ip })
       const node = nodes.nodes.find(value => value.uuid === uuid)
       const nowAddress = selectedFamily === 4
         ? node?.ipv4
@@ -140,6 +147,7 @@ async function detect() {
             score: score.data.reputation.trust_score,
             provider: 'Net.Coffee',
             updated_at_unix_ms: Date.parse(score.meta.updated_at),
+            classification: normalizeIpClassification(score.data.classification),
           },
         ]
       }

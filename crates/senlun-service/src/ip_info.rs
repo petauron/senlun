@@ -517,7 +517,8 @@ pub(crate) async fn projected_client(
 }
 
 // Only attach cached scores to nodes already visible in this response. Public
-// clients receive the family and score metadata without the registered address.
+// clients receive the family, score, and classification metadata without the
+// registered address.
 fn enrich_scores(
     value: &mut Value,
     addresses: &[String; 2],
@@ -537,16 +538,46 @@ fn enrich_scores(
                 let entry = entries.get(&format!("{ip}:false"));
                 let score =
                     entry.and_then(|entry| entry.data["reputation"]["trust_score"].as_f64());
+                let classification = entry.and_then(projected_classification);
                 Some(json!({
                     "family": family,
                     "score": score,
                     "provider": "Net.Coffee",
-                    "updated_at_unix_ms": entry.map(|entry| entry.updated * 1000)
+                    "updated_at_unix_ms": entry.map(|entry| entry.updated * 1000),
+                    "classification": classification
                 }))
             })
             .collect();
         value["ip_scores"] = json!(scores);
     }
+}
+
+fn projected_classification(entry: &Entry) -> Option<Value> {
+    let classification = entry.data.get("classification")?;
+    let kind = classification["type"].as_str()?;
+    let default_label = match kind {
+        "native" => "原生 IP",
+        "broadcast" => "广播 IP",
+        "anycast" => "任播 IP",
+        "unknown" => "未知",
+        _ => return None,
+    };
+    let label = classification["label"]
+        .as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .unwrap_or(default_label);
+    let source = match classification["source"].as_str() {
+        Some("provider_verdict") => "provider_verdict",
+        Some("country_comparison") => "country_comparison",
+        _ => "unavailable",
+    };
+    Some(json!({
+        "type": kind,
+        "label": label,
+        "geolocated_country_code": country(classification, "geolocated_country_code"),
+        "registered_country_code": country(classification, "registered_country_code"),
+        "source": source
+    }))
 }
 
 fn string(raw: &Value, key: &str) -> Value {
@@ -1050,6 +1081,88 @@ mod tests {
         assert_eq!(result["latency"]["available_count"], 1);
         assert_eq!(result["latency"]["timeout_count"], 1);
         assert!(result["latency"]["nodes"][1]["latency_ms"].is_null());
+    }
+    #[test]
+    fn projects_cached_classification_per_family_without_leaking_addresses() {
+        let v4: IpAddr = "198.51.100.10".parse().unwrap();
+        let v6: IpAddr = "2001:db8::10".parse().unwrap();
+        let v4_data = normalize_lookup(
+            &json!({
+                "ip": "198.51.100.10",
+                "countryCode": "JP",
+                "registered_country_code": "US",
+                "trust_score": 78.5
+            }),
+            v4,
+        )
+        .unwrap();
+        let v6_data = normalize_lookup(
+            &json!({
+                "ip": "2001:db8::10",
+                "countryCode": "SG",
+                "registered_country_code": "SG",
+                "ai_verdict": {"label": "原生 IP", "confidence": 95},
+                "trust_score": 96.0
+            }),
+            v6,
+        )
+        .unwrap();
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            format!("{v4}:false"),
+            Entry {
+                data: v4_data,
+                updated: 1_700_000_000,
+                ttl: DAY,
+            },
+        );
+        entries.insert(
+            format!("{v6}:false"),
+            Entry {
+                data: v6_data,
+                updated: 1_700_000_010,
+                ttl: DAY,
+            },
+        );
+
+        let addresses = [v4.to_string(), v6.to_string()];
+        let mut visitor = json!({});
+        enrich_scores(&mut visitor, &addresses, Some(&entries), false);
+        assert!(visitor.get("ipv4").is_none());
+        assert!(visitor.get("ipv6").is_none());
+        assert_eq!(visitor["ip_scores"][0]["family"], 4);
+        assert_eq!(visitor["ip_scores"][0]["score"], 78.5);
+        assert_eq!(
+            visitor["ip_scores"][0]["classification"],
+            json!({
+                "type": "broadcast",
+                "label": "广播 IP",
+                "geolocated_country_code": "JP",
+                "registered_country_code": "US",
+                "source": "country_comparison"
+            })
+        );
+        assert_eq!(visitor["ip_scores"][1]["family"], 6);
+        assert_eq!(visitor["ip_scores"][1]["score"], 96.0);
+        assert_eq!(
+            visitor["ip_scores"][1]["classification"],
+            json!({
+                "type": "native",
+                "label": "原生 IP",
+                "geolocated_country_code": "SG",
+                "registered_country_code": "SG",
+                "source": "provider_verdict"
+            })
+        );
+        assert!(visitor["ip_scores"][1]["classification"].get("confidence").is_none());
+
+        let invalid = Entry {
+            data: json!({"classification": {"type": "synthetic"}}),
+            updated: 1_700_000_020,
+            ttl: DAY,
+        };
+        assert!(projected_classification(&invalid).is_none());
     }
     #[test]
     fn stale_cache_is_bounded() {
