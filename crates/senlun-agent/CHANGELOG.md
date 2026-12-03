@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.0](https://github.com/petauron/senlun/compare/senlun-agent-v0.4.0...senlun-agent-v0.5.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* second-pass codebase, dependency, CI, doc, and test simplification ([#434](https://github.com/petauron/senlun/issues/434))
+* remove third-party themes, legacy migrations, dead compat code, and redundant tests ([#430](https://github.com/petauron/senlun/issues/430))
+* The dedicated node-to-node probe APIs are removed. Regular Agent reporting and configurable probes retain their existing APIs.
+
+### Features
+
+* remove node-to-node probes ([#425](https://github.com/petauron/senlun/issues/425)) ([d09bc84](https://github.com/petauron/senlun/commit/d09bc84e0928f2425977fa6fe8e3d6b08d46b890)), closes [#424](https://github.com/petauron/senlun/issues/424)
+* remove third-party themes, legacy migrations, dead compat code, and redundant tests ([#430](https://github.com/petauron/senlun/issues/430)) ([38668fb](https://github.com/petauron/senlun/commit/38668fb62b976930c78459c2e19ce7c006c3c027)), closes [#429](https://github.com/petauron/senlun/issues/429)
+
+
+### Code Refactoring
+
+* second-pass codebase, dependency, CI, doc, and test simplification ([#434](https://github.com/petauron/senlun/issues/434)) ([6519f62](https://github.com/petauron/senlun/commit/6519f628077e8c4393770156771ea0e43909157b)), closes [#433](https://github.com/petauron/senlun/issues/433)
+
 ## [0.4.0](https://github.com/petauron/senlun/compare/senlun-agent-v0.3.0...senlun-agent-v0.4.0) (2026-12-02)
 
 

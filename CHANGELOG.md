@@ -4,6 +4,30 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.12.0](https://github.com/petauron/senlun/compare/v0.11.0...v0.12.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* second-pass codebase, dependency, CI, doc, and test simplification ([#434](https://github.com/petauron/senlun/issues/434))
+* remove third-party themes, legacy migrations, dead compat code, and redundant tests ([#430](https://github.com/petauron/senlun/issues/430))
+* The dedicated node-to-node probe APIs are removed. Regular Agent reporting and configurable probes retain their existing APIs.
+
+### Features
+
+* remove node-to-node probes ([#425](https://github.com/petauron/senlun/issues/425)) ([d09bc84](https://github.com/petauron/senlun/commit/d09bc84e0928f2425977fa6fe8e3d6b08d46b890)), closes [#424](https://github.com/petauron/senlun/issues/424)
+* remove third-party themes, legacy migrations, dead compat code, and redundant tests ([#430](https://github.com/petauron/senlun/issues/430)) ([38668fb](https://github.com/petauron/senlun/commit/38668fb62b976930c78459c2e19ce7c006c3c027)), closes [#429](https://github.com/petauron/senlun/issues/429)
+
+
+### Bug Fixes
+
+* align admin node list flags and ordering with dashboard ([#428](https://github.com/petauron/senlun/issues/428)) ([a3028e7](https://github.com/petauron/senlun/commit/a3028e75392006cd08f8ad6fd375ff94724242ef)), closes [#427](https://github.com/petauron/senlun/issues/427)
+
+
+### Code Refactoring
+
+* second-pass codebase, dependency, CI, doc, and test simplification ([#434](https://github.com/petauron/senlun/issues/434)) ([6519f62](https://github.com/petauron/senlun/commit/6519f628077e8c4393770156771ea0e43909157b)), closes [#433](https://github.com/petauron/senlun/issues/433)
+
 ## [0.11.0](https://github.com/petauron/senlun/compare/v0.10.0...v0.11.0) (2026-12-02)
 
 
