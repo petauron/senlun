@@ -1,3 +1,5 @@
+use std::{ffi::OsStr, path::Path};
+
 use axum::{
     body::Body,
     extract::State,
@@ -11,6 +13,43 @@ use crate::AppState;
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
 struct WebAssets;
+
+fn content_type(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json" | "map") => "application/json",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn cache_control_for(path: &str) -> &'static str {
+    if path == "index.html" {
+        "no-cache"
+    } else if path.starts_with("assets/")
+        && !path.starts_with("assets/flags/")
+        && !path.starts_with("assets/logo/")
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
 
 pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Response {
     let requested_path = uri.path().trim_start_matches('/');
@@ -35,17 +74,8 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
             None => return StatusCode::NOT_FOUND.into_response(),
         },
     };
-    let mime = mime_guess::from_path(served_path).first_or_octet_stream();
-    let cache_control = if served_path == "index.html" {
-        "no-cache"
-    } else if served_path == "senlun-avatar.png"
-        || served_path.starts_with("assets/flags/")
-        || served_path.starts_with("assets/logo/")
-    {
-        "public, max-age=3600"
-    } else {
-        "public, max-age=31536000, immutable"
-    };
+    let mime = content_type(served_path);
+    let cache_control = cache_control_for(served_path);
 
     let rates_origin = if served_path == "index.html" {
         match state.database(crate::storage::Storage::settings).await {
@@ -57,7 +87,7 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache_control)
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
@@ -70,4 +100,31 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
         )
         .body(Body::from(asset.data.into_owned()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_control_for;
+
+    #[test]
+    fn immutable_caching_applies_only_to_hashed_bundle_assets() {
+        assert_eq!(cache_control_for("index.html"), "no-cache");
+        assert_eq!(
+            cache_control_for("assets/app-abc123.js"),
+            "public, max-age=31536000, immutable"
+        );
+        for unhashed in [
+            "senlun-avatar.png",
+            "assets/flags/sg.svg",
+            "assets/logo/linux.svg",
+            "maps/world.json",
+            "THIRD_PARTY_LICENSES.md",
+        ] {
+            assert_eq!(
+                cache_control_for(unhashed),
+                "public, max-age=3600",
+                "{unhashed}"
+            );
+        }
+    }
 }

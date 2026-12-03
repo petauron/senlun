@@ -30,7 +30,7 @@ crates/senlun-protocol  Shared wire types and protocol version
 crates/senlun-service   HTTP API and monitoring service
 crates/senlun-agent     Low-memory host metrics collector
 web/                   Embedded Emerald-based Web dashboard
-docs/                  Architecture and roadmap
+docs/                  Architecture, operations, and administration guides
 ```
 
 ## Current basic monitoring slice
@@ -122,5 +122,3 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [Co
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
-
-Shanghai TCP return-route collection and persistent Net.Coffee scores (24-hour cache): see [Monitoring administration](docs/MONITORING.md#shanghai-return-routes-and-netcoffee-scores).

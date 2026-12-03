@@ -123,10 +123,8 @@ After updating the binary and configuration:
 sudo systemctl restart senlun-agent
 ```
 
-Keep existing credentials; no new enrollment is required. For this combined
-monitoring upgrade, update the Service first: Alpha.2 rejects the new optional
-snapshot fields, and the new Service migrates its database to schema v3. GeoIP
-itself reuses the existing region field. Discovery runs independently of metric delivery.
+Keep existing credentials; no new enrollment is required. GeoIP reuses the
+existing region field and runs independently of metric delivery.
 Each attempt has a five-second timeout and an 8 KiB response limit. A successful
 result is refreshed after 24 hours; failures retry after 15 minutes and preserve
 the last successful country in memory. The cache is not persisted across Agent
@@ -139,8 +137,7 @@ the country's flag on the node card and globe. Disabled discovery with an empty
 manual region emits a warning. Network errors, rate limits, malformed responses,
 and unknown countries leave monitoring operational. To disable further lookups,
 set `SENLUN_GEOIP_PROVIDER=disabled` and restart; set a manual region as well if the
-node should remain positioned. These options are not implemented in Alpha.2;
-changing only the environment of an old binary will not enable discovery.
+node should remain positioned.
 
 Provider response formats: [GeoJS](https://www.geojs.io/docs/v1/endpoints/geo/)
 and [IPinfo](https://github.com/komari-monitor/komari/blob/main/utils/geoip/ipinfo.go).
@@ -158,7 +155,7 @@ docker run --detach --name senlun --restart unless-stopped \
   "${SENLUN_SERVICE_IMAGE:?Set an image built from this revision}"
 ```
 
-Use an image built from this revision for token-free setup; older releases may require a setup token. Publish to loopback and terminate TLS at the reverse proxy. Open `/login` and create the first administrator before sharing the public address. Later setup attempts are rejected. The [Compose example](../deploy/docker-compose.yml) provides the same configuration. Run local administration with `docker exec`, using the database path already present in the image environment.
+Publish to loopback and terminate TLS at the reverse proxy. Open `/login` and create the first administrator before sharing the public address. Later setup attempts are rejected. The [Compose example](../deploy/docker-compose.yml) provides the same configuration. Run local administration with `docker exec`, using the database path already present in the image environment.
 
 ## Credential lifecycle
 
@@ -224,13 +221,11 @@ The Service uses two paired SQLite files:
 Run the online backup command as the Service account:
 
 ```bash
-sudo -u senlun env SENLUN_DATABASE_PATH=/var/lib/senlun/senlun.db \
+sudo -u senlun env SENLUN_DATABASE_PATH=/var/lib/senlun/senlun-store/senlun.db \
   /usr/local/bin/senlun-service backup
 ```
 
 Senlun briefly reserves both database writers, then uses SQLite's online backup API to copy and integrity-check both files. Backup copies are finalized in DELETE journal mode so they can be read independently without WAL sidecars; the running databases remain in WAL mode. The command prints a mode-0700 **directory**, containing mode-0600 `senlun.db`, `senlun.metrics.db` and `manifest.json`. The complete directory is published only after both copies and the manifest are fsynced. Copy that entire directory to encrypted storage and test restoration periodically. Writers can wait or time out during a large backup; schedule it outside peak ingestion periods. Failed backups may leave an unpublished `.partial` directory, which is not a usable backup.
-
-The schema-3 to schema-4 split first creates and verifies a **single-file pre-upgrade backup** beside the original control database. Stop the old Service before upgrading. Migration uses a rollback-journal transaction across both files, verifies all copied snapshot/probe/traffic fields, and only then removes the old metric tables. Insufficient space, newer schemas, a mismatched pair or an occupied destination fail closed. An interrupted migration is recovered by SQLite's journals; do not delete journal files manually. Allow extra disk space for the pre-upgrade backup, new metrics file, rollback journals and temporary verification work. Dropping old tables frees reusable pages inside the control file but does not automatically shrink it.
 
 Restore only while the Service is stopped:
 
@@ -239,7 +234,7 @@ Restore only while the Service is stopped:
 3. Set ownership to `senlun:senlun`, directory mode to 0700, and both database modes to 0600.
 4. Start the Service and verify `/healthz`, the dashboard, Agent ingestion, and recent history.
 
-Senlun performs forward-only schema migrations and does not automatically downgrade a database. To roll back across the split, restore the single-file pre-upgrade backup with the previous binary, retaining the split pair separately rather than mixing it with the old file. Never replace a missing metrics database with an empty file.
+Senlun performs forward-only schema migrations and does not automatically downgrade a database. Never replace a missing metrics database with an empty file.
 
 ## Upgrade, rollback, and uninstall
 
@@ -267,11 +262,6 @@ sudo ./deploy/uninstall-systemd.sh service
 ```
 
 Take a backup before manually deleting preserved paths under `/var/lib/senlun`, `/var/lib/senlun-agent`, or `/etc/senlun`.
-
-Upgrading from a version with node-to-node probes removes their saved settings
-and history after backing up the database pair. Older Agents can continue
-reporting host metrics and regular probes. They may periodically log a warning
-about the removed endpoint until upgraded.
 
 ## Capacity and metric selection
 

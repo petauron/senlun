@@ -25,7 +25,7 @@ import {
   isNodeDraftDirty,
   shouldSyncNodeDraftFromServer,
 } from '@/utils/adminDraft'
-import { normalizePublicRemark, validatePublicRemark } from '@/utils/adminEditing'
+import { formatPendingAlert, normalizePublicRemark, resolveElement, validatePublicRemark } from '@/utils/adminEditing'
 import {
   buildNodeRegionFilterOptions,
   filterManagedNodes,
@@ -128,12 +128,7 @@ function setNodeButtonRef(id: string, el: Element | ComponentPublicInstance | nu
 }
 
 function setSearchInputRef(el: Element | ComponentPublicInstance | null): void {
-  if (el instanceof HTMLElement)
-    searchInputRef.value = el
-  else if (el && '$el' in el && el.$el instanceof HTMLElement)
-    searchInputRef.value = el.$el
-  else
-    searchInputRef.value = null
+  searchInputRef.value = resolveElement(el)
 }
 
 const queryNodeId = computed(() => typeof route.query.node === 'string'
@@ -525,12 +520,6 @@ const pendingSyncNodeIds = computed(() => {
     ids.add(pendingDangerRefreshNodeId.value)
   return ids
 })
-
-function formatPendingAlert(message: string, resyncFailure: string): string {
-  return resyncFailure
-    ? `${message}（重新同步失败：${resyncFailure}）`
-    : message
-}
 
 function isDangerActionDisabled(action: NodeDangerActionKind): boolean {
   if (busy.value)

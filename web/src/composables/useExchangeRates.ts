@@ -1,9 +1,9 @@
 import type { CurrencyCode } from '@/utils/financeHelper'
-import { useNow } from '@vueuse/core'
-import dayjs from 'dayjs'
 import { computed, onBeforeUnmount, shallowRef, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
+import { formatDate } from '@/utils/dateFormat'
 import { CURRENCY_SYMBOLS, REFERENCE_EXCHANGE_RATES } from '@/utils/financeHelper'
+import { useNow } from '@/utils/vueHelpers'
 
 const datePattern = /^\d{4}-\d{2}-\d{2}$/
 const cacheKey = 'senlun:frankfurter-cny:v1'
@@ -28,7 +28,7 @@ export function useExchangeRates() {
   const date = shallowRef('')
   const live = computed(() => Boolean(date.value))
   const clock = useNow({ interval: 60000 })
-  const day = computed(() => dayjs(clock.value).format('YYYY-MM-DD'))
+  const day = computed(() => formatDate(clock.value, 'YYYY-MM-DD'))
   let controller: AbortController | undefined
   const loading = shallowRef(false)
   const feedback = shallowRef('')
@@ -37,7 +37,7 @@ export function useExchangeRates() {
     controller = undefined
     loading.value = false
     feedback.value = ''
-    if (app.publicSettings?.theme_settings?.dailyExchangeRates !== true) {
+    if (app.publicSettings?.dailyExchangeRates !== true) {
       rates.value = REFERENCE_EXCHANGE_RATES
       date.value = ''
       return
@@ -94,7 +94,7 @@ export function useExchangeRates() {
         loading.value = false
     }
   }
-  watch(() => [app.publicSettings?.theme_settings?.dailyExchangeRates, day.value], () => load(), { immediate: true })
+  watch(() => [app.publicSettings?.dailyExchangeRates, day.value], () => load(), { immediate: true })
   onBeforeUnmount(() => controller?.abort())
   return {
     rates,

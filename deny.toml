@@ -24,11 +24,6 @@ allow = [
 [licenses.private]
 ignore = false
 
-[bans]
-multiple-versions = "warn"
-wildcards = "deny"
-highlight = "all"
-
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

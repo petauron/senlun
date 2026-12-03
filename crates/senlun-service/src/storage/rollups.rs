@@ -2,7 +2,7 @@
 //!
 //! Hot tables use SQLite's bounded in-memory database, so savepoints and failed
 //! commits roll back hot samples together with the durable traffic ledger.
-use super::{HistoryView, StorageError, format_timestamp, history_row, to_i64};
+use super::{StorageError, format_timestamp, snapshot_row, to_i64};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,13 +138,15 @@ impl SnapshotMinute {
     )]
     pub(crate) fn record(&self, resolution: u64) -> Value {
         let mut value = self.last.clone();
+        if let Some(object) = value.as_object_mut() {
+            object.retain(|key, _| queries::chart_field(key));
+        }
         if self.samples > 1 || resolution > 0 {
             for (name, stat) in &self.metrics {
                 // Cumulative counters are last values, never averaged or summed.
-                if matches!(
-                    name.as_str(),
-                    "net_total_up" | "net_total_down" | "clock_skew_ms"
-                ) {
+                if !queries::chart_field(name)
+                    || matches!(name.as_str(), "net_total_up" | "net_total_down")
+                {
                     continue;
                 }
                 let v = if matches!(
@@ -157,14 +159,7 @@ impl SnapshotMinute {
                 };
                 value[name] = if matches!(
                     name.as_str(),
-                    "cpu"
-                        | "gpu"
-                        | "temp"
-                        | "load"
-                        | "load5"
-                        | "load15"
-                        | "connections"
-                        | "connections_udp"
+                    "cpu" | "gpu" | "temp" | "load" | "connections" | "connections_udp"
                 ) {
                     json!(v)
                 } else {
@@ -173,14 +168,6 @@ impl SnapshotMinute {
             }
         }
         value["time"] = json!(format_timestamp(self.last_received));
-        value["samples"] = json!(self.samples);
-        value["resolution_ms"] = json!(resolution);
-        value["peaks"] = json!(
-            self.metrics
-                .iter()
-                .map(|(k, v)| (k.clone(), v.max))
-                .collect::<BTreeMap<_, _>>()
-        );
         value
     }
 }
@@ -230,14 +217,10 @@ impl ReadSnapshotMinute {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn into_record(self, resolution: u64, view: HistoryView) -> Value {
+    fn into_record(self, resolution: u64) -> Value {
         let mut value = self.last;
-        let mut peaks = (view == HistoryView::Full).then(serde_json::Map::new);
         for (name, stat) in self.metrics {
-            let keep_last = matches!(
-                name.as_str(),
-                "net_total_up" | "net_total_down" | "clock_skew_ms"
-            );
+            let keep_last = matches!(name.as_str(), "net_total_up" | "net_total_down");
             if (self.samples > 1 || resolution > 0) && !keep_last {
                 let v = if matches!(
                     name.as_str(),
@@ -249,30 +232,15 @@ impl ReadSnapshotMinute {
                 };
                 value[&name] = if matches!(
                     name.as_str(),
-                    "cpu"
-                        | "gpu"
-                        | "temp"
-                        | "load"
-                        | "load5"
-                        | "load15"
-                        | "connections"
-                        | "connections_udp"
+                    "cpu" | "gpu" | "temp" | "load" | "connections" | "connections_udp"
                 ) {
                     json!(v)
                 } else {
                     json!(v.max(0.0) as u64)
                 };
             }
-            if let Some(peaks) = &mut peaks {
-                peaks.insert(name, json!(stat.max));
-            }
         }
         value["time"] = json!(format_timestamp(self.last_received));
-        if let Some(peaks) = peaks {
-            value["samples"] = json!(self.samples);
-            value["resolution_ms"] = json!(resolution);
-            value["peaks"] = Value::Object(peaks);
-        }
         value
     }
 }
@@ -417,38 +385,6 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, StorageError
 }
 fn encode<T: Serialize>(value: &T) -> Result<String, StorageError> {
     serde_json::to_string(value).map_err(|_| StorageError::InvalidInput("invalid minute summary"))
-}
-
-pub(crate) fn latest_extensions(
-    db: &Connection,
-    node: &str,
-) -> Result<Option<Value>, StorageError> {
-    let hot: Option<String> = db
-        .prepare_cached(
-            "SELECT extensions FROM hot.snapshots WHERE node_id=?1
-             ORDER BY received_at_ms DESC, id DESC LIMIT 1",
-        )?
-        .query_row([node], |r| r.get(0))
-        .optional()?;
-    if let Some(raw) = hot {
-        return Ok(Some(decode(&raw)?));
-    }
-    let minute: Option<String> = db
-        .prepare_cached(
-            "SELECT coalesce(
-                (SELECT data FROM metrics.snapshot_minutes WHERE node_id=?1
-                 ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1),
-                (SELECT data FROM metrics.snapshot_rollups WHERE node_id=?1
-                 ORDER BY bucket_ms DESC, json_extract(data,'$.last_received') DESC, id DESC LIMIT 1)
-             )",
-        )?
-        .query_row([node], |r| r.get(0))?;
-    minute
-        .map(|data| {
-            let summary: SnapshotMinute = decode(&data)?;
-            Ok(summary.last["extensions"].clone())
-        })
-        .transpose()
 }
 
 pub(crate) fn latest_minutes(
@@ -623,7 +559,7 @@ fn flush_snapshots(db: &Connection, cutoff: i64) -> Result<usize, StorageError> 
     let mut last_id = 0;
     let mut count = 0;
     while let Some(row) = rows.next()? {
-        let record = history_row(row)?;
+        let record = snapshot_row(row, true)?;
         let node: String = row.get(0)?;
         let received = read_u64(row, 1)?;
         let mut summary = SnapshotMinute::one(record, received);

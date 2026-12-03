@@ -1,21 +1,10 @@
-import type { PublicSettings } from '@/utils/api'
-import type { ByteDecimalsConfig } from '@/utils/helper'
-import { usePreferredDark, useStorageAsync } from '@vueuse/core'
+import type { EarthViewMode, PublicSettings } from '@/utils/api'
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
+import { useLocalStorage, usePreferredDark } from '@/utils/vueHelpers'
 
 export type ThemeMode = 'auto' | 'light' | 'dark'
 type NodeViewMode = 'card' | 'list'
-type EarthViewMode = 'maps' | 'cards' | 'hide'
-
-/** 固定的字节精度配置 */
-const BYTE_DECIMALS: ByteDecimalsConfig = {
-  B: 0,
-  KB: 0,
-  MB: 1,
-  GB: 1,
-  TB: 2,
-}
 
 function isValidThemeMode(value: unknown): value is ThemeMode {
   return value === 'auto' || value === 'light' || value === 'dark'
@@ -31,16 +20,15 @@ function isValidViewMode(value: string | null): value is NodeViewMode {
 
 const useAppStore = defineStore('app', () => {
   const loading = ref<boolean>(true)
-  const themeMode = useStorageAsync<ThemeMode>('themeMode', 'auto', localStorage)
+  const themeMode = useLocalStorage<ThemeMode>('themeMode', 'auto')
   const publicSettings = ref<PublicSettings>()
-  const nodeSelectedGroup = useStorageAsync<string>('nodeSelectedGroup', 'all', localStorage)
-  const isLoggedIn = ref<boolean>(false)
+  const nodeSelectedGroup = useLocalStorage<string>('nodeSelectedGroup', 'all')
   const connectionError = ref<boolean>(false)
   const homeScrollPosition = ref<number>(0)
-  const storedViewMode = useStorageAsync<NodeViewMode | null>('nodeViewMode', null, localStorage)
+  const storedViewMode = useLocalStorage<NodeViewMode | null>('nodeViewMode', null)
 
   // IPv4 is the default; retain at most 1,000 node-specific IPv6 selections.
-  const storedIPv6ProbeNodes = useStorageAsync<string[]>('homeIPv6ProbeNodes', [], localStorage)
+  const storedIPv6ProbeNodes = useLocalStorage<string[]>('homeIPv6ProbeNodes', [])
 
   function getHomeProbeIPVersion(nodeUuid: string): 'ipv4' | 'ipv6' {
     return Array.isArray(storedIPv6ProbeNodes.value) && storedIPv6ProbeNodes.value.slice(-1000).includes(nodeUuid)
@@ -69,21 +57,12 @@ const useAppStore = defineStore('app', () => {
     },
   })
 
-  const byteDecimals: ByteDecimalsConfig = { ...BYTE_DECIMALS }
-
   const earthViewMode = computed<EarthViewMode>(() => {
-    const settings = publicSettings.value?.theme_settings
-    if (settings && typeof settings.earthViewMode === 'string' && isValidEarthViewMode(settings.earthViewMode)) {
-      return settings.earthViewMode
-    }
-    return 'maps'
+    const mode = publicSettings.value?.earthViewMode
+    return isValidEarthViewMode(mode)
+      ? mode
+      : 'maps'
   })
-
-  watch(publicSettings, (settings) => {
-    if (settings && !isValidViewMode(storedViewMode.value)) {
-      storedViewMode.value = 'card'
-    }
-  }, { immediate: true })
 
   const prefersDark = usePreferredDark()
 
@@ -99,8 +78,6 @@ const useAppStore = defineStore('app', () => {
     }
     return themeMode.value === 'dark'
   })
-
-  const resolvedThemeMode = computed<'light' | 'dark'>(() => isDark.value ? 'dark' : 'light')
 
   function updateThemeMode(mode?: ThemeMode) {
     if (mode) {
@@ -122,27 +99,19 @@ const useAppStore = defineStore('app', () => {
     themeMode.value = nextMode[currentMode]
   }
 
-  function updateLoginState(loggedIn: boolean) {
-    isLoggedIn.value = loggedIn
-  }
-
   return {
     loading,
     themeMode,
     isDark,
-    resolvedThemeMode,
     nodeSelectedGroup,
     nodeViewMode,
     getHomeProbeIPVersion,
     setHomeProbeIPVersion,
-    byteDecimals,
     earthViewMode,
     publicSettings,
-    isLoggedIn,
     connectionError,
     homeScrollPosition,
     updateThemeMode,
-    updateLoginState,
   }
 })
 

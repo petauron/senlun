@@ -1,6 +1,9 @@
 //! Shared monotonic lease calculation for Service-issued v1 one-shot tasks.
 
-use std::time::{Duration, Instant};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
@@ -8,6 +11,53 @@ use uuid::Uuid;
 
 const MAX_SMALL_ACK_BYTES: usize = 256;
 const ACK_DRAIN_CAP: Duration = Duration::from_millis(250);
+const MAX_EGRESS_BODY: usize = 128;
+
+pub(crate) fn parse_egress_ip(
+    body: &[u8],
+    expected: IpAddr,
+    mismatch_error: &'static str,
+) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| "collection_failed")?;
+    let actual: IpAddr = text.trim().parse().map_err(|_| "collection_failed")?;
+    if actual != expected {
+        return Err(mismatch_error);
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_egress_ip(
+    client: &Client,
+    family: u8,
+    expected: IpAddr,
+    mismatch_error: &'static str,
+) -> Result<(), &'static str> {
+    let url = match family {
+        4 => "https://api.ipify.org",
+        6 => "https://api6.ipify.org",
+        _ => return Err("invalid_task"),
+    };
+    let mut response = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("senlun-agent/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map_err(|_| "collection_failed")?;
+    if !response.status().is_success() {
+        return Err("collection_failed");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "collection_failed")? {
+        if body.len().saturating_add(chunk.len()) > MAX_EGRESS_BODY {
+            return Err("collection_failed");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_egress_ip(&body, expected, mismatch_error)
+}
 
 /// Consume a small, explicitly sized success body so HTTP/1.1 can reuse the connection.
 pub(crate) async fn drain_small_ack(mut response: reqwest::Response, deadline: Instant) {
@@ -243,5 +293,27 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn egress_ip_comparison_canonicalizes_ipv6_and_rejects_mismatch() {
+        let expected_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let expanded_v6 = b"2001:0DB8:0000:0000:0000:0000:0000:0001\n";
+        assert!(parse_egress_ip(expanded_v6, expected_v6, "collection_failed").is_ok());
+        assert_eq!(
+            parse_egress_ip(b"2001:db8::2\n", expected_v6, "address_mismatch"),
+            Err("address_mismatch")
+        );
+        assert_eq!(
+            parse_egress_ip(b"not-an-ip", expected_v6, "address_mismatch"),
+            Err("collection_failed")
+        );
+
+        let expected_v4: IpAddr = "198.51.100.10".parse().unwrap();
+        assert!(parse_egress_ip(b"198.51.100.10\n", expected_v4, "collection_failed").is_ok());
+        assert_eq!(
+            parse_egress_ip(b"198.51.100.11", expected_v4, "collection_failed"),
+            Err("collection_failed")
+        );
     }
 }

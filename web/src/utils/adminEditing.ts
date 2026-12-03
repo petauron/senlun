@@ -1,3 +1,4 @@
+import type { ComponentPublicInstance } from 'vue'
 import type { AlertRule, ManagedNode, NotificationChannel, ProbeTask } from './admin'
 
 export interface AssignableNodeOption {
@@ -288,7 +289,7 @@ export function validatePublicRemark(value: string): string | null {
   return null
 }
 
-function sameNumericField(a: number | string | undefined, b: number | string | undefined): boolean {
+export function sameNumericValue(a: number | string | undefined, b: number | string | undefined): boolean {
   const sa = String(a ?? '').trim()
   const sb = String(b ?? '').trim()
   if (sa === sb)
@@ -298,6 +299,20 @@ function sameNumericField(a: number | string | undefined, b: number | string | u
   const na = Number(sa)
   const nb = Number(sb)
   return Number.isFinite(na) && Number.isFinite(nb) && na === nb
+}
+
+export function formatPendingAlert(message: string, resyncFailure: string): string {
+  return resyncFailure
+    ? `${message}（重新同步失败：${resyncFailure}）`
+    : message
+}
+
+export function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
+  if (el instanceof HTMLElement)
+    return el
+  if (el && '$el' in el && el.$el instanceof HTMLElement)
+    return el.$el
+  return null
 }
 
 function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
@@ -333,11 +348,11 @@ export function isProbeDraftDirty(
   return !(
     current.id === baseline.id
     && current.name === baseline.name
-    && sameNumericField(current.weight, baseline.weight)
+    && sameNumericValue(current.weight, baseline.weight)
     && current.kind === baseline.kind
     && current.target === baseline.target
-    && sameNumericField(current.interval_seconds, baseline.interval_seconds)
-    && sameNumericField(current.timeout_seconds, baseline.timeout_seconds)
+    && sameNumericValue(current.interval_seconds, baseline.interval_seconds)
+    && sameNumericValue(current.timeout_seconds, baseline.timeout_seconds)
     && Boolean(current.enabled) === Boolean(baseline.enabled)
     && sameIdSet(currentNodes, baselineNodes)
   )
@@ -383,9 +398,9 @@ export function isAlertRuleDraftDirty(
     current.id === baseline.id
     && current.name === baseline.name
     && current.metric === baseline.metric
-    && sameNumericField(current.threshold, baseline.threshold)
-    && sameNumericField(current.duration_seconds, baseline.duration_seconds)
-    && sameNumericField(current.cooldown_seconds, baseline.cooldown_seconds)
+    && sameNumericValue(current.threshold, baseline.threshold)
+    && sameNumericValue(current.duration_seconds, baseline.duration_seconds)
+    && sameNumericValue(current.cooldown_seconds, baseline.cooldown_seconds)
     && Boolean(current.enabled) === Boolean(baseline.enabled)
     && sameIdSet(currentNodes, baselineNodes)
     && sameIdSet(current.channel_ids, baseline.channel_ids)

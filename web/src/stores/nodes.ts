@@ -30,7 +30,6 @@ export interface NodeData {
   ipv4?: string
   ipv6?: string
   region: string
-  remark?: string
   public_remark: string
   mem_total: number
   swap_total: number
@@ -63,33 +62,6 @@ export interface NodeData {
   load15: number
   temp: number | null
   disk: number
-  net_in: number
-  net_out: number
-  net_total_up: number
-  net_total_down: number
-  process: number | null
-  connections: number | null
-  connections_udp: number | null
-  uptime: number
-}
-
-/** 状态数据（用于更新） */
-interface StatusData {
-  selected_traffic?: Client['selected_traffic']
-  online: boolean
-  time: string
-  cpu: number
-  gpu: number | null
-  ram: number
-  ram_total?: number
-  swap: number
-  swap_total?: number
-  load: number
-  load5: number
-  load15: number
-  temp: number | null
-  disk: number
-  disk_total?: number
   net_in: number
   net_out: number
   net_total_up: number
@@ -169,7 +141,6 @@ const useNodesStore = defineStore('nodes', () => {
       ipv4: client.ipv4,
       ipv6: client.ipv6,
       region: client.region,
-      remark: client.remark,
       public_remark: client.public_remark,
       mem_total: client.mem_total,
       swap_total: client.swap_total,
@@ -216,7 +187,7 @@ const useNodesStore = defineStore('nodes', () => {
   /**
    * 更新节点的状态数据
    */
-  function updateNodeStatus(node: NodeData, status: StatusData): NodeData {
+  function updateNodeStatus(node: NodeData, status: NodeStatus): NodeData {
     return {
       ...node,
       online: status.online,
@@ -245,41 +216,10 @@ const useNodesStore = defineStore('nodes', () => {
     }
   }
 
-  /**
-   * 从 NodeStatus 提取状态数据
-   */
-  function extractStatusData(status: NodeStatus): StatusData {
-    return {
-      online: status.online,
-      time: status.time,
-      cpu: status.cpu,
-      gpu: status.gpu,
-      ram: status.ram,
-      ram_total: status.ram_total,
-      swap: status.swap,
-      swap_total: status.swap_total,
-      load: status.load,
-      load5: status.load5,
-      load15: status.load15,
-      temp: status.temp,
-      disk: status.disk,
-      disk_total: status.disk_total,
-      net_in: status.net_in,
-      net_out: status.net_out,
-      selected_traffic: status.selected_traffic,
-      net_total_up: status.net_total_up,
-      net_total_down: status.net_total_down,
-      process: status.process,
-      connections: status.connections,
-      connections_udp: status.connections_udp,
-      uptime: status.uptime,
-    }
-  }
-
   function projectedNode(client: Client, status?: NodeStatus | null): NodeData {
     const base = createNodeFromClient(client)
     return status
-      ? updateNodeStatus(base, extractStatusData(status))
+      ? updateNodeStatus(base, status)
       : base
   }
 
@@ -334,7 +274,7 @@ const useNodesStore = defineStore('nodes', () => {
       if (!node)
         return
 
-      nodes.value[index] = updateNodeStatus(node, extractStatusData(status))
+      nodes.value[index] = updateNodeStatus(node, status)
     })
   }
 

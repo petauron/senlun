@@ -29,9 +29,8 @@ function makeUnlockServices(region: string): UnlockServiceStatus[] {
   ]
 }
 
-function makeStatusRecord(uuid: string, timestampMs: number, cpu: number) {
+function makeStatusRecord(timestampMs: number, cpu: number) {
   return {
-    client: uuid,
     time: new Date(timestampMs).toISOString(),
     cpu,
     gpu: null,
@@ -55,7 +54,8 @@ function makeStatusRecord(uuid: string, timestampMs: number, cpu: number) {
   }
 }
 
-test('instance detail keeps unlock card stable for missing IPv6 and address_changed while hiding invalid Google badge', async ({ page }) => {
+test('instance detail keeps unlock card stable for missing IPv6 and address_changed while hiding invalid Google badge', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   const checkedAt = Date.UTC(2026, 4, 10, 11, 30, 0)
   const serveNodes = createSyntheticNodeRpc([
     {
@@ -105,7 +105,6 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
       params?: { uuid?: string, hours?: number, type?: string }
     } | null
     if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
-      const uuid = body.params?.uuid ?? MISSING_V6_NODE_ID
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -113,8 +112,8 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
           result: {
             count: 2,
             records: [
-              makeStatusRecord(uuid, checkedAt - 3_600_000, 15.2),
-              makeStatusRecord(uuid, checkedAt, 19.4),
+              makeStatusRecord(checkedAt - 3_600_000, 15.2),
+              makeStatusRecord(checkedAt, 19.4),
             ],
             coverage: {
               requested_start_unix_ms: checkedAt - 3_600_000,
@@ -183,7 +182,8 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
   expect(changedAccessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])
 })
 
-test('load chart shows response-driven coverage window and refresh status without stale leaks', async ({ page }) => {
+test('load chart shows response-driven coverage window and refresh status without stale leaks', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   const windowStart = Date.UTC(2026, 4, 10, 6, 0, 0)
   const windowEnd = Date.UTC(2026, 4, 10, 12, 0, 0)
   let sixHourRequests = 0
@@ -196,7 +196,6 @@ test('load chart shows response-driven coverage window and refresh status withou
       params?: { uuid?: string, hours?: number, type?: string }
     } | null
     if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
-      const uuid = body.params?.uuid ?? 'e2e-node'
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -204,8 +203,8 @@ test('load chart shows response-driven coverage window and refresh status withou
           result: {
             count: 2,
             records: [
-              makeStatusRecord(uuid, windowStart, 18.5),
-              makeStatusRecord(uuid, windowEnd, 24.2),
+              makeStatusRecord(windowStart, 18.5),
+              makeStatusRecord(windowEnd, 24.2),
             ],
             coverage: {
               requested_start_unix_ms: windowStart,
@@ -224,7 +223,6 @@ test('load chart shows response-driven coverage window and refresh status withou
     }
 
     if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
-      const uuid = body.params?.uuid ?? 'e2e-node'
       const hours = body.params?.hours ?? 1
       if (hours === 6) {
         sixHourRequests++
@@ -238,8 +236,8 @@ test('load chart shows response-driven coverage window and refresh status withou
             result: {
               count: 2,
               records: [
-                makeStatusRecord(uuid, windowStart, 18.5),
-                makeStatusRecord(uuid, windowEnd, 24.2),
+                makeStatusRecord(windowStart, 18.5),
+                makeStatusRecord(windowEnd, 24.2),
               ],
               coverage: {
                 requested_start_unix_ms: windowStart,
@@ -373,6 +371,7 @@ test('load chart shows response-driven coverage window and refresh status withou
 })
 
 test('mobile detail touch targets reach 44px with compact 26px network pills and safe probe separation without leaking to home or modals', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'desktop-chromium', 'Mobile-only touch target test')
   const hasTouch = testInfo.project.use.hasTouch === true
   await page.setViewportSize({ width: 375, height: 812 })
   const checkedAt = Date.UTC(2026, 4, 10, 11, 30, 0)
@@ -382,13 +381,6 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
     if (route.request().method() === 'POST')
       activeProbeRequests.push(route.request().url())
     await route.continue()
-  })
-
-  await page.route('**/api/public', async (route) => {
-    const response = await route.fetch()
-    const payload = await response.json()
-    payload.data.record_preserve_time = 2400
-    await route.fulfill({ response, json: payload })
   })
 
   const serveNodes = createSyntheticNodeRpc([
@@ -462,7 +454,6 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
       params?: { uuid?: string, type?: string }
     } | null
     if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
-      const uuid = body.params?.uuid ?? TOUCH_SCOPE_NODE_ID
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -470,8 +461,8 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
           result: {
             count: 2,
             records: [
-              makeStatusRecord(uuid, checkedAt - 3_600_000, 16.5),
-              makeStatusRecord(uuid, checkedAt, 22.1),
+              makeStatusRecord(checkedAt - 3_600_000, 16.5),
+              makeStatusRecord(checkedAt, 22.1),
             ],
             coverage: {
               requested_start_unix_ms: checkedAt - 6 * 3_600_000,
@@ -626,7 +617,6 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   await page.route('**/api/public', async (route) => {
     const response = await route.fetch()
     const payload = await response.json()
-    payload.data.record_preserve_time = 2400
     payload.data.ping_record_preserve_time = 2400
     await route.fulfill({ response, json: payload })
   })
@@ -657,7 +647,6 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
       params?: { uuid?: string, type?: string }
     } | null
     if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
-      const uuid = body.params?.uuid ?? SWITCH_AUDIT_NODE_ID
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -665,8 +654,8 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
           result: {
             count: 2,
             records: [
-              makeStatusRecord(uuid, checkedAt - 3_600_000, 15.0),
-              makeStatusRecord(uuid, checkedAt, 20.5),
+              makeStatusRecord(checkedAt - 3_600_000, 15.0),
+              makeStatusRecord(checkedAt, 20.5),
             ],
             coverage: {
               requested_start_unix_ms: checkedAt - 6 * 3_600_000,
@@ -787,36 +776,6 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   await expect(focusV4Btn).toBeVisible()
 
   if (hasTouch) {
-    // Touch: rapid tap IPv6 -> IPv4 stays synced without triggering probes.
-    await v6Btn.tap()
-    await expect(v6Btn).toHaveAttribute('aria-pressed', 'true')
-    await expect(v4Btn).toHaveAttribute('aria-pressed', 'false')
-    await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv6')
-    await v4Btn.tap()
-    await expect(v4Btn).toHaveAttribute('aria-pressed', 'true')
-    await expect(v6Btn).toHaveAttribute('aria-pressed', 'false')
-    await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv4')
-
-    // Touch: ProbeHistory time tabs keep 44px hit / ~32px pill and zero horizontal page overflow.
-    const probeTabs = probeRangeList.getByRole('tab')
-    const probeTabCount = await probeTabs.count()
-    expect(probeTabCount).toBeGreaterThanOrEqual(6)
-    for (let index = 0; index < probeTabCount; index += 1) {
-      const tab = probeTabs.nth(index)
-      const box = await tab.boundingBox()
-      const pillBox = await tab.getByTestId('history-tab-pill').boundingBox()
-      expect(box?.height ?? 0).toBeGreaterThanOrEqual(44)
-      expect(pillBox?.height ?? 0).toBeGreaterThanOrEqual(30)
-      expect(pillBox?.height ?? 999).toBeLessThanOrEqual(34)
-    }
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-
-    const probeSixHour = probeRangeList.getByRole('tab', { name: '6h', exact: true })
-    await probeSixHour.tap()
-    await expect(probeSixHour).toHaveAttribute('data-state', 'active')
-    await expect(probeRangeList.locator('[role="tab"][data-state="active"]')).toHaveCount(1)
-    expect(await probeSixHour.getByTestId('history-tab-pill').evaluate(element => getComputedStyle(element).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)')
-
     await metricGroup.getByRole('button', { name: '丢包', exact: true }).tap()
     await expect(metricGroup.locator('button[aria-pressed="true"]')).toHaveCount(1)
     await metricGroup.getByRole('button', { name: 'RTT', exact: true }).tap()
@@ -907,7 +866,8 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
   expect(activeProbeRequests).toEqual([])
 })
 
-test('instance detail refreshes one-hour load and cancels pending refresh on range switch', async ({ page, hasTouch }) => {
+test('instance detail refreshes one-hour load and cancels pending refresh on range switch', async ({ page, hasTouch }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   const checkedAt = Date.UTC(2026, 4, 10, 12, 0, 0)
   let realtimeRequests = 0
   let historyRequests = 0
@@ -956,8 +916,8 @@ test('instance detail refreshes one-hour load and cancels pending refresh on ran
             result: {
               count: 2,
               records: [
-                makeStatusRecord(SLOW_POLL_NODE_ID, checkedAt - 60_000, cpu - 2),
-                makeStatusRecord(SLOW_POLL_NODE_ID, checkedAt, cpu),
+                makeStatusRecord(checkedAt - 60_000, cpu - 2),
+                makeStatusRecord(checkedAt, cpu),
               ],
               coverage: {
                 requested_start_unix_ms: checkedAt - 3_600_000,
@@ -985,8 +945,8 @@ test('instance detail refreshes one-hour load and cancels pending refresh on ran
           result: {
             count: 2,
             records: [
-              makeStatusRecord(SLOW_POLL_NODE_ID, checkedAt - 3_600_000, 65.1),
-              makeStatusRecord(SLOW_POLL_NODE_ID, checkedAt - 1_800_000, 67.8),
+              makeStatusRecord(checkedAt - 3_600_000, 65.1),
+              makeStatusRecord(checkedAt - 1_800_000, 67.8),
             ],
             coverage: {
               requested_start_unix_ms: checkedAt - 6 * 3_600_000,

@@ -23,12 +23,14 @@ import {
   createClientUuid,
   effectiveScopedNodeIds,
   focusAndRevealElement,
+  formatPendingAlert,
   initialNodeScopeMode,
   isAlertRuleDraftDirty,
   isChannelDraftDirty,
   isEditorFocusActive,
   pruneMissingChannels,
   requiresGlobalScopeConfirmation,
+  resolveElement,
   scrollAndFocusHeading,
   shouldGuardGlobalScope,
   shouldRestoreClosedEditorFocus,
@@ -401,26 +403,12 @@ const incidentLabels: Record<string, string> = {
 }
 const incidentStatus = (status: string) => incidentLabels[status] ?? status
 
-function formatPendingAlert(message: string, resyncFailure: string): string {
-  return resyncFailure
-    ? `${message}（重新同步失败：${resyncFailure}）`
-    : message
-}
-
 function ruleScopeSummary(item: AlertRule): NodeTargetScopeSummary {
   return summarizeNodeTargetScope(item.node_ids, props.nodes)
 }
 
 function ruleChannelSummary(item: AlertRule): AlertChannelSummary {
   return summarizeAlertChannels(item.channel_ids, props.channels)
-}
-
-function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
-  if (el instanceof HTMLElement)
-    return el
-  if (el && '$el' in el && el.$el instanceof HTMLElement)
-    return el.$el
-  return null
 }
 
 function setCreateRuleButtonRef(el: Element | ComponentPublicInstance | null): void {

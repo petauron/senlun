@@ -2,8 +2,6 @@
 
 FROM node:26-bookworm-slim@sha256:86f07bc9c5dce4578cf37e5a418b7bfc7f817cda25cde66e2b66e95ed86c4567 AS web-builder
 WORKDIR /src/web
-ARG SENLUN_BUILD_GIT_HASH=unknown
-ENV SENLUN_BUILD_GIT_HASH=${SENLUN_BUILD_GIT_HASH}
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
@@ -11,9 +9,7 @@ RUN npm run build
 
 FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS rust-builder
 WORKDIR /src
-ARG SENLUN_BUILD_GIT_HASH=unknown
-ENV SENLUN_BUILD_GIT_HASH=${SENLUN_BUILD_GIT_HASH} \
-    RUSTUP_TOOLCHAIN=1.99.0
+ENV RUSTUP_TOOLCHAIN=1.99.0
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY --from=web-builder /src/web/dist web/dist

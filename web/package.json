@@ -28,10 +28,7 @@
   },
   "dependencies": {
     "@iconify/vue": "^5.0.5",
-    "@vueuse/core": "^14.2.1",
-    "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "dayjs": "^1.11.19",
     "echarts": "^6.0.0",
     "pinia": "^4.1.0",
     "reka-ui": "^2.12.0",
@@ -66,7 +63,6 @@
   },
   "overrides": {
     "katex@^0.16.0": "0.18.2",
-    "minimatch@^10.2.2": "11.0.1",
     "oxfmt": {
       "tinypool": "2.1.2"
     }

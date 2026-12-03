@@ -2,7 +2,6 @@
 import { Icon } from '@iconify/vue'
 import { computed, inject, provide, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { DataTooltip, dataTooltipGroupKey } from '@/components/ui/data-tooltip'
 import { useAppStore } from '@/stores/app'
@@ -69,10 +68,7 @@ const sitename = computed(() => appStore.publicSettings?.sitename || 'Senlun')
         :aria-label="`返回 ${sitename} 首页`"
         class="flex items-center gap-3 rounded-sm text-foreground no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <Avatar class="size-8">
-          <AvatarImage :src="siteFavicon" :alt="sitename" />
-          <AvatarFallback>{{ sitename.slice(0, 1) }}</AvatarFallback>
-        </Avatar>
+        <img :src="siteFavicon" :alt="sitename" class="size-8 shrink-0 rounded-full object-cover">
         <span class="m-0 text-lg font-semibold">
           {{ sitename }}
         </span>

@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { Icon } from '@iconify/vue'
-import { useDebounceFn } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Empty } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
@@ -14,6 +12,7 @@ import { useNodesStore } from '@/stores/nodes'
 import { isNodeInGroup, parseNodeGroups } from '@/utils/groupHelper'
 import { compareNodeAvailability } from '@/utils/nodeHelpers'
 import { isRegionMatch } from '@/utils/regionHelper'
+import { useDebounceFn } from '@/utils/vueHelpers'
 
 defineOptions({ name: 'HomeView' })
 
@@ -80,8 +79,6 @@ function isNodeMatchSearch(node: typeof nodesStore.nodes[number], search: string
     return true
   if (node.public_remark && node.public_remark.toLowerCase().includes(lowerSearch))
     return true
-  if (node.remark && node.remark.toLowerCase().includes(lowerSearch))
-    return true
   return false
 }
 
@@ -112,13 +109,17 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
 <template>
   <div class="home-view">
     <div v-if="appStore.connectionError" class="alert px-4">
-      <Alert
-        variant="destructive"
-        class="border-none bg-red-400/10 rounded-md"
+      <div
+        role="alert"
+        class="grid w-full gap-0.5 rounded-md bg-red-400/10 px-4 py-3 text-left text-sm text-destructive"
       >
-        <AlertTitle>RPC 服务错误</AlertTitle>
-        <AlertDescription>连接服务器失败，正在自动重试。请检查网络设置。</AlertDescription>
-      </Alert>
+        <div class="font-medium">
+          RPC 服务错误
+        </div>
+        <div class="text-sm text-destructive/90">
+          连接服务器失败，正在自动重试。请检查网络设置。
+        </div>
+      </div>
     </div>
 
     <Spinner v-if="!nodesStore.dashboardReady" class="min-h-32" description="正在加载节点列表" role="status" />

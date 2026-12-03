@@ -14,10 +14,6 @@ interface Props {
   content?: string
   /** 气泡相对触发元素的方位 */
   placement?: DataTooltipPlacement
-  /** 气泡宽度，number 视为 px；默认由内容撑起 */
-  width?: number | string
-  /** 气泡高度，number 视为 px；默认由内容撑起 */
-  height?: number | string
   /** 包裹元素标签，默认 div */
   as?: string
   /** 包裹元素的附加类 */
@@ -32,8 +28,6 @@ interface Props {
   describeTarget?: 'root' | 'slot'
   /** 为可聚焦控件常驻隐藏描述节点，确保获焦瞬间即可被辅助技术读取 */
   persistDescription?: boolean
-  /** 保留调用方已有的 aria-describedby 关联 */
-  ariaDescribedby?: string
   /** 允许指针从触发元素移入提示内容 */
   hoverableContent?: boolean
   /** 仅在触发元素与气泡间隙内对齐悬浮桥，避免越入同排相邻按钮 */
@@ -90,14 +84,11 @@ const activeDescribedBy = computed(() => {
     ? tooltipId
     : undefined
 })
-const rootDescribedBy = computed(() => {
-  const caller = props.ariaDescribedby?.trim() ?? ''
-  const own = props.describeTarget === 'root'
-    ? activeDescribedBy.value ?? ''
-    : ''
-  const merged = [caller, own].filter(Boolean).join(' ')
-  return merged || undefined
-})
+const rootDescribedBy = computed(() =>
+  props.describeTarget === 'root'
+    ? activeDescribedBy.value
+    : undefined,
+)
 
 const tooltipStyle = computed<TooltipStyle>(() => {
   const style: TooltipStyle = {
@@ -106,16 +97,6 @@ const tooltipStyle = computed<TooltipStyle>(() => {
   }
   if (!isRenderedOpen.value)
     style.display = 'none'
-  if (props.width != null) {
-    style.width = typeof props.width === 'number'
-      ? `${props.width}px`
-      : props.width
-  }
-  if (props.height != null) {
-    style.height = typeof props.height === 'number'
-      ? `${props.height}px`
-      : props.height
-  }
   if (props.alignBridgeToTrigger && bridgeInsets.value) {
     style['--data-tooltip-bridge-size'] = `${bridgeInsets.value.size}px`
     style['--data-tooltip-bridge-start'] = `${bridgeInsets.value.start}px`
@@ -331,8 +312,6 @@ watch(
   () => [
     props.content,
     props.placement,
-    props.width,
-    props.height,
     props.alignBridgeToTrigger,
   ],
   () => {

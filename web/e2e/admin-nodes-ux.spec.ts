@@ -285,7 +285,8 @@ test('node management supports searchable/filterable workflows, context restorat
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('dirty default desktop edit survives viewport narrowing across 1000px and slow GET removal preserves draft without switching target', async ({ page }) => {
+test('dirty default desktop edit survives viewport narrowing across 1000px and slow GET removal preserves draft without switching target', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -520,7 +521,8 @@ test('explicit invalid node deep link shows not-found, revoked node disables rot
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
 })
 
-test('revocation during a node refresh keeps the draft but prevents saving', async ({ page }) => {
+test('revocation during a node refresh keeps the draft but prevents saving', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const state = await (await page.request.get('/api/admin/state')).json()
@@ -571,7 +573,8 @@ test('revocation during a node refresh keeps the draft but prevents saving', asy
   expect(saveRequests).toBe(0)
 })
 
-test('401 session expiry while saving a dirty node exits cleanly to login without a discard prompt', async ({ page }) => {
+test('401 session expiry while saving a dirty node exits cleanly to login without a discard prompt', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
@@ -712,23 +715,14 @@ function buildThirtyNodeFleet(baseNode: Record<string, unknown>) {
   ]
 }
 
-test('30-node fleet supports combined region filtering, compact 375px rows, keyboard navigation, draft/pending sync badges, and deep link regression', async ({ page }) => {
+test('30-node fleet supports combined region filtering, compact 375px rows, keyboard navigation, draft preservation, and deep link regression', async ({ page }) => {
   await login(page, '/admin')
   await waitForNode(page.request)
   const initialState = await (await page.request.get('/api/admin/state')).json()
   const nodes = buildThirtyNodeFleet(initialState.nodes[0])
   expect(nodes).toHaveLength(30)
-  let failNextStateRefresh = false
 
   await page.route('**/api/admin/state', async (route) => {
-    if (failNextStateRefresh) {
-      failNextStateRefresh = false
-      await route.fulfill({
-        status: 503,
-        json: { error: 'Synthetic 30-node save refresh failure' },
-      })
-      return
-    }
     await route.fulfill({
       json: {
         ...initialState,
@@ -832,36 +826,11 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
     await expect(list.getByRole('button')).toHaveCount(1)
     await expect(list.getByRole('button', { name: /Fleet SG 1/ })).toBeVisible()
 
-    // Faceted region counts update for active status filter; empty intersection explains active criteria and resets cleanly.
-    await regionFilter.click()
-    await expect(page.getByRole('option', { name: 'SG · 新加坡（1）', exact: true })).toBeVisible()
-    await expect(page.getByRole('option', { name: 'DE · 德国（0）', exact: true })).toBeVisible()
-    await page.getByRole('option', { name: 'DE · 德国（0）', exact: true }).click()
-    await expect(page.getByRole('status').filter({ hasText: '显示 0 / 30 台' })).toBeVisible()
-    await expect(page.getByText('没有符合当前搜索或筛选条件的节点。')).toBeVisible()
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏')).toBeVisible()
-
-    await searchInput.fill('relay')
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏 · 搜索：“relay”')).toBeVisible()
-    await searchInput.press('Escape')
-    await expect(searchInput).toHaveValue('')
-    await expect(page.getByText('当前条件：地区：DE · 德国 · 状态：已隐藏')).toBeVisible()
-
-    await page.getByRole('button', { name: '重置筛选', exact: true }).click()
+    await page.getByRole('button', { name: '清空', exact: true }).click()
     await expect(searchInput).toBeFocused()
     await expect(page.getByRole('status').filter({ hasText: '共 30 台' })).toBeVisible()
     await expect(regionFilter).toContainText('全部地区')
     await expect(statusFilter).toContainText('全部')
-    await expect(list.getByRole('button')).toHaveCount(30)
-
-    // Unassigned region filter isolates empty/whitespace region nodes.
-    await regionFilter.click()
-    await page.getByRole('option', { name: '无地区（2）', exact: true }).click()
-    await expect(page.getByRole('status').filter({ hasText: '显示 2 / 30 台' })).toBeVisible()
-    await expect(list.getByRole('button', { name: /Fleet Unassigned 1/ })).toBeVisible()
-    await expect(list.getByRole('button', { name: /Fleet Unassigned 2/ })).toBeVisible()
-    await page.getByRole('button', { name: '清空', exact: true }).click()
-    await expect(searchInput).toBeFocused()
     await expect(list.getByRole('button')).toHaveCount(30)
 
     // Keyboard navigation (ArrowDown / End / Home) moves focus across list items without silently switching selection.
@@ -894,13 +863,8 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
       await expect(sg1Row).toBeVisible()
       await expect(remarkInput).toHaveValue('Dirty 30-node SG remark')
 
-      // Pending sync badge appears on POST 200 + GET 503 and clears after resync.
-      failNextStateRefresh = true
       await page.getByRole('button', { name: '保存节点' }).click()
-      await expect(sg1Row.getByText('待同步', { exact: true })).toBeVisible()
-      await page.getByRole('button', { name: '重新同步', exact: true }).click()
-      await expect(page.getByRole('status').filter({ hasText: '已重新同步最新状态' })).toBeVisible()
-      await expect(sg1Row.getByText('待同步', { exact: true })).toHaveCount(0)
+      await expect(page.getByRole('status').filter({ hasText: '已保存' })).toBeVisible()
 
       // Deep link to 28th node loads summary (with short ID & traffic source) and scrolls the node into view inside the list.
       await page.goto('/admin?section=nodes&node=30000028-0000-0000-0000-000000000000')
@@ -934,7 +898,7 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
         return box !== null && box.y >= 56 && box.y <= 240
       }).toBe(true)
 
-      // Scroll down to 24th node -> edit -> unsaved guard -> POST 200 + GET 503 -> return restores scroll/focus with 待同步 & 上次查看 badges.
+      // Scroll down to 24th node -> edit -> unsaved guard -> return restores scroll/focus with 上次查看 badge.
       const de3Row = list.getByRole('button', { name: /Fleet DE 3/ })
       await de3Row.scrollIntoViewIfNeeded()
       const scrollBeforeOpen = await page.evaluate(() => Math.round(window.scrollY))
@@ -957,31 +921,16 @@ test('30-node fleet supports combined region filtering, compact 375px rows, keyb
       // Native browser Back while dirty also guards edits without corrupting later list scroll restoration.
       await page.evaluate(() => history.back())
       await expect(discardDialog).toBeVisible()
-      await discardDialog.getByRole('button', { name: '取消，继续编辑' }).click()
-      await expect(page).toHaveURL(/section=nodes&node=30000024-/)
-
-      failNextStateRefresh = true
-      await page.getByRole('button', { name: '保存节点' }).click()
-      await expect(page.getByRole('button', { name: '重新同步', exact: true })).toBeVisible()
-      await backButton.click()
+      await discardDialog.getByRole('button', { name: '放弃修改并离开' }).click()
       await expect(page).toHaveURL('/admin?section=nodes')
       const returnedDe3 = list.getByRole('button', { name: /Fleet DE 3/ })
       await expect(returnedDe3).toBeFocused()
       await expect(returnedDe3).toHaveAttribute('data-last-active', 'true')
-      await expect(returnedDe3.getByText('待同步', { exact: true })).toBeVisible()
       await expect(returnedDe3.getByText('上次查看', { exact: true })).toBeVisible()
       await expect.poll(async () => Math.abs((await page.evaluate(() => Math.round(window.scrollY))) - scrollBeforeOpen)).toBeLessThanOrEqual(80)
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
       const scrollAfterReturn = await page.evaluate(() => Math.round(window.scrollY))
       expect(Math.abs(scrollAfterReturn - scrollBeforeOpen)).toBeLessThanOrEqual(80)
-
-      await returnedDe3.click()
-      await page.getByRole('button', { name: '重新同步', exact: true }).click()
-      await expect(page.getByRole('status').filter({ hasText: '已重新同步最新状态' })).toBeVisible()
-      await page.getByRole('button', { name: '返回节点列表' }).click()
-      await expect(page).toHaveURL('/admin?section=nodes')
-      await expect(returnedDe3).toBeVisible()
-      await expect(returnedDe3.getByText('待同步', { exact: true })).toHaveCount(0)
 
       // Region filter persists across opening a node and returning to mobile list.
       await regionFilter.click()

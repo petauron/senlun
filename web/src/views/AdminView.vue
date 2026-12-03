@@ -18,6 +18,7 @@ import { ADMIN_DRAFT_REGISTRY_KEY, useAdminDraftGuard } from '@/composables/useA
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { isSiteSettingsDirty, normalizeSiteSettings } from '@/utils/adminDraft'
+import { formatPendingAlert } from '@/utils/adminEditing'
 import { createSerializedRefresh } from '@/utils/adminRefresh'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { destroyInitManager } from '@/utils/init'
@@ -95,25 +96,19 @@ watch([
 ], ([admin, current]) => {
   if (!admin || !current)
     return
-  const theme = current.theme_settings
   const earthViewMode = normalizeSiteSettings(admin).earth_view_mode
   const matches = current.sitename === admin.site_name
-    && current.private_site === admin.private_site
-    && theme?.dataUpdateInterval === admin.agent_interval_seconds
-    && theme?.dailyExchangeRates === admin.daily_exchange_rates
-    && theme?.earthViewMode === earthViewMode
+    && current.dataUpdateInterval === admin.agent_interval_seconds
+    && current.dailyExchangeRates === admin.daily_exchange_rates
+    && current.earthViewMode === earthViewMode
   if (matches)
     return
   app.publicSettings = {
     ...current,
     sitename: admin.site_name,
-    private_site: admin.private_site,
-    theme_settings: {
-      ...theme,
-      dataUpdateInterval: admin.agent_interval_seconds,
-      dailyExchangeRates: admin.daily_exchange_rates,
-      earthViewMode,
-    },
+    dataUpdateInterval: admin.agent_interval_seconds,
+    dailyExchangeRates: admin.daily_exchange_rates,
+    earthViewMode,
   }
 })
 
@@ -181,12 +176,9 @@ const busy = computed(() => settingsBusy.value || logoutBusy.value)
 const topRefreshDisabled = computed(() => loading.value || busy.value || (currentSectionDraft.value?.isBusy() ?? false))
 const settingsAlert = computed(() => {
   const pending = pendingUncertainSettings.value
-  if (pending) {
-    return pending.resyncError
-      ? `${pending.message}（重新同步失败：${pending.resyncError}）`
-      : pending.message
-  }
-  return settingsError.value
+  return pending
+    ? formatPendingAlert(pending.message, pending.resyncError)
+    : settingsError.value
 })
 const showSettingsResync = computed(() => settingsNeedsResync.value || Boolean(pendingUncertainSettings.value))
 

@@ -142,7 +142,8 @@ async fn collect(task: &IpUnlockTask, lease: TaskLease) -> Result<IpUnlockReport
     }
     tokio::time::timeout_at(collection_deadline.into(), async {
         let client = target_client(task.family)?;
-        verify_egress(&client, task.family, expected).await?;
+        crate::task_lease::verify_egress_ip(&client, task.family, expected, "address_mismatch")
+            .await?;
         let ((google, youtube), netflix, disney_plus, chatgpt, reddit, tiktok) = tokio::join!(
             probe_google_and_youtube(&client),
             probe_netflix(&client),
@@ -172,34 +173,6 @@ fn is_blocked_status(status: StatusCode) -> bool {
         status,
         StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
     )
-}
-
-async fn verify_egress(client: &Client, family: u8, expected: IpAddr) -> Result<(), &'static str> {
-    let url = if family == 4 {
-        "https://api.ipify.org"
-    } else {
-        "https://api6.ipify.org"
-    };
-    let response = client
-        .get(url)
-        .header(
-            USER_AGENT,
-            concat!("senlun-agent/", env!("CARGO_PKG_VERSION")),
-        )
-        .send()
-        .await
-        .map_err(|_| "collection_failed")?;
-    if !response.status().is_success() {
-        return Err("collection_failed");
-    }
-    let body = read_capped(response, 128)
-        .await
-        .ok_or("collection_failed")?;
-    let actual: IpAddr = body.trim().parse().map_err(|_| "collection_failed")?;
-    if actual != expected {
-        return Err("address_mismatch");
-    }
-    Ok(())
 }
 
 async fn read_capped(mut response: reqwest::Response, limit: usize) -> Option<String> {
@@ -234,18 +207,8 @@ fn location_header(response: &reqwest::Response) -> Option<String> {
 }
 
 fn same_origin_https_redirect(base: &str, location: &str) -> Option<String> {
-    let base_url = Url::parse(base).ok()?;
-    let target = base_url.join(location).ok()?;
-    if target.scheme() == "https"
-        && target.host_str() == base_url.host_str()
-        && target.port().is_none()
-        && target.username().is_empty()
-        && target.password().is_none()
-    {
-        Some(target.into())
-    } else {
-        None
-    }
+    let host = Url::parse(base).ok()?.host_str()?.to_owned();
+    allowlisted_https_redirect(base, location, &host)
 }
 
 fn allowlisted_https_redirect(base: &str, location: &str, host: &str) -> Option<String> {

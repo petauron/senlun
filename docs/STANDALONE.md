@@ -77,7 +77,7 @@ installation form. The Service may be hosted outside Vastora.
 
 ## Configuration, upgrades and removal
 
-Use Senlun's own administrator area for nodes, probes, traffic, themes and
+Use Senlun's own administrator area for nodes, probes, traffic and
 account settings. Native process settings live in `/etc/senlun/*.env`;
 container settings are ordinary environment variables in your deployment.
 `SENLUN_TRUSTED_PROXY_IP` is optional and must identify the exact proxy peer
@@ -92,7 +92,7 @@ image reference. Follow the application backup and upgrade procedure in
 rollback requires a matching data backup.
 
 Uninstalling the program and deleting its data are separate operations. Preserve
-both Service databases and its themes/credential keys, or the Agent identity
+both Service databases and its credential keys, or the Agent identity
 file, until you deliberately choose to discard them. Package ownership names
 such as an existing `vastora-pulse` container do not affect Senlun's protocol
 or require another package manager to run it.

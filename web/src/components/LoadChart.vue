@@ -3,8 +3,6 @@ import type { EChartsType } from 'echarts'
 import type { RecordFormat } from '@/utils/recordHelper'
 import type { HistoryCoverage, StatusRecord } from '@/utils/rpc'
 import { Icon } from '@iconify/vue'
-import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
-import dayjs from 'dayjs'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import VChart from 'vue-echarts'
 import { CardX } from '@/components/ui/card-x'
@@ -12,10 +10,12 @@ import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
+import { formatDate } from '@/utils/dateFormat'
 import { formatBytes, formatBytesSplit } from '@/utils/helper'
 import { getLoadChartStatusDisplay } from '@/utils/loadChartStatus'
 import { alignRecordsToTimeWindow, historyResolutionLabel } from '@/utils/recordHelper'
 import { getSharedRpc } from '@/utils/rpc'
+import { useDocumentVisibility, useIntervalFn } from '@/utils/vueHelpers'
 import '@/utils/echarts' // 共享 ECharts 配置
 
 const props = defineProps<{
@@ -138,12 +138,9 @@ function clearChartTooltips() {
 
 function statusToRecordFormat(records: StatusRecord[]): RecordFormat[] {
   return records.map(r => ({
-    client: r.client ?? props.uuid,
     time: r.time,
     cpu: r.cpu ?? null,
     gpu: r.gpu ?? null,
-    gpu_usage: null,
-    gpu_memory: null,
     ram: r.ram ?? null,
     ram_total: r.ram_total ?? null,
     swap: r.swap ?? null,
@@ -192,7 +189,7 @@ async function fetchData(polling = false) {
       return
     const records = result.records || []
     records.sort((a: StatusRecord, b: StatusRecord) =>
-      dayjs(a.time).valueOf() - dayjs(b.time).valueOf(),
+      Date.parse(a.time) - Date.parse(b.time),
     )
     remoteData.value = records
     coverage.value = result.coverage
@@ -239,12 +236,9 @@ const chartData = computed(() => {
   const end = requestedWindow.requested_end_unix_ms
   const start = Math.min(requestedWindow.requested_start_unix_ms, end - props.hours * 60 * minute)
   const emptyTemplate: RecordFormat = {
-    client: props.uuid,
     time: '',
     cpu: null,
     gpu: null,
-    gpu_usage: null,
-    gpu_memory: null,
     ram: null,
     ram_total: null,
     swap: null,
@@ -306,19 +300,67 @@ function chartAria(description: string) {
 // ==================== 工具函数 ====================
 
 function formatTime(time: string, showDate: boolean): string {
-  const date = dayjs(time)
-  if (showDate) {
-    return date.format('M/D HH:mm')
-  }
-  return date.format('HH:mm')
+  return formatDate(time, showDate ? 'M/D HH:mm' : 'HH:mm')
 }
 
 function formatTimeForTooltip(time: string, hours: number): string {
-  const date = dayjs(time)
-  if (hours < 24) {
-    return date.format('HH:mm:ss')
+  return formatDate(
+    time,
+    hours < 24
+      ? 'HH:mm:ss'
+      : 'MM/DD HH:mm',
+  )
+}
+
+interface TooltipParam {
+  dataIndex: number
+  seriesName: string
+  value: number | null | undefined
+  color: string
+}
+
+function areaGradient(rgb: string) {
+  return {
+    color: {
+      type: 'linear' as const,
+      x: 0,
+      y: 0,
+      x2: 0,
+      y2: 1,
+      colorStops: [
+        { offset: 0, color: `rgba(${rgb}, 0.25)` },
+        { offset: 1, color: `rgba(${rgb}, 0.02)` },
+      ],
+    },
   }
-  return date.format('MM/DD HH:mm')
+}
+
+function renderTooltip(
+  params: unknown,
+  buildRows: (items: TooltipParam[], record: RecordFormat) => Array<{ color: string, label: string, value: string }>,
+): string {
+  const items = params as TooltipParam[]
+  const first = items[0]
+  if (!first)
+    return ''
+  const record = chartData.value[first.dataIndex]
+  if (!record)
+    return ''
+  const timeStr = formatTimeForTooltip(record.time, props.hours)
+  const rows = buildRows(items, record)
+    .map(({ color, label, value }) =>
+      `<div style="display:flex;align-items:center"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color};margin-right:8px;flex-shrink:0"></span><span>${label}</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${value}</span></div>`)
+    .join('')
+  return `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div><div style="display:flex;flex-direction:column;gap:4px">${rows}</div>`
+}
+
+function formatUsedWithPercent(used: number | null, total: number | null): string {
+  if (used == null)
+    return '-'
+  const percent = total != null && total > 0
+    ? ` (${((used / total) * 100).toFixed(1)}%)`
+    : ''
+  return `${formatBytes(used)}${percent}`
 }
 
 const showDateInAxis = computed(() => props.hours >= 24)
@@ -373,33 +415,28 @@ const cpuChartOption = computed(() => ({
   color: [chartColors.primary, chartColors.secondary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, seriesName: string, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-
-      for (const item of p) {
-        const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:8px;flex-shrink:0"></span>`
+    formatter: (params: unknown) => renderTooltip(params, items =>
+      items.flatMap((item) => {
         if (item.seriesName === 'CPU') {
-          html += `<div style="display:flex;align-items:center">${colorDot}<span>CPU</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${item.value?.toFixed(1) ?? '-'}%</span></div>`
+          return [
+            {
+              color: item.color,
+              label: 'CPU',
+              value: `${item.value?.toFixed(1) ?? '-'}%`,
+            },
+          ]
         }
-        else if (item.seriesName === '负载') {
-          html += `<div style="display:flex;align-items:center">${colorDot}<span>系统负载</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${item.value?.toFixed(2) ?? '-'}</span></div>`
+        if (item.seriesName === '负载') {
+          return [
+            {
+              color: item.color,
+              label: '系统负载',
+              value: item.value?.toFixed(2) ?? '-',
+            },
+          ]
         }
-      }
-      html += '</div>'
-      return html
-    },
+        return []
+      })),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,
@@ -435,19 +472,7 @@ const cpuChartOption = computed(() => ({
       showSymbol: false,
       yAxisIndex: 0,
       lineStyle: { width: 1.5, color: chartColors.primary, cap: 'round' as const },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(255, 107, 107, 0.25)' },
-            { offset: 1, color: 'rgba(255, 107, 107, 0.02)' },
-          ],
-        },
-      },
+      areaStyle: areaGradient('255, 107, 107'),
     },
     {
       name: '负载',
@@ -468,50 +493,23 @@ const memoryChartOption = computed(() => ({
   color: [chartColors.primary, chartColors.secondary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, seriesName: string, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const ramUsed = record.ram
-      const ramTotal = record.ram_total ?? nodeInfo.value?.mem_total ?? null
-      const swapUsed = record.swap
-      const swapTotal = record.swap_total ?? nodeInfo.value?.swap_total ?? null
-      const ramDisplay = ramUsed == null
-        ? '-'
-        : formatBytes(ramUsed)
-      const swapDisplay = swapUsed == null
-        ? '-'
-        : formatBytes(swapUsed)
-      const ramPercent = ramUsed != null && ramTotal != null && ramTotal > 0
-        ? ` (${((ramUsed / ramTotal) * 100).toFixed(1)}%)`
-        : ''
-      const swapPercent = swapUsed != null && swapTotal != null && swapTotal > 0
-        ? ` (${((swapUsed / swapTotal) * 100).toFixed(1)}%)`
-        : ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-
-      for (const item of p) {
-        const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:8px;flex-shrink:0"></span>`
+    formatter: (params: unknown) => renderTooltip(params, (items, record) => {
+      const ramValue = formatUsedWithPercent(record.ram, record.ram_total ?? nodeInfo.value?.mem_total ?? null)
+      const swapValue = formatUsedWithPercent(record.swap, record.swap_total ?? nodeInfo.value?.swap_total ?? null)
+      return items.flatMap((item) => {
         if (item.seriesName === 'RAM') {
-          html += `<div style="display:flex;align-items:center">${colorDot}<span>RAM</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${ramDisplay}${ramPercent}</span></div>`
+          return [
+            { color: item.color, label: 'RAM', value: ramValue },
+          ]
         }
-        else if (item.seriesName === 'Swap') {
-          html += `<div style="display:flex;align-items:center">${colorDot}<span>Swap</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${swapDisplay}${swapPercent}</span></div>`
+        if (item.seriesName === 'Swap') {
+          return [
+            { color: item.color, label: 'Swap', value: swapValue },
+          ]
         }
-      }
-      html += '</div>'
-      return html
-    },
+        return []
+      })
+    }),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,
@@ -535,19 +533,7 @@ const memoryChartOption = computed(() => ({
 
       showSymbol: false,
       lineStyle: { width: 1.5, color: chartColors.primary, cap: 'round' as const },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(255, 107, 107, 0.25)' },
-            { offset: 1, color: 'rgba(255, 107, 107, 0.02)' },
-          ],
-        },
-      },
+      areaStyle: areaGradient('255, 107, 107'),
     },
     {
       name: 'Swap',
@@ -567,35 +553,13 @@ const diskChartOption = computed(() => ({
   color: [chartColors.tertiary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const diskUsed = record.disk
-      const diskTotal = record.disk_total ?? nodeInfo.value?.disk_total ?? null
-      const diskDisplay = diskUsed == null
-        ? '-'
-        : formatBytes(diskUsed)
-      const diskPercent = diskUsed != null && diskTotal != null && diskTotal > 0
-        ? ` (${((diskUsed / diskTotal) * 100).toFixed(1)}%)`
-        : ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${firstParam.color};margin-right:8px;flex-shrink:0"></span>`
-
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-      html += `<div style="display:flex;align-items:center">${colorDot}<span>磁盘已用</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${diskDisplay}${diskPercent}</span></div>`
-      html += '</div>'
-      return html
-    },
+    formatter: (params: unknown) => renderTooltip(params, (items, record) => [
+      {
+        color: items[0]!.color,
+        label: '磁盘已用',
+        value: formatUsedWithPercent(record.disk, record.disk_total ?? nodeInfo.value?.disk_total ?? null),
+      },
+    ]),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,
@@ -618,19 +582,7 @@ const diskChartOption = computed(() => ({
       data: chartData.value.map(r => r.disk),
       showSymbol: false,
       lineStyle: { width: 1.5, color: chartColors.tertiary, cap: 'round' as const },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(78, 205, 196, 0.25)' },
-            { offset: 1, color: 'rgba(78, 205, 196, 0.02)' },
-          ],
-        },
-      },
+      areaStyle: areaGradient('78, 205, 196'),
     },
   ],
 }))
@@ -642,34 +594,16 @@ const networkChartOption = computed(() => ({
   color: [chartColors.quinary, chartColors.quaternary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, seriesName: string, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-
-      for (const item of p) {
-        const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:8px;flex-shrink:0"></span>`
-        const label = item.seriesName === '下载'
+    formatter: (params: unknown) => renderTooltip(params, items =>
+      items.map(item => ({
+        color: item.color,
+        label: item.seriesName === '下载'
           ? '↓ 下载'
-          : '↑ 上传'
-        const displayValue = item.value == null
+          : '↑ 上传',
+        value: item.value == null
           ? '-'
-          : `${formatBytes(item.value)}/s`
-        html += `<div style="display:flex;align-items:center">${colorDot}<span>${label}</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${displayValue}</span></div>`
-      }
-      html += '</div>'
-      return html
-    },
+          : `${formatBytes(item.value)}/s`,
+      }))),
   },
   legend: {
     data: ['下载', '上传'],
@@ -721,31 +655,14 @@ const connectionsChartOption = computed(() => ({
   color: [chartColors.primary, chartColors.tertiary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, seriesName: string, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-
-      for (const item of p) {
-        const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:8px;flex-shrink:0"></span>`
-        const displayValue = item.value != null
-          ? Math.round(item.value)
-          : '-'
-        html += `<div style="display:flex;align-items:center">${colorDot}<span>${item.seriesName}</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${displayValue}</span></div>`
-      }
-      html += '</div>'
-      return html
-    },
+    formatter: (params: unknown) => renderTooltip(params, items =>
+      items.map(item => ({
+        color: item.color,
+        label: item.seriesName,
+        value: item.value != null
+          ? String(Math.round(item.value))
+          : '-',
+      }))),
   },
   legend: {
     data: ['TCP', 'UDP'],
@@ -798,29 +715,15 @@ const processChartOption = computed(() => ({
   color: [chartColors.quaternary],
   tooltip: {
     ...baseTooltipConfig.value,
-    formatter: (params: unknown) => {
-      const p = params as Array<{ dataIndex: number, value: number, color: string }>
-      if (!p.length)
-        return ''
-      const firstParam = p[0]
-      if (!firstParam)
-        return ''
-      const record = chartData.value[firstParam.dataIndex]
-      if (!record)
-        return ''
-
-      const timeStr = formatTimeForTooltip(record.time, props.hours)
-      const colorDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${firstParam.color};margin-right:8px;flex-shrink:0"></span>`
-      const displayValue = firstParam.value != null
-        ? Math.round(firstParam.value)
-        : '-'
-
-      let html = `<div style="font-weight:600;margin-bottom:6px;color:${chartThemeColors.value.textSecondary}">${timeStr}</div>`
-      html += '<div style="display:flex;flex-direction:column;gap:4px">'
-      html += `<div style="display:flex;align-items:center">${colorDot}<span>进程数</span><span style="margin-left:auto;font-weight:600;margin-left:16px">${displayValue}</span></div>`
-      html += '</div>'
-      return html
-    },
+    formatter: (params: unknown) => renderTooltip(params, items => [
+      {
+        color: items[0]!.color,
+        label: '进程数',
+        value: items[0]!.value != null
+          ? String(Math.round(items[0]!.value))
+          : '-',
+      },
+    ]),
   },
   grid: chartMargin,
   xAxis: baseXAxisConfig.value,
@@ -845,19 +748,7 @@ const processChartOption = computed(() => ({
 
       showSymbol: false,
       lineStyle: { width: 1.5, color: chartColors.quaternary, cap: 'round' as const },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0,
-          y: 0,
-          x2: 0,
-          y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(167, 139, 250, 0.25)' },
-            { offset: 1, color: 'rgba(167, 139, 250, 0.02)' },
-          ],
-        },
-      },
+      areaStyle: areaGradient('167, 139, 250'),
     },
   ],
 }))

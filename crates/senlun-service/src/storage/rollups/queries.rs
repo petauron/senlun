@@ -4,9 +4,7 @@ use super::{
 };
 use crate::{
     control::ProbeDefinition,
-    storage::{
-        HistoryCoverage, HistorySeries, HistoryView, StorageError, history_row_for_view, to_i64,
-    },
+    storage::{HistoryCoverage, HistorySeries, StorageError, snapshot_row, to_i64},
 };
 use rusqlite::{Connection, params};
 use serde::de::DeserializeOwned;
@@ -91,39 +89,33 @@ fn snapshots(
     db: &Connection,
     hot_args: &[&dyn rusqlite::ToSql],
     cold_args: &[&dyn rusqlite::ToSql],
-    view: HistoryView,
     visit: &mut impl FnMut(ReadSnapshotMinute),
 ) -> Result<(), StorageError> {
     let (hot, cold) = snapshot_sql();
     let mut statement = db.prepare_cached(&hot)?;
     let mut rows = statement.query(hot_args)?;
     while let Some(row) = rows.next()? {
-        let record = history_row_for_view(row, view)?;
+        let record = snapshot_row(row, false)?;
         visit(SnapshotMinute::one(record, read_u64(row, 1)?).into());
     }
     let mut statement = db.prepare_cached(&cold)?;
     let mut rows = statement.query(cold_args)?;
     while let Some(row) = rows.next()? {
-        visit(snapshot_summary(row, view)?);
+        visit(snapshot_summary(row)?);
     }
     Ok(())
 }
 
-fn snapshot_summary(
-    row: &rusqlite::Row<'_>,
-    view: HistoryView,
-) -> Result<ReadSnapshotMinute, StorageError> {
+fn snapshot_summary(row: &rusqlite::Row<'_>) -> Result<ReadSnapshotMinute, StorageError> {
     let mut summary: ReadSnapshotMinute = decode_minute(row)?;
-    if view == HistoryView::Chart {
-        summary.metrics.retain(|key, _| chart_field(key));
-        if let Some(last) = summary.last.as_object_mut() {
-            last.retain(|key, _| chart_field(key));
-        }
+    summary.metrics.retain(|key, _| chart_field(key));
+    if let Some(last) = summary.last.as_object_mut() {
+        last.retain(|key, _| chart_field(key));
     }
     Ok(summary)
 }
 
-fn chart_field(key: &str) -> bool {
+pub(super) fn chart_field(key: &str) -> bool {
     matches!(
         key,
         "time"
@@ -153,7 +145,6 @@ pub(crate) fn history(
     start: u64,
     end: u64,
     limit: u32,
-    view: HistoryView,
 ) -> Result<HistorySeries, StorageError> {
     let min_hot_bucket: Option<i64> = db
         .prepare_cached(
@@ -233,17 +224,17 @@ pub(crate) fn history(
             }
         }
     };
-    snapshots(db, hot_args, cold_args, view, &mut visit)?;
+    snapshots(db, hot_args, cold_args, &mut visit)?;
     if archived_samples > 0 {
         let mut stmt = db.prepare_cached(&format!(
             "WITH {ARCHIVE_TIERS} SELECT m.data {archive} ORDER BY m.bucket_ms"
         ))?;
         let mut rows = stmt.query(archive_args)?;
         while let Some(row) = rows.next()? {
-            visit(snapshot_summary(row, view)?);
+            visit(snapshot_summary(row)?);
         }
     }
-    Ok(history_series(groups, coverage, resolution, width, view))
+    Ok(history_series(groups, coverage, resolution, width))
 }
 
 fn snapshot_bucket_width(start: u64, end: u64, limit: u32, source: u64, resolution: u64) -> u64 {
@@ -261,13 +252,12 @@ fn history_series(
     mut coverage: HistoryCoverage,
     resolution: u64,
     width: u64,
-    view: HistoryView,
 ) -> HistorySeries {
     let records: Vec<_> = groups
         .into_values()
         .map(|mut minute| {
             let resolution = resolution.max(if minute.samples > 1 { width } else { 0 });
-            if view == HistoryView::Chart && coverage.source_resolution_ms.is_some() {
+            if coverage.source_resolution_ms.is_some() {
                 // A whole archive bucket can intersect the requested range even
                 // when its final sample falls outside the chart's time axis.
                 minute.last_received = minute.last_received.clamp(
@@ -275,7 +265,7 @@ fn history_series(
                     coverage.requested_end_unix_ms,
                 );
             }
-            minute.into_record(resolution, view)
+            minute.into_record(resolution)
         })
         .collect();
     coverage.returned_points = records.len();
@@ -284,22 +274,20 @@ fn history_series(
     HistorySeries { records, coverage }
 }
 
-pub(super) fn probe_summary_sql(by_node: bool, by_task: bool) -> (String, String) {
+pub(super) fn probe_summary_sql(by_task: bool) -> (String, String) {
     // Fixed predicates let SQLite seek by node and task when provided.
-    let hot_node = if by_node { " AND s.node_id=?1" } else { "" };
     let hot_task = if by_task { " AND s.task_id=?2" } else { "" };
     let hot = format!(
         "SELECT s.node_id,s.task_id,s.collected_at_ms,s.received_at_ms,s.latency_ms,s.success,s.error
-        FROM hot.probe_results s WHERE s.received_at_ms BETWEEN ?3 AND ?4{hot_node}{hot_task}
+        FROM hot.probe_results s WHERE s.node_id=?1 AND s.received_at_ms BETWEEN ?3 AND ?4{hot_task}
         AND (s.persisted=0 OR NOT EXISTS(
         SELECT 1 FROM metrics.probe_minutes m WHERE m.node_id=s.node_id AND m.task_id=s.task_id
         AND m.bucket_ms=(s.received_at_ms/60000)*60000 AND NOT ({PROBE_COVERED}))) ORDER BY s.received_at_ms,s.id"
     );
-    let minute_node = if by_node { " AND m.node_id=?1" } else { "" };
     let minute_task = if by_task { " AND m.task_id=?2" } else { "" };
     let cold = format!(
         "SELECT data FROM metrics.probe_minutes m
-        WHERE m.bucket_ms BETWEEN ?3 AND ?4{minute_node}{minute_task}
+        WHERE m.node_id=?1 AND m.bucket_ms BETWEEN ?3 AND ?4{minute_task}
         AND CASE WHEN ?5 IS NULL OR m.bucket_ms<?5 THEN 1 ELSE NOT ({PROBE_COVERED}) END
         ORDER BY m.bucket_ms"
     );
@@ -308,7 +296,7 @@ pub(super) fn probe_summary_sql(by_node: bool, by_task: bool) -> (String, String
 
 fn probe_summaries<F>(
     db: &Connection,
-    node: Option<&str>,
+    node: &str,
     task: Option<&str>,
     start: u64,
     end: u64,
@@ -318,7 +306,7 @@ fn probe_summaries<F>(
 where
     F: FnMut(ReadProbeMinute, u64) -> Result<(), StorageError>,
 {
-    let (hot, cold) = probe_summary_sql(node.is_some(), task.is_some());
+    let (hot, cold) = probe_summary_sql(task.is_some());
     let mut statement = db.prepare_cached(&hot)?;
     let mut rows = statement.query(params![node, task, to_i64(start)?, to_i64(end)?])?;
     while let Some(row) = rows.next()? {
@@ -335,11 +323,6 @@ where
     while let Some(row) = rows.next()? {
         visit(decode_minute(row)?, MINUTE)?;
     }
-    let node_filter = if node.is_some() {
-        "AND m.node_id=?1"
-    } else {
-        ""
-    };
     let task_filter = if task.is_some() {
         "AND m.task_id=?2"
     } else {
@@ -348,7 +331,7 @@ where
     let mut statement = db.prepare_cached(&format!(
         "WITH {ARCHIVE_TIERS}
          SELECT m.data,t.ms FROM tiers t CROSS JOIN metrics.probe_rollups m
-         WHERE {} {node_filter} {task_filter} ORDER BY m.bucket_ms,m.id",
+         WHERE {} AND m.node_id=?1 {task_filter} ORDER BY m.bucket_ms,m.id",
         archive_range(3, 4)
     ))?;
     let mut rows = statement.query(params![node, task, to_i64(start)?, to_i64(end)?])?;
@@ -382,7 +365,6 @@ pub(super) fn dashboard_probe_sql() -> (String, String) {
 #[derive(Default)]
 pub(crate) struct ProbeWindow {
     pub total: ProbeTotals,
-    pub hour: ProbeTotals,
     pub buckets: [ProbeTotals; 10],
 }
 
@@ -415,9 +397,6 @@ pub(crate) fn dashboard_probe_windows(
                 last: read_u64(row, 4)?,
             };
             window.total.merge(&contribution);
-            if contribution.last > now.saturating_sub(3_600_000) {
-                window.hour.merge(&contribution);
-            }
             let bucket = contribution
                 .last
                 .min(now)
@@ -728,7 +707,7 @@ pub(crate) fn probe_history(
     };
     probe_summaries(
         db,
-        Some(node),
+        node,
         selected_task,
         start,
         end,

@@ -11,7 +11,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    control::{AlertRule, Channel, NodeOptions, TrafficBatch, validate_webhook},
+    control::{
+        AlertRule, Channel, NodeOptions, TrafficBatch, decode, integer, unsigned, validate_webhook,
+    },
     storage::{Storage, StorageError},
 };
 
@@ -758,18 +760,6 @@ fn retry_delay_ms(previous_failures: u32) -> u64 {
 fn percentage(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     let (used, total) = (used?, total?);
     (used.is_finite() && total.is_finite() && total > 0.0).then_some(used / total * 100.0)
-}
-
-fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, StorageError> {
-    serde_json::from_str(raw)
-        .map_err(|_| StorageError::InvalidInput("stored alert configuration is invalid"))
-}
-
-fn integer(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-fn unsigned(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
 }
 
 #[cfg(test)]

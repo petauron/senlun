@@ -29,5 +29,5 @@ is development tooling, not a dependency of the Service or Agent runtime.
 - Credentials and enrollment tokens must never be logged or returned after their intended one-time display.
 - Remote Agents require HTTPS; unencrypted HTTP is accepted only on loopback for development.
 - Public dashboard reads and authenticated Agent ingestion are separate surfaces.
-- Dashboard APIs expose node names, platform details, and health metrics to anyone who can reach the Service; operators must add access control when that data is private.
+- Dashboard reads are private by default behind administrator authentication unless an administrator explicitly disables `private_site`; when public reads are enabled, node names, platform details, and health metrics are visible to anyone who can reach the Service.
 - Senlun does not send telemetry or crash reports by default.

@@ -1,6 +1,6 @@
 use crate::{
     control::{NodeOptions, ProbeDefinition},
-    storage::{DashboardView, HistoryView, Storage, StorageError, unix_time_ms},
+    storage::{Storage, StorageError, unix_time_ms},
 };
 
 pub(crate) fn sample(now: u64, up: u64, down: u64) -> senlun_protocol::SystemSnapshot {
@@ -99,15 +99,11 @@ fn billing_deltas_reset_and_extended_history_survive_new_snapshots() {
         .ingest(&token_hash, &sample(now + 6000, 20, 30), now + 6000)
         .unwrap();
     assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 50);
-    let history = storage
-        .history(&node.node_id, 1, 100, now + 7000, HistoryView::Full)
-        .unwrap();
+    let history = storage.history(&node.node_id, 1, 100, now + 7000).unwrap();
     assert_eq!(history.records[0]["connections"], 5);
-    assert_eq!(history.records[0]["gpus"][0]["name"], "test GPU");
+    assert_eq!(history.records[0]["connections_udp"], 3);
     assert_eq!(history.records[0]["gpu"], 20.0);
-    let aggregate = storage
-        .history(&node.node_id, 1, 1, now + 7000, HistoryView::Full)
-        .unwrap();
+    let aggregate = storage.history(&node.node_id, 1, 1, now + 7000).unwrap();
     assert_eq!(aggregate.records.len(), 1);
     assert_eq!(aggregate.records[0]["gpu"], 20.0);
     assert_eq!(aggregate.records[0]["temp"], 40.0);
@@ -523,15 +519,7 @@ fn expiry_extension_uses_fresh_reports_preserves_stale_edits_and_audits_once() {
     assert_eq!(state["nodes"][0]["expired_at_unix_ms"], expiry);
     assert_eq!(state["nodes"][0]["estimated_expiry_unix_ms"], expected);
     assert_eq!(state["incidents"][0]["status"], "resolved");
-    let dashboard = storage
-        .emerald_dashboard(
-            90,
-            100,
-            &crate::control::DashboardProbeConfig::default(),
-            None,
-            DashboardView::Emerald,
-        )
-        .unwrap();
+    let dashboard = storage.emerald_dashboard(90, 100, None).unwrap();
     let client = &dashboard.clients[&node.node_id];
     assert_eq!(
         client["expired_at"],
@@ -929,23 +917,16 @@ fn hidden_metadata_applies_to_all_public_read_models() {
     storage
         .save_node_options(&node.node_id, &mut options)
         .unwrap();
-    let nodes = storage.native_nodes(0, 100, 90).unwrap();
-    assert_eq!(nodes.1[0]["client"]["name"], "managed-name");
-    assert_eq!(nodes.1[0]["client"]["price"], 5.0);
+    let visible = storage.emerald_dashboard(90, 100, None).unwrap();
+    assert_eq!(visible.clients[&node.node_id]["name"], "managed-name");
+    assert_eq!(visible.clients[&node.node_id]["price"], 5.0);
     options.hidden = true;
     storage
         .save_node_options(&node.node_id, &mut options)
         .unwrap();
-    assert_eq!(storage.native_nodes(0, 100, 90).unwrap().0, 0);
     assert!(
         storage
-            .emerald_dashboard(
-                90,
-                100,
-                &crate::control::DashboardProbeConfig::default(),
-                None,
-                DashboardView::Full,
-            )
+            .emerald_dashboard(90, 100, None)
             .unwrap()
             .dashboard()["clients"]
             .as_object()
@@ -953,13 +934,7 @@ fn hidden_metadata_applies_to_all_public_read_models() {
             .is_empty()
     );
     assert!(matches!(
-        storage.history(
-            &node.node_id,
-            1,
-            10,
-            unix_time_ms().unwrap(),
-            HistoryView::Full
-        ),
+        storage.history(&node.node_id, 1, 10, unix_time_ms().unwrap()),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
@@ -1162,37 +1137,21 @@ fn dashboard_probe_preview_is_bounded_assigned_and_private() {
             rusqlite::params![node.node_id, task.id, id, i64::try_from(time).unwrap()],
         ).unwrap();
     }
-    let tasks = vec![task.clone(); 5];
-    let config = crate::control::DashboardProbeConfig {
-        row_count: 3,
-        ..Default::default()
-    };
-    let preview = single_node_probes(&db, &node.node_id, &tasks, now, &config).unwrap();
-    assert_eq!(preview.len(), 3);
+    let tasks = vec![task.clone(); 8];
+    let preview = single_node_probes(&db, &node.node_id, &tasks, now).unwrap();
+    assert_eq!(preview.len(), 6);
     assert_eq!(preview[0]["points"].as_array().unwrap().len(), 10);
     assert_eq!(preview[0]["kind"], "tcp");
     assert_eq!(preview[0]["samples"], 25);
     assert_eq!(preview[0]["avg_latency_ms"], 20.0);
     assert_eq!(preview[0]["loss_percent"], 4.0);
-    assert_eq!(preview[0]["points"][0]["samples"], 0);
-    assert_eq!(
-        preview[0]["points"][0]["time"],
-        i64::try_from(now - 3_600_000).unwrap()
-    );
-    assert_eq!(preview[0]["points"][9]["samples"], 25);
-    assert_eq!(preview[0]["points"][9]["successful_samples"], 24);
-    assert_eq!(preview[0]["points"][9]["loss"], 4.0);
-    assert_eq!(preview[0]["points"][9]["latency"], 20.0);
-    assert_eq!(preview[0]["points"][9]["bucket"], 9);
-    assert_eq!(
-        preview[0]["points"][9]["time"],
-        i64::try_from(now - 360_000).unwrap()
-    );
+    assert_eq!(preview[0]["points"][0], json!([null, 0.0, 0]));
+    assert_eq!(preview[0]["points"][9], json!([20.0, 4.0, 25]));
     assert!(preview[0].get("target").is_none());
     assert!(preview[0].get("node_ids").is_none());
     task.enabled = false;
     assert_eq!(
-        single_node_probes(&db, &node.node_id, &[task.clone()], now, &config)
+        single_node_probes(&db, &node.node_id, &[task.clone()], now)
             .unwrap()
             .len(),
         0
@@ -1200,7 +1159,7 @@ fn dashboard_probe_preview_is_bounded_assigned_and_private() {
     task.enabled = true;
     task.node_ids = vec!["another-node".into()];
     assert_eq!(
-        single_node_probes(&db, &node.node_id, &[task], now, &config)
+        single_node_probes(&db, &node.node_id, &[task], now)
             .unwrap()
             .len(),
         0
@@ -1236,19 +1195,12 @@ fn dashboard_probe_summary_uses_full_window_not_unweighted_bucket_means() {
          VALUES(?1,?2,'late',?3,?3,200,1)",
         rusqlite::params![node.node_id, task.id, i64::try_from(now - 1000).unwrap()],
     ).unwrap();
-    let preview = single_node_probes(
-        &db,
-        &node.node_id,
-        &[task],
-        now,
-        &crate::control::DashboardProbeConfig::default(),
-    )
-    .unwrap();
+    let preview = single_node_probes(&db, &node.node_id, &[task], now).unwrap();
     assert_eq!(preview[0]["samples"], 13);
     assert!((preview[0]["avg_latency_ms"].as_f64().unwrap() - 1400.0 / 13.0).abs() < 0.001);
     assert_eq!(preview[0]["loss_percent"], 0.0);
-    assert_eq!(preview[0]["points"][0]["latency"], 100.0);
-    assert_eq!(preview[0]["points"][9]["latency"], 200.0);
+    assert_eq!(preview[0]["points"][0][0], 100.0);
+    assert_eq!(preview[0]["points"][9][0], 200.0);
 }
 
 #[test]
@@ -1282,15 +1234,8 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     assert_eq!(admin["probes"][1]["id"], second.id);
 
     let db = storage.connection().unwrap();
-    let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
-    let preview = single_node_probes(
-        &db,
-        &node.node_id,
-        &tasks,
-        unix_time_ms().unwrap(),
-        &crate::control::DashboardProbeConfig::default(),
-    )
-    .unwrap();
+    let tasks = crate::control::list_probe_tasks(&db).unwrap();
+    let preview = single_node_probes(&db, &node.node_id, &tasks, unix_time_ms().unwrap()).unwrap();
     assert_eq!(preview[0]["id"], first.id);
     assert_eq!(preview[1]["id"], second.id);
     drop(db);
@@ -1303,86 +1248,9 @@ fn probe_tasks_keep_creation_order_across_admin_public_and_dashboard_views() {
     assert_eq!(admin["probes"][0]["id"], second.id);
     assert_eq!(admin["probes"][0]["weight"], -1);
     let db = storage.connection().unwrap();
-    let tasks = crate::control::dashboard_probe_tasks(&db).unwrap();
-    let preview = single_node_probes(
-        &db,
-        &node.node_id,
-        &tasks,
-        unix_time_ms().unwrap(),
-        &crate::control::DashboardProbeConfig::default(),
-    )
-    .unwrap();
+    let tasks = crate::control::list_probe_tasks(&db).unwrap();
+    let preview = single_node_probes(&db, &node.node_id, &tasks, unix_time_ms().unwrap()).unwrap();
     assert_eq!(preview[0]["id"], second.id);
-}
-
-#[test]
-fn dashboard_probe_preview_honors_history_task_selection_and_row_limit() {
-    let (_dir, storage, node) = fixture();
-    let now = unix_time_ms().unwrap();
-    let mut task = ProbeDefinition {
-        id: String::new(),
-        name: "carrier".into(),
-        weight: 0,
-        kind: ProbeKind::Tcp,
-        target: "private-probe.example:80".into(),
-        interval_seconds: 30,
-        timeout_seconds: 5,
-        enabled: true,
-        node_ids: vec![node.node_id.clone()],
-    };
-    storage.save_probe(&mut task).unwrap();
-    let db = storage.connection().unwrap();
-    db.execute(
-        "INSERT INTO probe_results(node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success) VALUES(?1,?2,'older',?3,?3,30,1)",
-        rusqlite::params![node.node_id, task.id, i64::try_from(now - 5_400_000).unwrap()],
-    ).unwrap();
-    let other = ProbeDefinition {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: "other".into(),
-        ..task.clone()
-    };
-    let configured = crate::control::DashboardProbeConfig {
-        hours: 2,
-        row_count: 2,
-        tasks_by_node: std::collections::HashMap::from([(
-            node.node_id.clone(),
-            vec![other.id.clone(), task.id.clone()],
-        )]),
-    };
-    let custom = single_node_probes(
-        &db,
-        &node.node_id,
-        &[task.clone(), other.clone()],
-        now,
-        &configured,
-    )
-    .unwrap();
-    assert_eq!(custom.len(), 2);
-    assert_eq!(custom[0]["id"], other.id);
-    assert_eq!(custom[0]["samples"], 0);
-    assert!(custom[0]["avg_latency_ms"].is_null());
-    assert!(custom[0]["loss_percent"].is_null());
-    assert_eq!(custom[1]["id"], task.id);
-    assert_eq!(custom[1]["points"].as_array().unwrap().len(), 10);
-    assert_eq!(custom[1]["points"][2]["bucket"], 2);
-    assert_eq!(custom[1]["points"][2]["latency"], 30.0);
-    let eight_tasks = (0..8)
-        .map(|index| ProbeDefinition {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: format!("task-{index}"),
-            ..task.clone()
-        })
-        .collect::<Vec<_>>();
-    let eight_rows = crate::control::DashboardProbeConfig {
-        row_count: 8,
-        ..Default::default()
-    };
-    assert_eq!(
-        single_node_probes(&db, &node.node_id, &eight_tasks, now, &eight_rows)
-            .unwrap()
-            .len(),
-        8
-    );
 }
 
 #[test]
@@ -1407,42 +1275,6 @@ fn configuration_errors_cannot_create_arbitrary_probe_commands() {
     task.kind = ProbeKind::Http;
     task.target = "https://secret:password@example.test/".into();
     assert!(storage.save_probe(&mut task).is_err());
-}
-
-#[test]
-fn emerald_header_mode_defaults_for_existing_settings_and_rejects_unknown_modes() {
-    let old_settings = serde_json::json!({
-        "site_name": "Senlun",
-        "private_site": true,
-        "agent_interval_seconds": 3
-    });
-    let settings: crate::control::Settings = serde_json::from_value(old_settings).unwrap();
-    assert_eq!(
-        serde_json::to_value(settings.earth_view_mode).unwrap(),
-        serde_json::json!("maps")
-    );
-    for (input, expected) in [
-        ("earth", "maps"),
-        ("earth-stop", "maps"),
-        ("maps", "maps"),
-        ("cards", "cards"),
-        ("hide", "hide"),
-    ] {
-        let settings: crate::control::Settings = serde_json::from_value(serde_json::json!({
-            "earth_view_mode": input
-        }))
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(settings.earth_view_mode).unwrap(),
-            serde_json::json!(expected)
-        );
-    }
-    assert!(
-        serde_json::from_value::<crate::control::Settings>(serde_json::json!({
-            "earth_view_mode": "unsupported"
-        }))
-        .is_err()
-    );
 }
 
 #[test]
@@ -1639,11 +1471,9 @@ fn single_node_probes(
     node: &str,
     tasks: &[ProbeDefinition],
     now: u64,
-    config: &crate::control::DashboardProbeConfig,
 ) -> Result<Vec<serde_json::Value>, StorageError> {
     let nodes = std::iter::once(node);
-    let mut probes =
-        crate::control::dashboard_probes(db, nodes, tasks, now, config, DashboardView::Full)?;
+    let mut probes = crate::control::dashboard_probes(db, nodes, tasks, now)?;
     Ok(probes.remove(node).unwrap())
 }
 
@@ -1683,33 +1513,23 @@ fn batched_probe_windows_keep_node_task_and_bucket_boundaries_separate() {
         [node.node_id.as_str(), "other"].into_iter(),
         &[first, second],
         now,
-        &crate::control::DashboardProbeConfig::default(),
-        DashboardView::Full,
     )
     .unwrap();
     let previews = &result[node.node_id.as_str()];
     assert_eq!(previews[0]["samples"], 20);
     for point in previews[0]["points"].as_array().unwrap() {
-        assert_eq!(point["samples"], 2);
+        assert_eq!(point[2], 2);
     }
     assert_eq!(previews[1]["samples"], 0);
     assert_eq!(result["other"][0]["samples"], 0);
     assert_eq!(result["other"][1]["samples"], 1);
-    assert!(result["other"][1]["hour_loss_percent"].is_null());
+    assert_eq!(result["other"][1]["loss_percent"], 0.0);
 }
 
 #[test]
 fn empty_dashboard_probe_selection_needs_no_probe_tables() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    let result = crate::control::dashboard_probes(
-        &db,
-        ["a", "b"].into_iter(),
-        &[],
-        123,
-        &crate::control::DashboardProbeConfig::default(),
-        DashboardView::Full,
-    )
-    .unwrap();
+    let result = crate::control::dashboard_probes(&db, ["a", "b"].into_iter(), &[], 123).unwrap();
     assert_eq!(result["a"], [] as [serde_json::Value; 0]);
     assert_eq!(result["b"], [] as [serde_json::Value; 0]);
 }
@@ -1770,10 +1590,7 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
         .unwrap();
     }
     seed_collector_checks(&storage, &first.node_id, &second.node_id);
-    let config = crate::control::DashboardProbeConfig::default();
-    let projection = storage
-        .emerald_dashboard(60, 100, &config, None, DashboardView::Full)
-        .unwrap();
+    let projection = storage.emerald_dashboard(60, 100, None).unwrap();
     assert_eq!(projection.clients.len(), 2);
     assert!(!projection.clients.contains_key(&hidden.node_id));
     let client = &projection.clients[&first.node_id];
@@ -1805,9 +1622,8 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
         }])
     );
     for node in [&first, &second] {
-        let ids = std::slice::from_ref(&node.node_id);
         let singleton = storage
-            .emerald_clients(60, 100, &config, Some(ids))
+            .emerald_dashboard(60, 100, Some(&node.node_id))
             .unwrap();
         assert_eq!(singleton.clients.len(), 1);
         assert_eq!(

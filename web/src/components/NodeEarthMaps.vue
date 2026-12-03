@@ -125,12 +125,18 @@ watch(
 
 <style scoped>
 .flat-surface {
+  --map-up: #316c50;
+  --map-down: #346585;
   display: grid;
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
   align-items: center;
   gap: 8px 36px;
-  border-top: 1px solid #ffffff16;
+  border-top: 1px solid var(--border);
   padding-top: 10px;
+}
+:is(.dark .flat-surface) {
+  --map-up: #96bfa7;
+  --map-down: #9cbdd8;
 }
 .geo {
   position: relative;
@@ -141,7 +147,6 @@ watch(
   justify-content: center;
   flex-wrap: wrap;
   gap: 3px 10px;
-  color: #adbac5;
   font-size: 10px;
 }
 .legend b {
@@ -164,11 +169,6 @@ watch(
   height: auto;
   max-height: 240px;
 }
-.geo :deep(.aspect-square) {
-  width: 192px;
-  translate: none;
-  transform: none;
-}
 .region-counts h3 {
   font-size: 14px;
   font-weight: 600;
@@ -188,31 +188,22 @@ watch(
 }
 .headings {
   font-size: 11px;
-  color: #a8b4c2;
-}
-.headings :nth-child(3) {
-  color: #96bfa7;
-}
-.headings :last-child {
-  color: #9cbdd8;
 }
 .region-counts button {
   padding: 5px 0;
-  border-bottom: 1px solid #ffffff0e;
+  border-bottom: 1px solid var(--border);
   font-size: 12px;
   cursor: pointer;
 }
-.region-counts button:hover,
-.region-counts button[aria-expanded='true'] {
-  background: #ffffff09;
+.region-counts button:is(:hover, [aria-expanded='true']) {
+  background: var(--accent);
 }
 .traffic-detail {
   grid-column: 1/-1;
-}
-.traffic-detail {
   margin-top: 8px;
   padding: 10px;
-  background: #141d25;
+  background: var(--muted);
+  color: var(--foreground);
   border-radius: 8px;
   font-size: 12px;
 }
@@ -222,7 +213,6 @@ watch(
   margin-bottom: 5px;
 }
 .traffic-detail button {
-  color: #afc1cd;
   cursor: pointer;
 }
 .traffic-detail table {
@@ -238,8 +228,21 @@ watch(
 .traffic-detail th:first-child {
   text-align: left;
 }
-.traffic-detail thead {
-  color: #aab8c3;
+.legend,
+.headings,
+.traffic-detail thead,
+.traffic-detail button {
+  color: var(--muted-foreground);
+}
+.up,
+.headings > :nth-child(3),
+.traffic-detail :is(td, th):nth-child(2) {
+  color: var(--map-up);
+}
+.down,
+.headings > :last-child,
+.traffic-detail :is(td, th):nth-child(3) {
+  color: var(--map-down);
 }
 @media (max-width: 640px) {
   .flat-surface {
@@ -256,41 +259,5 @@ watch(
   .traffic-detail {
     margin-bottom: 4px;
   }
-}
-
-.flat-surface {
-  --map-up: #316c50;
-  --map-down: #346585;
-  border-color: var(--border);
-}
-:is(.dark .flat-surface) {
-  --map-up: #96bfa7;
-  --map-down: #9cbdd8;
-}
-.legend,
-.headings,
-.traffic-detail thead,
-.traffic-detail button {
-  color: var(--muted-foreground);
-}
-.region-counts button {
-  border-color: var(--border);
-}
-.region-counts button:is(:hover, [aria-expanded='true']) {
-  background: var(--accent);
-}
-.traffic-detail {
-  background: var(--muted);
-  color: var(--foreground);
-}
-.up,
-.headings > :nth-child(3),
-.traffic-detail :is(td, th):nth-child(2) {
-  color: var(--map-up);
-}
-.down,
-.headings > :last-child,
-.traffic-detail :is(td, th):nth-child(3) {
-  color: var(--map-down);
 }
 </style>

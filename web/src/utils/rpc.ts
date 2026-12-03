@@ -18,13 +18,11 @@ interface JsonRpcResponse<T> {
 export interface NodeProbe {
   id: string
   name: string
-  interval_seconds?: number
   kind: 'icmp' | 'tcp' | 'http'
   samples: number
   avg_latency_ms: number | null
-  hour_loss_percent?: number | null
   loss_percent: number | null
-  points: { bucket: number, time: number, latency: number | null, loss: number, samples: number, successful_samples?: number }[]
+  points: { bucket: number, time: number, latency: number | null, loss: number, samples: number }[]
 }
 
 export interface SelectedTraffic {
@@ -123,7 +121,6 @@ export interface Client {
   ipv4?: string
   ipv6?: string
   region: string
-  remark?: string
   public_remark: string
   mem_total: number
   swap_total: number
@@ -148,10 +145,7 @@ export interface Client {
 
 export interface NodeStatus {
   selected_traffic?: SelectedTraffic
-  client?: string
   time: string
-  collected_time?: string
-  clock_skew_ms?: number
   cpu: number
   gpu: number | null
   ram: number
@@ -207,16 +201,14 @@ export interface DashboardResponse {
 }
 
 type ProbeTuple = [latency: number | null, loss: number, samples: number]
-type WireProbe = Omit<NodeProbe, 'points'> & { points: (ProbeTuple | NodeProbe['points'][number])[] }
+type WireProbe = Omit<NodeProbe, 'points'> & { points: ProbeTuple[] }
 export type WireClient = Omit<Client, 'probes'> & { probes?: WireProbe[] }
 
-interface CompactDashboard {
+export interface WireDashboard {
   probe_window: { start: number, width: number }
   clients: Record<string, WireClient>
   statuses: Record<string, NodeStatus>
 }
-
-export type WireDashboard = CompactDashboard | (DashboardResponse & { probe_window?: undefined })
 
 export class RpcError extends Error {
   code: number
@@ -326,37 +318,27 @@ export class RpcClient {
 export class SenlunRpc {
   private readonly client = new RpcClient()
 
-  getClient(): RpcClient {
-    return this.client
-  }
-
   async getDashboard(params?: { uuid?: string }, signal?: AbortSignal): Promise<DashboardResponse> {
-    const result = await this.client.call<WireDashboard>('common:getDashboard', {
-      ...(params?.uuid
+    const result = await this.client.call<WireDashboard>(
+      'common:getDashboard',
+      params?.uuid
         ? { uuid: params.uuid }
-        : {}),
-      view: 'emerald',
-    }, signal)
-    if (!result.probe_window)
-      return result
+        : {},
+      signal,
+    )
 
     const { start, width } = result.probe_window
     const clients: Record<string, Client> = {}
     for (const [uuid, client] of Object.entries(result.clients)) {
       const probes = client.probes?.map(probe => ({
         ...probe,
-        points: probe.points.map((point, bucket) => {
-          if (!Array.isArray(point))
-            return point
-          const [latency, loss, samples] = point
-          return {
-            bucket,
-            time: start + bucket * width,
-            latency,
-            loss,
-            samples,
-          }
-        }),
+        points: probe.points.map(([latency, loss, samples], bucket) => ({
+          bucket,
+          time: start + bucket * width,
+          latency,
+          loss,
+          samples,
+        })),
       }))
       clients[uuid] = { ...client, probes }
     }
@@ -366,7 +348,13 @@ export class SenlunRpc {
   getNodesLatestStatus(params?: undefined, signal?: AbortSignal): Promise<Record<string, NodeStatus>>
   getNodesLatestStatus(params: { uuid: string }, signal?: AbortSignal): Promise<NodeStatus | null>
   getNodesLatestStatus(params?: { uuid: string }, signal?: AbortSignal): Promise<Record<string, NodeStatus> | NodeStatus | null> {
-    return this.client.call('common:getNodesLatestStatus', { ...params, view: 'emerald' }, signal)
+    return this.client.call(
+      'common:getNodesLatestStatus',
+      params?.uuid
+        ? { uuid: params.uuid }
+        : {},
+      signal,
+    )
   }
 
   getLoadRecords(
@@ -377,7 +365,6 @@ export class SenlunRpc {
   ): Promise<HistoryResponse> {
     return this.client.call<HistoryResponse>('common:getRecords', {
       type: 'load',
-      view: 'chart',
       uuid,
       hours,
       max_count: maxCount,

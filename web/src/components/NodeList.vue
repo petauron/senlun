@@ -11,10 +11,26 @@ import NodeReturnRoutes from '@/components/NodeReturnRoutes.vue'
 import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
-import { useNodeFormatters } from '@/composables/useNodeFormatters'
-import { formatTrafficQuota, getStatus } from '@/utils/helper'
+import {
+  formatBytesWithConfig as formatBytes,
+  formatBytesPerSecondWithConfig as formatBytesPerSecond,
+  formatTrafficQuota,
+  formatUptimeWithFormat as formatUptime,
+  getStatus,
+} from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
-import { formatNodeExpiryDate, formatOfflineTime, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
+import {
+  formatNodeExpiryDate,
+  formatOfflineTime,
+  getDiskPercentage,
+  getMemPercentage,
+  getPriceTags,
+  getRemainingTimeTagClass,
+  hasRegion,
+  trafficSelectionDetails,
+  trafficSelectionMessage,
+  trafficSourceLabel,
+} from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
@@ -35,8 +51,6 @@ const router = useRouter()
 
 const rowStaggerMs = 35
 const rowStaggerLimit = 12
-
-const { formatBytes, formatBytesPerSecond, formatUptime } = useNodeFormatters()
 
 const columns: ColumnConfig[] = [
   {
@@ -139,15 +153,6 @@ const sortedNodes = computed(() => {
   return nodes.sort((a, b) => {
     switch (key) {
       case 'status': return dir * ((a.online ? 1 : 0) - (b.online ? 1 : 0))
-      case 'region': {
-        const va = (a.region || '').toLowerCase()
-        const vb = (b.region || '').toLowerCase()
-        return dir * (va < vb
-          ? -1
-          : va > vb
-            ? 1
-            : 0)
-      }
       case 'name': {
         const va = (a.name || '').toLowerCase()
         const vb = (b.name || '').toLowerCase()
@@ -167,8 +172,8 @@ const sortedNodes = computed(() => {
             : 0)
       }
       case 'cpu': return dir * ((a.cpu ?? 0) - (b.cpu ?? 0))
-      case 'mem': return dir * ((a.ram ?? 0) / (a.mem_total || 1) - (b.ram ?? 0) / (b.mem_total || 1))
-      case 'disk': return dir * ((a.disk ?? 0) / (a.disk_total || 1) - (b.disk ?? 0) / (b.disk_total || 1))
+      case 'mem': return dir * (getMemPercentage(a) - getMemPercentage(b))
+      case 'disk': return dir * (getDiskPercentage(a) - getDiskPercentage(b))
       case 'traffic':
         // Unknown source values always sort last, never as zero usage.
         if (a.selected_traffic?.percentage === null || a.selected_traffic?.percentage === undefined) {
@@ -186,26 +191,9 @@ const sortedNodes = computed(() => {
   })
 })
 
-const columnKeys = computed(() => columns.map(c => c.key))
-
 const gridStyle = computed(() => ({
   gridTemplateColumns: columns.map(c => c.width).join(' '),
 }))
-
-const offlineOverlayContentStyle = computed(() => {
-  const keys = columnKeys.value
-  const statusIndex = keys.indexOf('status')
-  const regionIndex = keys.indexOf('region')
-  const nameIndex = keys.indexOf('name')
-  const startColumn = nameIndex !== -1
-    ? nameIndex + 1
-    : regionIndex !== -1
-      ? regionIndex + 2
-      : statusIndex === -1
-        ? 1
-        : statusIndex + 2
-  return { gridColumn: `${startColumn} / -1` }
-})
 
 function getDetailRoute(node: NodeData) {
   return {
@@ -388,15 +376,15 @@ function getRowTransitionStyle(index: number): Record<string, string> {
                 <div class="space-y-1">
                   <div class="text-[10px] text-muted-foreground truncate">
                     <span class="inline group-hover:hidden">
-                      {{ ((node.ram ?? 0) / (node.mem_total || 1) * 100).toFixed(1) }}%
+                      {{ getMemPercentage(node).toFixed(1) }}%
                     </span>
                     <span class="hidden group-hover:inline">
                       {{ formatBytes(node.ram ?? 0) }} / {{ formatBytes(node.mem_total ?? 0) }}
                     </span>
                   </div>
                   <ProgressThin
-                    :percentage="(node.ram ?? 0) / (node.mem_total || 1) * 100"
-                    :status="getStatus((node.ram ?? 0) / (node.mem_total || 1) * 100)" :height="4"
+                    :percentage="getMemPercentage(node)"
+                    :status="getStatus(getMemPercentage(node))" :height="4"
                   />
                 </div>
                 <template #content>
@@ -413,15 +401,15 @@ function getRowTransitionStyle(index: number): Record<string, string> {
               <div class="space-y-1">
                 <div class="text-[10px] text-muted-foreground truncate">
                   <span class="inline group-hover:hidden">
-                    {{ ((node.disk ?? 0) / (node.disk_total || 1) * 100).toFixed(1) }}%
+                    {{ getDiskPercentage(node).toFixed(1) }}%
                   </span>
                   <span class="hidden group-hover:inline">
                     {{ formatBytes(node.disk ?? 0) }} / {{ formatBytes(node.disk_total ?? 0) }}
                   </span>
                 </div>
                 <ProgressThin
-                  :percentage="(node.disk ?? 0) / (node.disk_total || 1) * 100"
-                  :status="getStatus((node.disk ?? 0) / (node.disk_total || 1) * 100)" :height="4"
+                  :percentage="getDiskPercentage(node)"
+                  :status="getStatus(getDiskPercentage(node))" :height="4"
                 />
               </div>
             </div>
@@ -472,7 +460,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
             aria-hidden="true"
           >
             <div class="grid gap-2 items-center justify-center" :style="gridStyle">
-              <div class="h-full space-y-1" :style="offlineOverlayContentStyle">
+              <div class="col-span-full h-full space-y-1">
                 <div class="text-sm font-semibold truncate">
                   <span class="text-red-500">离线</span> {{ node.name }}
                 </div>

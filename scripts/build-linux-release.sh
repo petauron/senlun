@@ -11,9 +11,6 @@ case "${1:-}" in
   --prepare-builder) prepare_only=1 ;;
   *) echo "usage: $0 [--prepare-builder]" >&2; exit 1 ;;
 esac
-if [ "$prepare_only" -eq 0 ]; then
-  : "${SENLUN_BUILD_GIT_HASH:?set the source revision}"
-fi
 : "${SENLUN_BUILD_TARGET:?set the native Rust target}"
 repository=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 builder_base=rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
@@ -28,7 +25,7 @@ docker build --build-arg "RUST_BASE=$builder_base" --build-arg "MUSL_TARGET=$mus
 if [ "$prepare_only" -eq 1 ]; then
   exit 0
 fi
-runtime=debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+runtime=debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 mkdir -p "$cargo_home"
 
@@ -36,9 +33,10 @@ mkdir -p "$cargo_home"
 # by the runner. Keep absolute paths stable for Cargo dependency fingerprints.
 docker run --rm \
   --user "$(id -u):$(id -g)" \
-  --env SENLUN_BUILD_GIT_HASH --env SENLUN_BUILD_TARGET --env "SENLUN_MUSL_TARGET=$musl_target" \
+  --env SENLUN_BUILD_TARGET --env "SENLUN_MUSL_TARGET=$musl_target" \
   --env "CARGO_HOME=$cargo_home" \
-  --env CARGO_INCREMENTAL=0 --env RUSTUP_TOOLCHAIN=1.99.0 \
+  --env RUSTUP_TOOLCHAIN=1.99.0 \
+  --env CARGO_INCREMENTAL=0 \
   --mount "type=bind,src=$cargo_home,dst=$cargo_home" \
   --mount "type=bind,src=$repository,dst=$repository" --workdir "$repository" \
   "$builder" sh -c '
@@ -58,23 +56,18 @@ docker run --rm \
       echo "Agent must not require a host dynamic loader or shared libc" >&2; exit 1
     fi
     install -m 0755 "$probe" target/release/senlun-agent
+    # The probe statically incorporates musl. Preserve the complete upstream
+    # and distribution copyright notice from the musl sysroot.
+    install -m 0644 /usr/share/doc/musl/copyright target/release/MUSL_COPYRIGHT.txt
   '
-
-# The probe statically incorporates musl. Preserve the compiler sysroot's
-# complete upstream and distribution copyright notice in the release archive.
-docker run --rm --network none --read-only "$builder" \
-  cat /usr/share/doc/musl/copyright > "$repository/target/release/MUSL_COPYRIGHT.txt"
 test -s "$repository/target/release/MUSL_COPYRIGHT.txt"
 
 # A successful link on a newer runner does not prove compatibility with users.
 sh "$repository/scripts/verify-linux-service.sh" "$runtime" "$repository"
-docker run --rm --network none --read-only --user 65532:65532 \
+actual_agent_version=$(docker run --rm --network none --read-only --user 65532:65532 \
   --cap-drop ALL --memory 192m --pids-limit 64 \
   --mount "type=bind,src=$repository/target/release,dst=/opt/senlun,readonly" \
-  "$runtime" /opt/senlun/senlun-agent --version
-
+  "$runtime" /opt/senlun/senlun-agent --version)
+printf '%s\n' "$actual_agent_version"
 expected_agent_version=$(cat "$repository/crates/senlun-agent/version.txt")
-test "$(docker run --rm --network none --read-only --user 65532:65532 \
-  --cap-drop ALL --memory 192m --pids-limit 64 \
-  --mount "type=bind,src=$repository/target/release,dst=/opt/senlun,readonly" \
-  "$runtime" /opt/senlun/senlun-agent --version)" = "senlun-agent $expected_agent_version"
+test "$actual_agent_version" = "senlun-agent $expected_agent_version"

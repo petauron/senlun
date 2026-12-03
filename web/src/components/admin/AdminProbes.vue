@@ -22,10 +22,12 @@ import {
   createClientUuid,
   effectiveScopedNodeIds,
   focusAndRevealElement,
+  formatPendingAlert,
   initialNodeScopeMode,
   isEditorFocusActive,
   isProbeDraftDirty,
   requiresGlobalScopeConfirmation,
+  resolveElement,
   scrollAndFocusHeading,
   shouldGuardGlobalScope,
   shouldRestoreClosedEditorFocus,
@@ -225,22 +227,8 @@ const targetPlaceholder = computed(() => {
   return 'example.com'
 })
 
-function formatPendingAlert(message: string, resyncFailure: string): string {
-  return resyncFailure
-    ? `${message}（重新同步失败：${resyncFailure}）`
-    : message
-}
-
 function scopeSummary(task: ProbeTask): NodeTargetScopeSummary {
   return summarizeNodeTargetScope(task.node_ids, props.nodes)
-}
-
-function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
-  if (el instanceof HTMLElement)
-    return el
-  if (el && '$el' in el && el.$el instanceof HTMLElement)
-    return el.$el
-  return null
 }
 
 function setCreateTaskButtonRef(el: Element | ComponentPublicInstance | null): void {

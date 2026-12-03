@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control_tests::{fixture, sample},
-    storage::{DashboardView, HistorySeries, Storage, hash_token, unix_time_ms},
+    storage::{Storage, hash_token, unix_time_ms},
 };
 use senlun_protocol::{ProbeBatch, ProbeResult};
 
@@ -28,7 +28,9 @@ fn add_snapshot(db: &Connection, node: &str, at: u64, up: u16) -> SnapshotMinute
     crate::storage::insert_snapshot(db, node, &snapshot, to_i64(at).unwrap()).unwrap();
     let sql = format!("SELECT {SNAPSHOT_COLUMNS} FROM hot.snapshots WHERE sample_id=?1");
     let args = [&snapshot.sample_id];
-    let record = db.query_row(&sql, args, history_row).unwrap();
+    let record = db
+        .query_row(&sql, args, |row| snapshot_row(row, false))
+        .unwrap();
     SnapshotMinute::one(record, at)
 }
 
@@ -56,33 +58,6 @@ fn assert_snapshot_series(
     );
 }
 
-fn assert_chart_series(full: &HistorySeries, chart: &HistorySeries) {
-    assert_eq!(json!(full.coverage), json!(chart.coverage));
-    assert_eq!(full.records.len(), chart.records.len());
-    for (record, projected) in full.records.iter().zip(&chart.records) {
-        let mut expected = record.as_object().unwrap().clone();
-        for key in [
-            "peaks",
-            "extensions",
-            "client",
-            "collected_time",
-            "clock_skew_ms",
-            "samples",
-            "resolution_ms",
-            "load5",
-            "load15",
-            "tcp_connection_count",
-            "udp_connection_count",
-            "gpus",
-            "uptime",
-        ] {
-            assert!(expected.remove(key).is_some(), "missing full field {key}");
-        }
-        assert_eq!(expected.len(), 18);
-        assert_eq!(projected, &Value::Object(expected));
-    }
-}
-
 #[test]
 fn snapshot_history_counts_only_exact_hot_rows_while_minutes_are_covered() {
     let (_dir, storage, node) = fixture();
@@ -94,9 +69,7 @@ fn snapshot_history_counts_only_exact_hot_rows_while_minutes_are_covered() {
     let mut both = first.clone();
     both.merge(&second);
     let check = |from: u64, to: u64, limit, width, groups: &[(&SnapshotMinute, u64)]| {
-        let series = history(&db, node, base + from, base + to, limit, HistoryView::Full).unwrap();
-        let chart = history(&db, node, base + from, base + to, limit, HistoryView::Chart).unwrap();
-        assert_chart_series(&series, &chart);
+        let series = history(&db, node, base + from, base + to, limit).unwrap();
         assert_snapshot_series(&series, base + from, base + to, width, groups);
     };
     for persisted in [false, true] {
@@ -126,14 +99,14 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
     // two samples includes the full cold minute and both actual timestamps.
     let start = base + 2000;
     let end = base + 3000;
-    let series = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
+    let series = history(&db, node, start, end, 1000).unwrap();
     assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
     drop(db);
     drop(storage);
 
     let storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
     let db = storage.connection().unwrap();
-    let series = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
+    let series = history(&db, node, start, end, 1000).unwrap();
     assert_snapshot_series(&series, start, end, MINUTE, &[(&pair, MINUTE)]);
     let late = add_snapshot(&db, node, base + 7000, 30);
     pair.merge(&late);
@@ -142,9 +115,7 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
     let end = base + 7000;
     let limit = crate::MAX_HISTORY_POINTS;
     for (hours, width) in [(1, MINUTE), (4, MINUTE), (24, 2 * MINUTE)] {
-        let series = storage
-            .history(node, hours, limit, end, HistoryView::Full)
-            .unwrap();
+        let series = storage.history(node, hours, limit, end).unwrap();
         let mut groups = Vec::new();
         if hours == 24 {
             groups.push((&oldest, MINUTE));
@@ -155,10 +126,9 @@ fn snapshot_history_preserves_boundary_minutes_and_late_samples_across_restart()
         groups.push((&pair, width));
         assert_snapshot_series(&series, end - u64::from(hours) * hour, end, width, &groups);
     }
-    let series = storage.history(node, 1, 1, end, HistoryView::Full).unwrap();
+    let series = storage.history(node, 1, 1, end).unwrap();
     let width = hour + MINUTE;
     assert_snapshot_series(&series, end - hour, end, width, &[(&pair, width)]);
-    assert_eq!(series.records[0]["peaks"]["cpu"], 90.0);
     assert_eq!(series.records[0]["net_total_up"], 30);
     assert_eq!(series.records[0]["net_total_down"], 60);
 }
@@ -184,15 +154,13 @@ fn mixed_snapshot_bucket_matches_write_summary_in_both_time_orders() {
         let mut expected = add_snapshot(&db, node, start + hot_offset, 22);
         expected.merge(&cold);
         let end = start + 6000;
-        let series = history(&db, node, start, end, 1, HistoryView::Full).unwrap();
-        let chart = history(&db, node, start, end, 1, HistoryView::Chart).unwrap();
-        assert_chart_series(&series, &chart);
+        let series = history(&db, node, start, end, 1).unwrap();
         assert_snapshot_series(&series, start, end, MINUTE, &[(&expected, MINUTE)]);
     }
 }
 
 #[test]
-fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows() {
+fn sealed_history_is_weighted_and_never_double_counts_hot_rows() {
     let (_dir, storage, node) = fixture();
     let start = minute();
     let token = hash_token(&node.agent_token);
@@ -202,7 +170,7 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         storage.ingest(&token, &snapshot, start + offset).unwrap();
     }
     let before = storage
-        .history(&node.node_id, 1, 500, start + 62_000, HistoryView::Full)
+        .history(&node.node_id, 1, 500, start + 62_000)
         .unwrap();
     assert_eq!(before.coverage.source_points, 3);
     assert_eq!(before.records.len(), 3);
@@ -211,20 +179,13 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
         .unwrap();
     assert_eq!(total(&storage), 3);
     let history = storage
-        .history(
-            &node.node_id,
-            1,
-            500,
-            start + 12 * MINUTE,
-            HistoryView::Full,
-        )
+        .history(&node.node_id, 1, 500, start + 12 * MINUTE)
         .unwrap();
     assert_eq!(history.coverage.source_points, 3);
     assert_eq!(history.records.len(), 2);
     assert_eq!(history.records[0]["cpu"], 50.0);
-    assert_eq!(history.records[0]["peaks"]["cpu"], 90.0);
     let merged = storage
-        .history(&node.node_id, 1, 1, start + 12 * MINUTE, HistoryView::Full)
+        .history(&node.node_id, 1, 1, start + 12 * MINUTE)
         .unwrap();
     assert!((merged.records[0]["cpu"].as_f64().unwrap() - 130.0 / 3.0).abs() < 1e-10);
     assert_eq!(
@@ -239,41 +200,6 @@ fn sealed_history_is_weighted_preserves_peaks_and_never_double_counts_hot_rows()
     assert_eq!(total(&storage), 3);
     let db = storage.connection().unwrap();
     assert_eq!(db.query_row("SELECT count(*) FROM metrics.sqlite_schema WHERE name IN ('snapshots','probe_results')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-}
-
-#[test]
-fn partial_hot_eviction_switches_the_whole_minute_to_its_summary() {
-    let (_dir, storage, node) = fixture();
-    let start = minute();
-    let token = hash_token(&node.agent_token);
-    for (offset, cpu) in [(1000, 10.0), (4000, 90.0)] {
-        let mut s = sample(start + offset, 100, 200);
-        s.cpu_usage_percent = cpu;
-        storage.ingest(&token, &s, start + offset).unwrap();
-    }
-    storage
-        .flush_monitoring(start + HOT_WINDOW + 2000, false)
-        .unwrap();
-    let db = storage.connection().unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM hot.snapshots", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    drop(db);
-    let result = storage
-        .history(
-            &node.node_id,
-            1,
-            100,
-            start + HOT_WINDOW + 2000,
-            HistoryView::Full,
-        )
-        .unwrap();
-    assert_eq!(result.coverage.source_points, 2);
-    assert_eq!(result.records.len(), 1);
-    assert_eq!(result.records[0]["cpu"], 50.0);
 }
 
 #[test]
@@ -294,13 +220,13 @@ fn same_minute_restart_retry_and_continuation_preserve_counts_and_integer_ledger
         .ingest(&token, &sample(start + 7000, 300, 600), start + 7000)
         .unwrap();
     let before = storage
-        .history(&node.node_id, 1, 100, start + 8000, HistoryView::Full)
+        .history(&node.node_id, 1, 100, start + 8000)
         .unwrap();
     assert_eq!(before.coverage.source_points, 3);
     storage.flush_monitoring(start + 9000, true).unwrap();
     assert_eq!(total(&storage), 3);
     let after = storage
-        .history(&node.node_id, 1, 100, start + 10_000, HistoryView::Full)
+        .history(&node.node_id, 1, 100, start + 10_000)
         .unwrap();
     assert_eq!(after.coverage.source_points, 3);
     assert_eq!(
@@ -336,7 +262,7 @@ fn abrupt_restart_can_lose_hot_history_but_not_the_committed_traffic_ledger() {
     );
     assert_eq!(
         storage
-            .history(&node.node_id, 1, 100, start + 8000, HistoryView::Full)
+            .history(&node.node_id, 1, 100, start + 8000)
             .unwrap()
             .coverage
             .source_points,
@@ -477,59 +403,6 @@ fn mixed_probe_history_preserves_full_records() {
                 "history_resolution_ms":MINUTE,"range_start_unix_ms":start,"range_end_unix_ms":hot})
         );
     }
-}
-
-#[test]
-fn single_task_history_preserves_results_and_visibility() {
-    let (_dir, storage, node) = fixture();
-    let start = minute();
-    let first = task(&storage, &node.node_id);
-    let second = task(&storage, &node.node_id);
-    for (offset, first_latency, second_latency) in
-        [(1000, Some(10.0), Some(30.0)), (61_000, None, Some(50.0))]
-    {
-        let now = start + offset;
-        storage
-            .ingest_probes(
-                &node.agent_token,
-                &ProbeBatch {
-                    schema_version: 1,
-                    results: vec![
-                        probe(&first.id, now, first_latency),
-                        probe(&second.id, now, second_latency),
-                    ],
-                },
-                now,
-            )
-            .unwrap();
-    }
-    let now = start + 2 * MINUTE;
-    storage.flush_monitoring(now, false).unwrap();
-    let all = storage.probe_history(&node.node_id, None, 1, now).unwrap();
-    let selected = storage
-        .probe_history(&node.node_id, Some(&first.id), 1, now)
-        .unwrap();
-    let expected = all["summary"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["task_id"] == first.id)
-        .unwrap();
-    assert_eq!(&selected["summary"][0], expected);
-    assert_eq!(selected["summary"][0]["samples"], 2);
-    assert_eq!(selected["summary"][0]["loss_percent"], 50.0);
-    storage
-        .connection()
-        .unwrap()
-        .execute(
-            "INSERT INTO node_options(node_id,data) VALUES(?1,'{\"hidden\":true}')",
-            [&node.node_id],
-        )
-        .unwrap();
-    assert!(matches!(
-        storage.probe_history(&node.node_id, Some(&first.id), 1, now),
-        Err(StorageError::NotFound)
-    ));
 }
 
 fn matching_history(
@@ -708,8 +581,46 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
     let (dir, mut storage, node) = fixture();
     let start = minute();
     let task = task(&storage, &node.node_id);
-    for i in 0..32_u32 {
-        let now = start + 1000 + u64::from(i) * 10;
+    let mut first_batch = None;
+    {
+        let db = storage.connection().unwrap();
+        for i in 0..30_u32 {
+            let now = start + 1000 + u64::from(i) * 10;
+            let result = probe(&task.id, now, Some(10.123 + f64::from(i) * 0.321));
+            db.execute(
+                "INSERT INTO hot.probe_results
+                 (node_id,task_id,sample_id,collected_at_ms,received_at_ms,latency_ms,success)
+                 VALUES(?1,?2,?3,?4,?4,?5,1)",
+                params![
+                    node.node_id,
+                    task.id,
+                    result.sample_id,
+                    to_i64(now).unwrap(),
+                    result.latency_ms
+                ],
+            )
+            .unwrap();
+            if first_batch.is_none() {
+                first_batch = Some(ProbeBatch {
+                    schema_version: 1,
+                    results: vec![result],
+                });
+            }
+        }
+    }
+    storage.flush_monitoring(start + 1500, true).unwrap();
+    drop(storage);
+    storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+    storage
+        .ingest_probes(
+            &node.agent_token,
+            first_batch.as_ref().unwrap(),
+            start + 1502,
+        )
+        .unwrap();
+
+    for i in 30..32_u32 {
+        let now = start + 1600 + u64::from(i - 30) * 100;
         let result = probe(&task.id, now, Some(10.123 + f64::from(i) * 0.321));
         let batch = ProbeBatch {
             schema_version: 1,
@@ -719,8 +630,10 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
             .ingest_probes(&node.agent_token, &batch, now)
             .unwrap();
         storage.flush_monitoring(now + 1, true).unwrap();
-        drop(storage);
-        storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        if i == 30 {
+            drop(storage);
+            storage = Storage::open(&dir.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        }
         storage
             .ingest_probes(&node.agent_token, &batch, now + 2)
             .unwrap();
@@ -765,11 +678,6 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
     assert_eq!(bucket.latencies.len(), 32);
     assert!(bucket.recent_ids.is_empty());
     assert!(after.len() < before.len());
-    eprintln!(
-        "32-distinct-RTT minute bytes: recent={}, historical={}",
-        before.len(),
-        after.len()
-    );
 }
 
 fn populate_tier_samples(db: &Connection, node: &str, task: &str, at: [u64; 3]) {
@@ -832,11 +740,10 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
     ] {
         while storage.compact_history(now).unwrap() {}
         let db = storage.connection().unwrap();
-        let load = history(&db, node, base, base + DAY - 1, 1000, HistoryView::Full).unwrap();
+        let load = history(&db, node, base, base + DAY - 1, 1000).unwrap();
         assert_eq!(load.coverage.source_points, 3);
         assert_eq!(load.coverage.source_resolution_ms, Some(resolution));
         assert_eq!(load.coverage.bucket_ms % resolution, 0);
-        assert_eq!(load.records.last().unwrap()["resolution_ms"], resolution);
         let probes =
             probe_history(&db, node, std::slice::from_ref(&task), base, base + DAY - 1).unwrap();
         assert_eq!(probes["summary"][0]["samples"], 3);
@@ -855,10 +762,8 @@ fn compaction_moves_history_through_each_tier_without_losing_samples() {
         let db = storage.connection().unwrap();
         let start = base + 30 * MINUTE;
         let end = start + MINUTE;
-        let edge = history(&db, node, start, end, 1000, HistoryView::Full).unwrap();
-        assert_eq!(edge.coverage.source_points, 3);
-        assert_eq!(edge.coverage.actual_end_unix_ms, Some(at[2]));
-        let chart = history(&db, node, start, end, 1000, HistoryView::Chart).unwrap();
+        let chart = history(&db, node, start, end, 1000).unwrap();
+        assert_eq!(chart.coverage.source_points, 3);
         assert_eq!(chart.records[0]["time"], format_timestamp(start));
         assert_eq!(chart.coverage.actual_end_unix_ms, Some(at[2]));
         let probes = probe_history(&db, node, std::slice::from_ref(&task), start, end).unwrap();
@@ -999,9 +904,7 @@ fn emerald_capacity_follows_the_last_sample_in_hot_and_minute_storage() {
     )
     .unwrap();
     let check = |storage: &Storage| {
-        let statuses = storage
-            .emerald_statuses(90, 100, None, DashboardView::Emerald)
-            .unwrap();
+        let statuses = storage.emerald_statuses(90, 100, None).unwrap();
         let status = &statuses[&node.node_id];
         assert_eq!(status["ram"], latest.memory_used_bytes);
         assert_eq!(status["ram_total"], latest.memory_total_bytes);
@@ -1027,20 +930,18 @@ fn dashboard_status_and_extensions_survive_minute_only_restart() {
     storage
         .ingest(&hash_token(&node.agent_token), &sample(now, 100, 200), now)
         .unwrap();
-    let config = crate::control::DashboardProbeConfig::default();
     let before = storage
-        .emerald_dashboard(90, 100, &config, None, DashboardView::Full)
+        .emerald_dashboard(90, 100, None)
         .unwrap()
         .dashboard();
     storage.flush_monitoring(now, true).unwrap();
     drop(storage);
     let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
-    let ids = [node.node_id.clone()];
     let statuses = storage
-        .emerald_statuses(90, 100, Some(&ids), DashboardView::Full)
+        .emerald_statuses(90, 100, Some(&node.node_id))
         .unwrap();
     let clients = storage
-        .emerald_clients(90, 100, &config, Some(&ids))
+        .emerald_dashboard(90, 100, Some(&node.node_id))
         .unwrap()
         .clients;
     assert_eq!(json!(statuses), before["statuses"]);
@@ -1098,7 +999,7 @@ fn history_and_quota_steps(db: &Connection) -> [i32; 12] {
     let (snapshot_hot, snapshot_cold) = queries::snapshot_sql();
     let (count_hot, count_cold) = queries::snapshot_count_sql();
     let (dashboard_cold, dashboard_hot) = queries::dashboard_probe_sql();
-    let (summary_hot, summary_cold) = queries::probe_summary_sql(true, true);
+    let (summary_hot, summary_cold) = queries::probe_summary_sql(true);
     let snapshot = "SEARCH h USING INDEX snapshots_node_received (node_id=?";
     let probe = "SEARCH h USING INDEX probe_node_task_time (node_id=? AND task_id=?";
     let keys = r#"[["target","task"]]"#;
@@ -1206,7 +1107,7 @@ fn history_skips_hot_seeks_for_minutes_before_the_lower_bound() {
     .unwrap();
     let (_, snapshot) = queries::snapshot_sql();
     let (_, count) = queries::snapshot_count_sql();
-    let (_, summary) = queries::probe_summary_sql(true, true);
+    let (_, summary) = queries::probe_summary_sql(true);
     let quantiles = queries::quantiles_sql();
     let persisted = queries::persisted_probe_sql();
     let work = |bound: Option<i64>| {

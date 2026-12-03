@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { useAdminAction } from '@/composables/useAdminAction'
 import { useAuthStore } from '@/stores/auth'
-import { focusAndRevealElement } from '@/utils/adminEditing'
+import { focusAndRevealElement, resolveElement } from '@/utils/adminEditing'
 import { getSharedApi } from '@/utils/api'
 import { destroyInitManager } from '@/utils/init'
 
@@ -30,14 +30,6 @@ const pendingTotp = ref<{ secret: string, otpauth_url: string, expires_in: numbe
 const confirm = ref<'password' | 'disable' | null>(null)
 const securityAction = useAdminAction()
 const { busy, error } = securityAction
-
-function resolveElement(el: Element | ComponentPublicInstance | null): HTMLElement | null {
-  if (el instanceof HTMLElement)
-    return el
-  if (el && '$el' in el && el.$el instanceof HTMLElement)
-    return el.$el
-  return null
-}
 
 function setPasswordTriggerRef(el: Element | ComponentPublicInstance | null): void {
   passwordTriggerRef.value = resolveElement(el)

@@ -78,7 +78,15 @@ function release(overrides = {}) {
 }
 
 test('documentation, deploy tooling and untested packaging notices select no code jobs', () => {
-  const scope = classifyPaths(['docs/MONITORING.md', 'README.md', 'deploy/install-systemd.sh', '.env.example', '.editorconfig']);
+  const scope = classifyPaths([
+    'docs/MONITORING.md',
+    'README.md',
+    'web/UPSTREAM.md',
+    '.github/PULL_REQUEST_TEMPLATE.md',
+    'deploy/install-systemd.sh',
+    '.env.example',
+    '.editorconfig',
+  ]);
   assert.deepEqual(jobs(scope), []);
 });
 
@@ -143,11 +151,18 @@ test('dependency and toolchain changes add security and container packaging cove
   assert.deepEqual(jobs(npmLock), ['e2e', 'rust', 'security', 'source_docker', 'web']);
   assert.deepEqual(npmLock.e2eProjects, ALL_E2E_PROJECTS);
   assert.equal(npmLock.stdlibLicenses, false);
-  const crateLicenses = classifyPaths(['deny.toml', 'RUST_THIRD_PARTY_LICENSES.html']);
-  assert.deepEqual(jobs(crateLicenses), ['rust', 'security']);
-  assert.equal(crateLicenses.stdlibLicenses, false);
-  assert.equal(classifyPaths(['RUST_STDLIB_LICENSES.html']).stdlibLicenses, true);
-  assert.equal(classifyPaths(['scripts/rust-licenses.mjs']).stdlibLicenses, true);
+  const denyAndAbout = classifyPaths(['deny.toml', 'about.toml', 'about.hbs']);
+  assert.deepEqual(jobs(denyAndAbout), ['security']);
+  assert.equal(denyAndAbout.stdlibLicenses, false);
+  const thirdPartyLicenses = classifyPaths(['RUST_THIRD_PARTY_LICENSES.html']);
+  assert.deepEqual(jobs(thirdPartyLicenses), ['rust', 'security']);
+  assert.equal(thirdPartyLicenses.stdlibLicenses, false);
+  const stdlibLicenses = classifyPaths(['RUST_STDLIB_LICENSES.html']);
+  assert.deepEqual(jobs(stdlibLicenses), ['security']);
+  assert.equal(stdlibLicenses.stdlibLicenses, true);
+  const licenseScript = classifyPaths(['scripts/rust-licenses.mjs']);
+  assert.deepEqual(jobs(licenseScript), ['security']);
+  assert.equal(licenseScript.stdlibLicenses, true);
 });
 
 test('Web-dependent release tests keep their coverage', () => {
@@ -156,14 +171,15 @@ test('Web-dependent release tests keep their coverage', () => {
 
 test('container inputs select only their own image checks', () => {
   assert.deepEqual(jobs(classifyPaths(['.dockerignore'])), ['source_docker']);
-  assert.deepEqual(jobs(classifyPaths(['scripts/build-linux-release.sh'])), ['container', 'rust']);
+  assert.deepEqual(jobs(classifyPaths(['Dockerfile'])), ['source_docker']);
+  assert.deepEqual(jobs(classifyPaths(['Dockerfile.release'])), ['container']);
+  assert.deepEqual(jobs(classifyPaths(['scripts/build-linux-service.sh', 'scripts/verify-linux-service.sh'])), ['container']);
+  assert.deepEqual(jobs(classifyPaths(['scripts/build-linux-release.sh', 'scripts/Dockerfile.native-builder'])), ['container', 'rust']);
 });
 
-test('files asserted by release-source tests select the Web job that runs them', () => {
+test('files asserted by release-source and release-please checks keep their coverage', () => {
   assert.deepEqual(jobs(classifyPaths(['scripts/publish-agent-draft.sh'])), ['web']);
-  assert.deepEqual(jobs(classifyPaths(['release-please-config.json'])), ['rust', 'web']);
-  assert.deepEqual(jobs(classifyPaths(['Dockerfile'])), ['source_docker', 'web']);
-  assert.deepEqual(jobs(classifyPaths(['Dockerfile.release'])), ['container', 'web']);
+  assert.deepEqual(jobs(classifyPaths(['release-please-config.json'])), ['rust']);
 });
 
 test('workflow, classifier and unknown paths fail closed to the complete suite', () => {

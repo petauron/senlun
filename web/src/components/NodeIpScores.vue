@@ -7,7 +7,7 @@ import NodeIpVersionSwitch from '@/components/NodeIpVersionSwitch.vue'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { useNodeIpVersion } from '@/composables/useNodeIpVersion'
-import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices } from '@/utils/ipUnlock'
@@ -16,7 +16,7 @@ import { getIpClassificationDisplay, getIpScoreGrade, nodeBadgeClass, normalizeI
 const props = withDefaults(defineProps<{ node: NodeData, showChinaBadge?: boolean }>(), {
   showChinaBadge: true,
 })
-const app = useAppStore()
+const auth = useAuthStore()
 const open = ref(false)
 const busy = ref(false)
 const submittingUnlock = ref(false)
@@ -101,7 +101,7 @@ let disposed = false
 
 function scheduleUnlockPoll() {
   clearTimeout(timer)
-  if (disposed || !app.isLoggedIn || !unlockActive.value)
+  if (disposed || !auth.loggedIn || !unlockActive.value)
     return
   if (Date.now() - unlockActive.value.created_at_unix_ms > 5 * 60_000) {
     message.value = '解锁状态刷新已暂停，请重新打开查看。'
@@ -138,7 +138,7 @@ function scheduleUnlockPoll() {
 watch([
   () => props.node.uuid,
   () => unlockActive.value?.state,
-  () => app.isLoggedIn,
+  () => auth.loggedIn,
 ], scheduleUnlockPoll, { immediate: true })
 
 watch(family, () => {
@@ -154,7 +154,7 @@ async function refresh() {
   const selectedFamily = family.value
   const uuid = props.node.uuid
   const ip = address.value
-  if (!app.isLoggedIn || !ip || busy.value)
+  if (!auth.loggedIn || !ip || busy.value)
     return
   busy.value = true
   message.value = ''
@@ -209,7 +209,7 @@ async function refresh() {
 async function detectUnlock() {
   const selectedFamily = family.value
   const uuid = props.node.uuid
-  if (!app.isLoggedIn || unlockBusy.value || !unlockReady.value)
+  if (!auth.loggedIn || unlockBusy.value || !unlockReady.value)
     return
   submittingUnlock.value = true
   message.value = ''
@@ -327,16 +327,16 @@ async function detectUnlock() {
         <dt>解锁更新</dt><dd>{{ unlockReport?.checked_at_unix_ms ? new Date(unlockReport.checked_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
         <dt>回程更新</dt><dd>{{ routeReport?.checked_at_unix_ms ? new Date(routeReport.checked_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
       </dl>
-      <p v-if="app.isLoggedIn && !address" class="text-xs text-muted-foreground">
+      <p v-if="auth.loggedIn && !address" class="text-xs text-muted-foreground">
         当前网络版本暂无可查询的地址。
       </p>
-      <p v-else-if="app.isLoggedIn && !unlockReady" class="text-xs text-muted-foreground">
+      <p v-else-if="auth.loggedIn && !unlockReady" class="text-xs text-muted-foreground">
         {{ unlockHint }}
       </p>
       <p v-if="message" role="status" class="text-xs text-muted-foreground">
         {{ message }}
       </p>
-      <div v-if="app.isLoggedIn" class="grid grid-cols-2 gap-2">
+      <div v-if="auth.loggedIn" class="grid grid-cols-2 gap-2">
         <Button variant="secondary" class="w-full rounded-lg" :disabled="busy || !address" @click="refresh">
           <Icon icon="lucide:refresh-cw" class="mr-1.5 size-4" :class="{ 'animate-spin motion-reduce:animate-none': busy }" aria-hidden="true" />
           {{ busy ? '更新中…' : '更新评分' }}

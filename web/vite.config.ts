@@ -5,11 +5,6 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 import { viteStaticCopy } from 'vite-plugin-static-copy'
 
-function shouldIgnoreRollupWarning(warning: { code?: string, id?: string }): boolean {
-  return warning.code === 'INVALID_ANNOTATION'
-    && warning.id?.includes('/node_modules/@vueuse/core/dist/index.js') === true
-}
-
 export default defineConfig({
   plugins: [
     vue(),
@@ -41,11 +36,6 @@ export default defineConfig({
     },
     chunkSizeWarningLimit: 600,
     rollupOptions: {
-      onwarn(warning, defaultHandler) {
-        if (shouldIgnoreRollupWarning(warning))
-          return
-        defaultHandler(warning)
-      },
       output: {
         manualChunks(id) {
           if (!id.includes('/node_modules/'))
@@ -56,8 +46,6 @@ export default defineConfig({
             return 'vue-vendor'
           if (id.includes('/reka-ui/'))
             return 'reka-ui'
-          if (id.includes('/@vueuse/'))
-            return 'vueuse'
           return undefined
         },
       },

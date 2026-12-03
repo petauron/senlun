@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { NodeData } from '@/stores/nodes'
 import type { CurrencyCode } from '@/utils/financeHelper'
-import { useMediaQuery, useNow } from '@vueuse/core'
 import { computed, nextTick, ref, useId } from 'vue'
 
 import { DataTooltip } from '@/components/ui/data-tooltip'
@@ -18,6 +17,7 @@ import {
 } from '@/utils/financeHelper'
 import { formatBytesPerSecondSplit, formatBytesSplit } from '@/utils/helper'
 import { summarizeNodeCapacity } from '@/utils/nodeSummary'
+import { useMediaQuery, useNow } from '@/utils/vueHelpers'
 import NodeEarthMaps from './NodeEarthMaps.vue'
 
 const props = defineProps<{ nodes: NodeData[] }>()
@@ -207,7 +207,7 @@ const financeDisclosure = computed(() =>
         </div>
         <div v-if="exchangeRateRows.length" class="curr">
           <div class="rate-tools">
-            <span>{{ dailyRates ? `每日汇率 · ${rateDate}` : '内置参考汇率' }}</span><button v-if="app.publicSettings?.theme_settings?.dailyExchangeRates === true" type="button" :disabled="loading" aria-label="刷新汇率" @click="refresh">
+            <span>{{ dailyRates ? `每日汇率 · ${rateDate}` : '内置参考汇率' }}</span><button v-if="app.publicSettings?.dailyExchangeRates === true" type="button" :disabled="loading" aria-label="刷新汇率" @click="refresh">
               {{ loading ? '刷新中…' : '刷新' }}
             </button>
           </div>
@@ -232,10 +232,10 @@ const financeDisclosure = computed(() =>
 .overview {
   margin: 4px 16px 16px;
   padding: 18px 24px;
-  background: #19222d;
-  border: 1px solid #ffffff15;
+  background: var(--card);
+  border: 1px solid var(--border);
   border-radius: 14px;
-  color: #edf1f6;
+  color: var(--card-foreground);
   font-variant-numeric: tabular-nums;
 }
 .headline {
@@ -248,7 +248,6 @@ const financeDisclosure = computed(() =>
 .secondary .stat-label {
   display: block;
   font-size: 12px;
-  color: #a8b4c2;
 }
 .headline strong {
   display: block;
@@ -258,12 +257,10 @@ const financeDisclosure = computed(() =>
 }
 .headline i {
   font-size: 0.65em;
-  color: #a8b4c2;
   font-style: normal;
 }
 .headline small {
   font-size: 13px;
-  color: #9fabba;
   font-weight: 500;
   letter-spacing: 0;
 }
@@ -271,7 +268,7 @@ const financeDisclosure = computed(() =>
   display: flex;
   gap: 32px;
   align-items: center;
-  border-top: 1px solid #ffffff16;
+  border-top: 1px solid var(--border);
   padding-top: 12px;
 }
 .secondary b {
@@ -283,12 +280,9 @@ const financeDisclosure = computed(() =>
   justify-content: space-between;
   min-height: 40px;
   width: 100%;
-  border-top: 1px solid #ffffff18;
+  border-top: 1px solid var(--border);
   font-size: 13px;
   font-weight: 550;
-}
-.disclosure span {
-  color: #9baebb;
 }
 .resources {
   margin-top: 12px;
@@ -326,8 +320,8 @@ const financeDisclosure = computed(() =>
   margin-top: 16px;
   padding: 14px;
   border-radius: 10px;
-  background: #111923;
-  color: #d3dce4;
+  background: var(--muted);
+  color: var(--foreground);
   font-size: 12px;
 }
 .finance header,
@@ -348,7 +342,6 @@ const financeDisclosure = computed(() =>
   gap: 3px;
 }
 .finance p {
-  color: #9aa7b7;
   margin-top: 8px;
 }
 .finance header button {
@@ -361,21 +354,13 @@ const financeDisclosure = computed(() =>
   flex-wrap: wrap;
 }
 .rate-tools button {
-  border: 1px solid #465264;
+  border: 1px solid var(--border);
   border-radius: 5px;
   padding: 4px 7px;
   cursor: pointer;
 }
 .rate-tools button:disabled {
   opacity: 0.6;
-}
-.finance small {
-  color: #aab7c4;
-}
-.overview {
-  color: var(--card-foreground);
-  background: var(--card);
-  border-color: var(--border);
 }
 .overview :is(.stat-label, .headline i, .headline small, .finance small, .finance p, .disclosure span) {
   color: var(--muted-foreground);
@@ -384,12 +369,5 @@ const financeDisclosure = computed(() =>
   outline: 2px solid var(--ring);
   outline-offset: 2px;
   border-radius: 4px;
-}
-.overview :is(.secondary, .disclosure, .rate-tools button) {
-  border-color: var(--border);
-}
-.overview .finance {
-  background: var(--muted);
-  color: var(--foreground);
 }
 </style>
