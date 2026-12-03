@@ -38,6 +38,19 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+fn cache_control_for(path: &str) -> &'static str {
+    if path == "index.html" {
+        "no-cache"
+    } else if path.starts_with("assets/")
+        && !path.starts_with("assets/flags/")
+        && !path.starts_with("assets/logo/")
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
 pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Response {
     let requested_path = uri.path().trim_start_matches('/');
     let asset_path = if requested_path.is_empty() {
@@ -62,16 +75,7 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
         },
     };
     let mime = content_type(served_path);
-    let cache_control = if served_path == "index.html" {
-        "no-cache"
-    } else if served_path == "senlun-avatar.png"
-        || served_path.starts_with("assets/flags/")
-        || served_path.starts_with("assets/logo/")
-    {
-        "public, max-age=3600"
-    } else {
-        "public, max-age=31536000, immutable"
-    };
+    let cache_control = cache_control_for(served_path);
 
     let rates_origin = if served_path == "index.html" {
         match state.database(crate::storage::Storage::settings).await {
@@ -96,4 +100,31 @@ pub(crate) async fn static_asset(State(state): State<AppState>, uri: Uri) -> Res
         )
         .body(Body::from(asset.data.into_owned()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_control_for;
+
+    #[test]
+    fn immutable_caching_applies_only_to_hashed_bundle_assets() {
+        assert_eq!(cache_control_for("index.html"), "no-cache");
+        assert_eq!(
+            cache_control_for("assets/app-abc123.js"),
+            "public, max-age=31536000, immutable"
+        );
+        for unhashed in [
+            "senlun-avatar.png",
+            "assets/flags/sg.svg",
+            "assets/logo/linux.svg",
+            "maps/world.json",
+            "THIRD_PARTY_LICENSES.md",
+        ] {
+            assert_eq!(
+                cache_control_for(unhashed),
+                "public, max-age=3600",
+                "{unhashed}"
+            );
+        }
+    }
 }
