@@ -4,6 +4,13 @@ All notable changes to Pulse will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first stable release.
 
+## [0.13.0](https://github.com/petauron/senlun/compare/v0.12.0...v0.13.0) (2026-12-04)
+
+
+### Features
+
+* **web:** add collapsible expiring nodes summary in home overview ([#436](https://github.com/petauron/senlun/issues/436)) ([f83ec03](https://github.com/petauron/senlun/commit/f83ec03f513a92a862506f30408cb9cd5b35fedc))
+
 ## [0.12.0](https://github.com/petauron/senlun/compare/v0.11.0...v0.12.0) (2026-12-03)
 
 
