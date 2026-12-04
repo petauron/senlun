@@ -128,12 +128,34 @@ export function getBillingCycleText(billingCycle: number): string {
   return texts[type]
 }
 
+const DAY_MS = 86_400_000
+
+/**
+ * 判断两个日期是否处于同一本地日历日
+ */
+export function isSameLocalCalendarDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth()
+    && a.getDate() === b.getDate()
+}
+
+/**
+ * 判断过期时间戳是否已到达或超过当前时间
+ * @param expiredMs 过期时间戳（毫秒）
+ * @param nowMs 当前时间戳（毫秒）
+ * @returns 是否已过期
+ */
+export function isExpiredTimestamp(expiredMs: number, nowMs = Date.now()): boolean {
+  return expiredMs <= nowMs
+}
+
 /**
  * 计算距离过期的天数
  * @param expiredAt 过期时间（字符串或时间戳）
+ * @param nowMs 当前时间戳（毫秒）
  * @returns 距离过期的天数，负数表示已过期
  */
-export function getDaysUntilExpired(expiredAt: string | number | undefined): number {
+export function getDaysUntilExpired(expiredAt: string | number | undefined, nowMs = Date.now()): number {
   if (!expiredAt)
     return 0
 
@@ -141,19 +163,32 @@ export function getDaysUntilExpired(expiredAt: string | number | undefined): num
   if (!expiredDate)
     return 0
 
-  return Math.round((expiredDate.getTime() - Date.now()) / 86_400_000)
+  const diffMs = expiredDate.getTime() - nowMs
+  const nowDate = new Date(nowMs)
+
+  if (diffMs <= 0) {
+    if (isSameLocalCalendarDay(nowDate, expiredDate))
+      return 0
+    return -Math.max(1, Math.floor(Math.abs(diffMs) / DAY_MS))
+  }
+
+  if (isSameLocalCalendarDay(nowDate, expiredDate))
+    return 0
+  return Math.max(1, Math.ceil(diffMs / DAY_MS))
 }
 
 /**
  * 获取过期状态
  * @param expiredAt 过期时间
+ * @param nowMs 当前时间戳（毫秒）
  * @returns 过期状态
  */
-export function getExpireStatus(expiredAt: string | number | undefined): ExpireStatus {
-  const days = getDaysUntilExpired(expiredAt)
-
-  if (days <= 0)
+export function getExpireStatus(expiredAt: string | number | undefined, nowMs = Date.now()): ExpireStatus {
+  const expiredDate = toValidDate(expiredAt)
+  if (!expiredDate || isExpiredTimestamp(expiredDate.getTime(), nowMs))
     return 'expired'
+
+  const days = getDaysUntilExpired(expiredAt, nowMs)
   if (days < EXPIRE_THRESHOLDS.critical)
     return 'critical'
   if (days < EXPIRE_THRESHOLDS.warning)
@@ -166,10 +201,11 @@ export function getExpireStatus(expiredAt: string | number | undefined): ExpireS
 /**
  * 获取过期时间的文本颜色类
  * @param expiredAt 过期时间
+ * @param nowMs 当前时间戳（毫秒）
  * @returns Tailwind 文本颜色类
  */
-export function getExpireTextClass(expiredAt: string | number | undefined): string {
-  const status = getExpireStatus(expiredAt)
+export function getExpireTextClass(expiredAt: string | number | undefined, nowMs = Date.now()): string {
+  const status = getExpireStatus(expiredAt, nowMs)
 
   if (status === 'expired' || status === 'critical')
     return 'text-destructive'
@@ -183,16 +219,19 @@ export function getExpireTextClass(expiredAt: string | number | undefined): stri
 /**
  * 获取过期时间的显示文本
  * @param expiredAt 过期时间
+ * @param nowMs 当前时间戳（毫秒）
  * @returns 显示文本
  */
-export function getExpireText(expiredAt: string | number | undefined): string {
-  const days = getDaysUntilExpired(expiredAt)
-  const status = getExpireStatus(expiredAt)
+export function getExpireText(expiredAt: string | number | undefined, nowMs = Date.now()): string {
+  const days = getDaysUntilExpired(expiredAt, nowMs)
+  const status = getExpireStatus(expiredAt, nowMs)
 
   if (status === 'expired')
     return '已过期'
   if (status === 'long_term')
     return '长期'
+  if (days <= 0)
+    return '今日到期'
   return `${days} 天`
 }
 

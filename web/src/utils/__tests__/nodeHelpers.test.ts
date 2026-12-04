@@ -3,7 +3,7 @@ import type { NodeData } from '@/stores/nodes'
 import { describe, expect, it } from 'vitest'
 import { getPriceTags, selectHomeProbes } from '../nodeHelpers'
 import { summarizeNodeCapacity } from '../nodeSummary'
-import { parseTags } from '../tagHelper'
+import { getExpireStatus, getExpireText, parseTags } from '../tagHelper'
 
 function probe(id: string, name = id): NodeProbe {
   return {
@@ -57,6 +57,81 @@ describe('node helpers', () => {
     ])
     expect(getPriceTags({ ...freeNode, price: 10 })).toEqual([
       { text: '¥10/月' },
+    ])
+  })
+
+  it('treats same-day expiry as critical today and cross-midnight next-day expiry as 1 day', () => {
+    const nowMs = new Date(2026, 5, 1, 12, 0, 0).getTime()
+    const inTwoHours = new Date(nowMs + 2 * 3_600_000).toISOString()
+    const alreadyExpired = new Date(nowMs - 1000).toISOString()
+    const base = {
+      price: 10,
+      billing_cycle: 30,
+      currency: 'CNY',
+      expired_at: inTwoHours,
+    } as NodeData
+
+    expect(getExpireStatus(inTwoHours, nowMs)).toBe('critical')
+    expect(getExpireText(inTwoHours, nowMs)).toBe('今日到期')
+    expect(getPriceTags(base, 'card', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '今日到期', highlight: true },
+    ])
+
+    const earlyMorning = new Date(2026, 5, 1, 0, 15, 0).getTime()
+    const sameDayLate = '2026-06-01T23:30:00'
+    expect(getExpireStatus(sameDayLate, earlyMorning)).toBe('critical')
+    expect(getExpireText(sameDayLate, earlyMorning)).toBe('今日到期')
+    expect(getPriceTags({ ...base, expired_at: sameDayLate }, 'card', earlyMorning)).toEqual([
+      { text: '¥10/月' },
+      { text: '今日到期', highlight: true },
+    ])
+
+    const lateNight = new Date(2026, 5, 1, 23, 30, 0).getTime()
+    const nextDayEarly = '2026-06-02T00:30:00'
+    expect(getExpireStatus(nextDayEarly, lateNight)).toBe('critical')
+    expect(getExpireText(nextDayEarly, lateNight)).toBe('1 天')
+    expect(getPriceTags({ ...base, expired_at: nextDayEarly }, 'card', lateNight)).toEqual([
+      { text: '¥10/月' },
+      {
+        text: '余 1 天',
+        prefix: '余 ',
+        value: '1',
+        suffix: ' 天',
+      },
+    ])
+
+    expect(getExpireStatus(alreadyExpired, nowMs)).toBe('expired')
+    expect(getExpireText(alreadyExpired, nowMs)).toBe('已过期')
+    expect(getPriceTags({ ...base, expired_at: alreadyExpired }, 'card', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '已过期', highlight: true },
+    ])
+  })
+
+  it('formats list view expiry tags consistently for same-day expired, overdue, today, and future nodes', () => {
+    const nowMs = new Date(2026, 5, 1, 12, 0, 0).getTime()
+    const base = {
+      price: 10,
+      billing_cycle: 30,
+      currency: 'CNY',
+    } as NodeData
+
+    expect(getPriceTags({ ...base, expired_at: '2026-06-01T10:00:00' }, 'list', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '已过期', highlight: true },
+    ])
+    expect(getPriceTags({ ...base, expired_at: '2026-05-29T12:00:00' }, 'list', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '-3天', highlight: true },
+    ])
+    expect(getPriceTags({ ...base, expired_at: '2026-06-01T18:00:00' }, 'list', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '今日到期', highlight: true },
+    ])
+    expect(getPriceTags({ ...base, expired_at: '2026-06-03T12:00:00' }, 'list', nowMs)).toEqual([
+      { text: '¥10/月' },
+      { text: '+2天', highlight: true },
     ])
   })
 

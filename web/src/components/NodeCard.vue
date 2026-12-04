@@ -25,7 +25,7 @@ import { formatNodeExpiryDate, getDiskPercentage, getMemPercentage, getPriceTags
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
-const props = defineProps<{ node: NodeData }>()
+const props = defineProps<{ node: NodeData, nowMs?: number }>()
 
 const INTERACTIVE_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"]'
 const router = useRouter()
@@ -44,7 +44,8 @@ function handleCardClick(event: MouseEvent) {
 }
 
 const offlineTime = computed(() => formatDateTime(props.node.time))
-const priceTags = computed(() => getPriceTags(props.node))
+const priceTags = computed(() => getPriceTags(props.node, 'card', props.nowMs))
+const remainingTimeTagClass = computed(() => getRemainingTimeTagClass(props.node, props.nowMs))
 const expiredDate = computed(() => formatNodeExpiryDate(props.node))
 
 const cpuStatus = computed(() => getStatus(props.node.cpu ?? 0))
@@ -256,8 +257,8 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
                 <span class="flex flex-row gap-1 truncate">
                   <template v-for="(tag, index) in priceTags" :key="index">
                     <span v-if="index > 0">·</span>
-                    <span v-if="tag.value !== undefined"><span>{{ tag.prefix }}</span><span :class="getRemainingTimeTagClass(props.node)">{{ tag.value }}</span><span>{{ tag.suffix }}</span></span>
-                    <span v-else :class="tag.highlight ? getRemainingTimeTagClass(props.node) : ''">{{ tag.text }}</span>
+                    <span v-if="tag.value !== undefined"><span>{{ tag.prefix }}</span><span :class="remainingTimeTagClass">{{ tag.value }}</span><span>{{ tag.suffix }}</span></span>
+                    <span v-else :class="tag.highlight ? remainingTimeTagClass : ''">{{ tag.text }}</span>
                   </template>
                 </span>
               </DataTooltip>

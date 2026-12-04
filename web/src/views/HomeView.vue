@@ -10,13 +10,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAppStore } from '@/stores/app'
 import { useNodesStore } from '@/stores/nodes'
 import { isNodeInGroup, parseNodeGroups } from '@/utils/groupHelper'
+import { hasExpiringNodes } from '@/utils/nodeExpiry'
 import { compareNodeAvailability } from '@/utils/nodeHelpers'
 import { isRegionMatch } from '@/utils/regionHelper'
-import { useDebounceFn } from '@/utils/vueHelpers'
+import { useDebounceFn, useNow } from '@/utils/vueHelpers'
 
 defineOptions({ name: 'HomeView' })
 
 const NodeCard = defineAsyncComponent(() => import('@/components/NodeCard.vue'))
+const NodeExpiringSummary = defineAsyncComponent(() => import('@/components/NodeExpiringSummary.vue'))
 const NodeGeneralCards = defineAsyncComponent(() => import('@/components/NodeGeneralCards.vue'))
 const NodeList = defineAsyncComponent(() => import('@/components/NodeList.vue'))
 
@@ -25,6 +27,13 @@ const nodeItemStaggerLimit = 12
 
 const appStore = useAppStore()
 const nodesStore = useNodesStore()
+const now = useNow({ interval: 60000 })
+const nowMs = computed(() => now.value.getTime())
+
+const hasStandaloneExpiringSummary = computed(() =>
+  appStore.earthViewMode === 'hide'
+  && hasExpiringNodes(nodesStore.homeNodes, { nowMs: nowMs.value }),
+)
 
 onActivated(() => {
   if (appStore.homeScrollPosition > 0) {
@@ -126,9 +135,17 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
     <NodeGeneralCards
       v-else-if="appStore.earthViewMode !== 'hide'"
       :nodes="groupNodeList"
+      :all-nodes="nodesStore.homeNodes"
+      :now-ms="nowMs"
+    />
+    <NodeExpiringSummary
+      v-else
+      :nodes="nodesStore.homeNodes"
+      :now-ms="nowMs"
+      standalone
     />
 
-    <div v-if="nodesStore.dashboardReady" class="node-info p-4 pt-0 flex flex-col gap-4 relative z-1 md:pointer-events-none" :class="appStore.earthViewMode === 'hide' && 'pt-4'">
+    <div v-if="nodesStore.dashboardReady" class="node-info p-4 pt-0 flex flex-col gap-4 relative z-1 md:pointer-events-none" :class="appStore.earthViewMode === 'hide' && !hasStandaloneExpiringSummary && 'pt-4'">
       <div class="nodes">
         <Tabs v-model="appStore.nodeSelectedGroup" class="w-full flex-col gap-4">
           <div class="flex gap-2 items-start flex-nowrap">
@@ -190,13 +207,14 @@ function getNodeItemTransitionStyle(index: number): Record<string, string> {
                 class="min-w-0"
                 :style="getNodeItemTransitionStyle(index)"
               >
-                <NodeCard :node="node" />
+                <NodeCard :node="node" :now-ms="nowMs" />
               </div>
             </TransitionGroup>
             <NodeList
               v-else-if="nodeList.length !== 0 && appStore.nodeViewMode === 'list'"
               :nodes="nodeList"
               :transition-key="appStore.nodeSelectedGroup"
+              :now-ms="nowMs"
             />
             <div v-else class="text-muted-foreground text-center py-8">
               <Empty description="暂无节点" />
