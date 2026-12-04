@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { NodeData } from '@/stores/nodes'
 import type { ExpiringWindowDays } from '@/utils/nodeExpiry'
-import { computed, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   collectExpiringNodes,
@@ -28,6 +28,7 @@ const summaryId = useId()
 const triggerId = `${summaryId}-trigger`
 const panelId = `${summaryId}-panel`
 const triggerButton = ref<HTMLButtonElement | null>(null)
+const tableRef = ref<HTMLElement | null>(null)
 
 watch([windowDays, manualOnly], () => {
   showAll.value = false
@@ -87,6 +88,16 @@ function handleEscape(): void {
   if (!open.value)
     return
   closeDrawer()
+}
+
+async function toggleShowAll(): Promise<void> {
+  const expanding = !showAll.value
+  showAll.value = expanding
+  if (!expanding)
+    return
+  await nextTick()
+  const rows = tableRef.value?.querySelectorAll<HTMLAnchorElement>('a.expiring-row')
+  rows?.[DEFAULT_VISIBLE_EXPIRING_COUNT]?.focus()
 }
 </script>
 
@@ -166,7 +177,7 @@ function handleEscape(): void {
         当前筛选下无到期节点
       </p>
 
-      <div v-else class="expiring-table">
+      <div v-else ref="tableRef" class="expiring-table">
         <div class="expiring-columns expiring-headings">
           <span>节点</span>
           <span>分组</span>
@@ -211,7 +222,8 @@ function handleEscape(): void {
         <button
           type="button"
           class="toggle-more"
-          @click="showAll = !showAll"
+          :aria-expanded="showAll"
+          @click="toggleShowAll"
         >
           {{ showAll ? '收起多余项' : `展开其余 ${hiddenCount} 个 ›` }}
         </button>
@@ -411,7 +423,7 @@ function handleEscape(): void {
 }
 .expiring-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, 0.9fr) minmax(0, 0.95fr) auto 14px;
+  grid-template-columns: minmax(140px, 1.8fr) minmax(60px, 0.9fr) minmax(72px, auto) minmax(112px, auto) auto 14px;
   align-items: center;
   gap: 8px;
 }
@@ -488,6 +500,9 @@ function handleEscape(): void {
 }
 .cell-price,
 .cell-date {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: right;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -521,28 +536,7 @@ function handleEscape(): void {
   outline-offset: 2px;
   border-radius: 6px;
 }
-@media (max-width: 640px) {
-  .expiring-summary:not(.is-standalone) {
-    margin-bottom: 10px;
-    padding-bottom: 10px;
-  }
-  .expiring-summary.is-standalone {
-    padding: 12px 14px;
-  }
-  .strip-main {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
-  .strip-summary {
-    flex-basis: 100%;
-    padding-left: 16px;
-  }
-  .expiring-drawer {
-    padding: 10px;
-  }
-  .drawer-controls {
-    margin-left: 0;
-  }
+@media (max-width: 768px) {
   .expiring-headings,
   .cell-group,
   .cell-arrow {
@@ -572,6 +566,29 @@ function handleEscape(): void {
     grid-row: 2;
     text-align: right;
     font-size: 11px;
+  }
+}
+@media (max-width: 640px) {
+  .expiring-summary:not(.is-standalone) {
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+  }
+  .expiring-summary.is-standalone {
+    padding: 12px 14px;
+  }
+  .strip-main {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .strip-summary {
+    flex-basis: 100%;
+    padding-left: 16px;
+  }
+  .expiring-drawer {
+    padding: 10px;
+  }
+  .drawer-controls {
+    margin-left: 0;
   }
 }
 </style>

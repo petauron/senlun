@@ -797,7 +797,7 @@ test('an uncached detail shows progress, offers retry on failure and confirms a 
   expect(attempts).toBe(2)
 })
 
-test('home expiring summary collapses by default, filters windows, handles Escape focus, and stays accessible', async ({ page }) => {
+test('home expiring summary collapses by default, filters windows, handles Escape focus, and stays accessible', async ({ page }, testInfo) => {
   const dayMs = 86_400_000
   const now = Date.now()
   const nowIso = new Date(now).toISOString()
@@ -856,33 +856,65 @@ test('home expiring summary collapses by default, filters windows, handles Escap
     }
   }
 
-  const manualId = '00000000-0000-4000-8000-000000000435'
-  const autoId = '00000000-0000-4000-8000-000000000436'
-  const oldExpiredId = '00000000-0000-4000-8000-000000000437'
+  const manual3dId = '00000000-0000-4000-8000-000000000435'
+  const manual5dId = '00000000-0000-4000-8000-000000000436'
+  const auto10dId = '00000000-0000-4000-8000-000000000437'
+  const manual12dId = '00000000-0000-4000-8000-000000000438'
+  const manual20dId = '00000000-0000-4000-8000-000000000439'
+  const oldExpiredId = '00000000-0000-4000-8000-000000000440'
 
   const clients: Record<string, WireClient> = {
-    [manualId]: makeSyntheticClient({
-      uuid: manualId,
+    [manual3dId]: makeSyntheticClient({
+      uuid: manual3dId,
       name: 'expiring-manual-3d',
       region: 'SG',
       weight: 1,
+      price: 12,
       auto_renewal: false,
       expired_at: new Date(now + 3 * dayMs).toISOString(),
+      expiry_estimated: true,
     }),
-    [autoId]: makeSyntheticClient({
-      uuid: autoId,
+    [manual5dId]: makeSyntheticClient({
+      uuid: manual5dId,
+      name: 'expiring-manual-5d',
+      region: 'HK',
+      weight: 2,
+      price: 15,
+      auto_renewal: false,
+      expired_at: new Date(now + 5 * dayMs).toISOString(),
+    }),
+    [auto10dId]: makeSyntheticClient({
+      uuid: auto10dId,
       name: 'expiring-auto-10d',
       region: 'JP',
-      weight: 2,
+      weight: 3,
       price: 18,
       auto_renewal: true,
       expired_at: new Date(now + 10 * dayMs).toISOString(),
+    }),
+    [manual12dId]: makeSyntheticClient({
+      uuid: manual12dId,
+      name: 'expiring-manual-12d',
+      region: 'US',
+      weight: 4,
+      price: 22,
+      auto_renewal: false,
+      expired_at: new Date(now + 12 * dayMs).toISOString(),
+    }),
+    [manual20dId]: makeSyntheticClient({
+      uuid: manual20dId,
+      name: 'expiring-manual-20d',
+      region: 'NL',
+      weight: 5,
+      price: 25,
+      auto_renewal: false,
+      expired_at: new Date(now + 20 * dayMs).toISOString(),
     }),
     [oldExpiredId]: makeSyntheticClient({
       uuid: oldExpiredId,
       name: 'expired-old-45d',
       region: 'DE',
-      weight: 3,
+      weight: 6,
       price: 9,
       auto_renewal: false,
       expired_at: new Date(now - 45 * dayMs).toISOString(),
@@ -890,8 +922,11 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   }
 
   const statuses: Record<string, NodeStatus> = {
-    [manualId]: makeOnlineStatus(),
-    [autoId]: makeOnlineStatus(),
+    [manual3dId]: makeOnlineStatus(),
+    [manual5dId]: makeOnlineStatus(),
+    [auto10dId]: makeOnlineStatus(),
+    [manual12dId]: makeOnlineStatus(),
+    [manual20dId]: makeOnlineStatus(),
     [oldExpiredId]: makeOnlineStatus(),
   }
 
@@ -929,7 +964,7 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   const trigger = page.getByRole('button', { name: /即将到期 · \d+ 个节点/ })
   await expect(trigger).toBeVisible({ timeout: 20_000 })
   await expect(trigger).toHaveAttribute('aria-expanded', 'false')
-  await expect(trigger).toContainText('即将到期 · 2 个节点')
+  await expect(trigger).toContainText('即将到期 · 5 个节点')
   await expect(trigger).toContainText('expiring-manual-3d')
 
   const drawer = page.getByRole('region', { name: '即将到期节点列表' })
@@ -939,9 +974,17 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await trigger.press('Enter')
   await expect(trigger).toHaveAttribute('aria-expanded', 'true')
   await expect(drawer).toBeVisible()
+  await expect(drawer.getByRole('link')).toHaveCount(4)
   await expect(drawer.getByRole('link', { name: /expiring-manual-3d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-manual-5d/ })).toBeVisible()
   await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-manual-12d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-manual-20d/ })).toHaveCount(0)
   await expect(drawer.getByRole('link', { name: /expired-old-45d/ })).toHaveCount(0)
+
+  const expandMore = drawer.getByRole('button', { name: '展开其余 1 个 ›', exact: true })
+  await expect(expandMore).toBeVisible()
+  await expect(expandMore).toHaveAttribute('aria-expanded', 'false')
 
   await page.keyboard.press('Escape')
   await expect(trigger).toHaveAttribute('aria-expanded', 'false')
@@ -951,6 +994,99 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await trigger.click()
   await expect(drawer).toBeVisible()
 
+  async function assertEstimatedDateAndPriceFit(): Promise<void> {
+    const firstRow = drawer.getByRole('link', { name: /expiring-manual-3d/ })
+    const dateCell = firstRow.locator('.cell-date')
+    const priceCell = firstRow.locator('.cell-price')
+    await expect(dateCell).toContainText('（推算）')
+    await expect(priceCell).toBeVisible()
+
+    const metrics = await firstRow.evaluate((row) => {
+      const dateEl = row.querySelector<HTMLElement>('.cell-date')
+      const priceEl = row.querySelector<HTMLElement>('.cell-price')
+      if (!dateEl || !priceEl)
+        return null
+      const dateRect = dateEl.getBoundingClientRect()
+      const priceRect = priceEl.getBoundingClientRect()
+      return {
+        date: {
+          left: dateRect.left,
+          right: dateRect.right,
+          top: dateRect.top,
+          bottom: dateRect.bottom,
+          scrollWidth: dateEl.scrollWidth,
+          clientWidth: dateEl.clientWidth,
+        },
+        price: {
+          left: priceRect.left,
+          right: priceRect.right,
+          top: priceRect.top,
+          bottom: priceRect.bottom,
+          scrollWidth: priceEl.scrollWidth,
+          clientWidth: priceEl.clientWidth,
+        },
+      }
+    })
+
+    expect(metrics).not.toBeNull()
+    if (metrics) {
+      expect(metrics.date.clientWidth).toBeGreaterThan(0)
+      expect(metrics.price.clientWidth).toBeGreaterThan(0)
+      const overlapsX = metrics.date.left < metrics.price.right && metrics.price.left < metrics.date.right
+      const overlapsY = metrics.date.top < metrics.price.bottom && metrics.price.top < metrics.date.bottom
+      expect(overlapsX && overlapsY).toBe(false)
+      expect(metrics.date.scrollWidth).toBeLessThanOrEqual(metrics.date.clientWidth + 1)
+      expect(metrics.price.scrollWidth).toBeLessThanOrEqual(metrics.price.clientWidth + 1)
+    }
+  }
+
+  await expandMore.focus()
+  await expandMore.press('Enter')
+  const fifthRow = drawer.getByRole('link', { name: /expiring-manual-20d/ })
+  await expect(fifthRow).toBeVisible()
+  await expect(fifthRow).toBeFocused()
+  await expect(drawer.getByRole('link')).toHaveCount(5)
+
+  const collapseMore = drawer.getByRole('button', { name: '收起多余项', exact: true })
+  await expect(collapseMore).toBeVisible()
+  await expect(collapseMore).toHaveAttribute('aria-expanded', 'true')
+
+  const accessibility = await new AxeBuilder({ page }).disableRules(['color-contrast']).analyze()
+  expect(accessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])
+
+  await collapseMore.focus()
+  await collapseMore.press('Enter')
+  await expect(drawer.getByRole('link')).toHaveCount(4)
+  await expect(fifthRow).toHaveCount(0)
+  await expect(expandMore).toBeVisible()
+  await expect(expandMore).toHaveAttribute('aria-expanded', 'false')
+  await expect(expandMore).toBeFocused()
+
+  if (testInfo.project.name === 'desktop-chromium') {
+    const originalViewport = page.viewportSize()
+    try {
+      for (const viewport of [
+        { width: 641, height: 900 },
+        { width: 769, height: 900 },
+      ]) {
+        await page.setViewportSize(viewport)
+        await assertEstimatedDateAndPriceFit()
+      }
+    }
+    finally {
+      if (originalViewport)
+        await page.setViewportSize(originalViewport)
+    }
+  }
+  else {
+    await assertEstimatedDateAndPriceFit()
+  }
+
+  await expandMore.click()
+  await expect(drawer.getByRole('link')).toHaveCount(5)
+  await expect(fifthRow).toBeVisible()
+  await expect(collapseMore).toHaveAttribute('aria-expanded', 'true')
+
   const windowGroup = drawer.getByRole('group', { name: '到期时间窗口' })
   const window7 = windowGroup.getByRole('button', { name: '7天', exact: true })
   const window30 = windowGroup.getByRole('button', { name: '30天', exact: true })
@@ -958,21 +1094,26 @@ test('home expiring summary collapses by default, filters windows, handles Escap
 
   await window7.click()
   await expect(window7).toHaveAttribute('aria-pressed', 'true')
-  await expect(trigger).toContainText('即将到期 · 1 个节点')
+  await expect(trigger).toContainText('即将到期 · 2 个节点')
+  await expect(drawer.getByRole('link')).toHaveCount(2)
   await expect(drawer.getByRole('link', { name: /expiring-manual-3d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-manual-5d/ })).toBeVisible()
   await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toHaveCount(0)
 
   await window30.click()
   await expect(window30).toHaveAttribute('aria-pressed', 'true')
-  await expect(trigger).toContainText('即将到期 · 2 个节点')
+  await expect(trigger).toContainText('即将到期 · 5 个节点')
+  await expect(drawer.getByRole('link')).toHaveCount(4)
+  await expect(fifthRow).toHaveCount(0)
+  await expect(expandMore).toBeVisible()
+  await expect(expandMore).toHaveAttribute('aria-expanded', 'false')
 
   await manualOnly.click()
   await expect(manualOnly).toHaveAttribute('aria-pressed', 'true')
-  await expect(trigger).toContainText('即将到期 · 1 个节点')
+  await expect(trigger).toContainText('即将到期 · 4 个节点')
+  await expect(drawer.getByRole('link')).toHaveCount(4)
   await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toHaveCount(0)
-
-  const accessibility = await new AxeBuilder({ page }).disableRules(['color-contrast']).analyze()
-  expect(accessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])
+  await expect(fifthRow).toBeVisible()
 
   await manualOnly.focus()
   await page.keyboard.press('Escape')
