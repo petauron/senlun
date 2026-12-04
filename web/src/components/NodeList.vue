@@ -44,6 +44,7 @@ interface ColumnConfig {
 const props = defineProps<{
   nodes: NodeData[]
   transitionKey?: string
+  nowMs?: number
 }>()
 
 const INTERACTIVE_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"]'
@@ -316,15 +317,15 @@ function getRowTransitionStyle(index: number): Record<string, string> {
                   </span>
                 </DataTooltip>
                 <DataTooltip
-                  v-if="getPriceTags(node, 'list').length" placement="left"
+                  v-if="getPriceTags(node, 'list', props.nowMs).length" placement="left"
                   :content="formatNodeExpiryDate(node)"
                   content-class="whitespace-nowrap"
                   class="relative z-10 min-w-0"
                 >
                   <div class="truncate">
-                    <template v-for="(tag, tagIndex) in getPriceTags(node, 'list')" :key="tagIndex">
+                    <template v-for="(tag, tagIndex) in getPriceTags(node, 'list', props.nowMs)" :key="tagIndex">
                       <span class="mx-1">·</span>
-                      <span :class="tag.highlight ? getRemainingTimeTagClass(node) : ''">{{ tag.text }}</span>
+                      <span :class="tag.highlight ? getRemainingTimeTagClass(node, props.nowMs) : ''">{{ tag.text }}</span>
                     </template>
                   </div>
                 </DataTooltip>

@@ -73,27 +73,30 @@ export function formatNodeExpiryDate(node: NodeData): string {
     : date
 }
 
-export function getPriceTags(node: NodeData, view: 'card' | 'list' = 'card'): PriceTagItem[] {
+export function getPriceTags(node: NodeData, view: 'card' | 'list' = 'card', nowMs = Date.now()): PriceTagItem[] {
   const tags: PriceTagItem[] = []
   const priceText = formatPriceWithCycle(node.price, node.billing_cycle, node.currency)
   tags.push({ text: priceText })
   if (!node.expired_at || !Number.isFinite(Date.parse(node.expired_at)))
     return tags
-  const days = getDaysUntilExpired(node.expired_at)
-  const status = getExpireStatus(node.expired_at)
-  if (view === 'list' && status !== 'long_term') {
+  const days = getDaysUntilExpired(node.expired_at, nowMs)
+  const status = getExpireStatus(node.expired_at, nowMs)
+  if (status === 'expired') {
     tags.push({
-      text: `${days >= 0
-        ? '+'
-        : ''}${days}天`,
+      text: view === 'list' && days < 0
+        ? `${days}天`
+        : '已过期',
       highlight: true,
     })
   }
-  else if (status === 'expired') {
-    tags.push({ text: '已过期', highlight: true })
-  }
   else if (status === 'long_term') {
     tags.push({ text: '长期' })
+  }
+  else if (days <= 0) {
+    tags.push({ text: '今日到期', highlight: true })
+  }
+  else if (view === 'list') {
+    tags.push({ text: `+${days}天`, highlight: true })
   }
   else {
     tags.push({
@@ -106,10 +109,10 @@ export function getPriceTags(node: NodeData, view: 'card' | 'list' = 'card'): Pr
   return tags
 }
 
-export function getRemainingTimeTagClass(node: NodeData): string {
+export function getRemainingTimeTagClass(node: NodeData, nowMs = Date.now()): string {
   if (!node.expired_at || !Number.isFinite(Date.parse(node.expired_at)))
     return ''
-  return getExpireTextClass(node.expired_at)
+  return getExpireTextClass(node.expired_at, nowMs)
 }
 
 export function formatOfflineTime(node: NodeData): string {

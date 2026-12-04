@@ -88,7 +88,7 @@ export function buildInstanceBillingCards(
       ? cardPrice * remainingDays / node.billing_cycle
       : 0
   const expiryText = hasExpiry
-    ? getExpireText(node.expired_at)
+    ? getExpireText(node.expired_at, nowMs)
     : '-'
   const expiryParts = EXPIRES_IN_DAYS.exec(expiryText)
 
@@ -117,7 +117,7 @@ export function buildInstanceBillingCards(
       unit: expiryParts ? '天' : undefined,
       icon: 'tabler:calendar-dollar',
       valueClass: hasExpiry
-        ? getExpireTextClass(node.expired_at)
+        ? getExpireTextClass(node.expired_at, nowMs)
         : undefined,
     },
     {

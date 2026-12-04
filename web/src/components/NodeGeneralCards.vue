@@ -19,8 +19,9 @@ import { formatBytesPerSecondSplit, formatBytesSplit } from '@/utils/helper'
 import { summarizeNodeCapacity } from '@/utils/nodeSummary'
 import { useMediaQuery, useNow } from '@/utils/vueHelpers'
 import NodeEarthMaps from './NodeEarthMaps.vue'
+import NodeExpiringSummary from './NodeExpiringSummary.vue'
 
-const props = defineProps<{ nodes: NodeData[] }>()
+const props = defineProps<{ nodes: NodeData[], allNodes?: NodeData[], nowMs?: number }>()
 const app = useAppStore()
 const showRegions = computed(() => app.earthViewMode !== 'cards')
 const desktop = useMediaQuery('(min-width: 641px)')
@@ -76,8 +77,9 @@ function selectFinanceCurrency(currency: CurrencyCode): void {
   setStoredFinanceCurrency(currency)
 }
 
-const now = useNow({ interval: 60000 })
-const finance = computed(() => summarizeNodeValue(props.nodes, now.value.getTime(), rates.value))
+const fallbackNow = useNow({ interval: 60000 })
+const effectiveNowMs = computed(() => props.nowMs ?? fallbackNow.value.getTime())
+const finance = computed(() => summarizeNodeValue(props.nodes, effectiveNowMs.value, rates.value))
 function formatValue(value: number) {
   return (value * (rates.value[financeCurrency.value] ?? 1)).toLocaleString('zh-CN', {
     minimumFractionDigits: 0,
@@ -133,6 +135,7 @@ const financeDisclosure = computed(() =>
 
 <template>
   <section class="overview">
+    <NodeExpiringSummary :nodes="props.allNodes ?? props.nodes" :now-ms="effectiveNowMs" />
     <div class="headline">
       <div>
         <span class="stat-label">在线节点</span><strong>{{ online.length }}<small> / {{ nodes.length }}</small></strong>

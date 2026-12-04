@@ -1,3 +1,4 @@
+import type { NodeStatus, WireClient } from '../src/utils/rpc'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import AxeBuilder from '@axe-core/playwright'
@@ -794,4 +795,188 @@ test('an uncached detail shows progress, offers retry on failure and confirms a 
   await page.getByRole('button', { name: '重试', exact: true }).click()
   await expect(page.getByText('节点不存在或已被删除')).toBeVisible()
   expect(attempts).toBe(2)
+})
+
+test('home expiring summary collapses by default, filters windows, handles Escape focus, and stays accessible', async ({ page }) => {
+  const dayMs = 86_400_000
+  const now = Date.now()
+  const nowIso = new Date(now).toISOString()
+
+  function makeSyntheticClient(overrides: Partial<WireClient> & { uuid: string, name: string }): WireClient {
+    return {
+      cpu_name: 'Synthetic vCPU',
+      virtualization: 'kvm',
+      arch: 'x86_64',
+      cpu_cores: 2,
+      os: 'Linux',
+      kernel_version: '6.8.0',
+      region: 'SG',
+      public_remark: '',
+      mem_total: 2 * 1024 ** 3,
+      swap_total: 0,
+      disk_total: 40 * 1024 ** 3,
+      weight: 1,
+      price: 12,
+      billing_cycle: 30,
+      auto_renewal: false,
+      currency: 'USD',
+      expired_at: '',
+      group: 'Expiry',
+      tags: '',
+      hidden: false,
+      traffic_limit: 0,
+      traffic_limit_type: 'sum',
+      created_at: nowIso,
+      updated_at: nowIso,
+      ...overrides,
+    }
+  }
+
+  function makeOnlineStatus(): NodeStatus {
+    return {
+      time: nowIso,
+      cpu: 12,
+      gpu: null,
+      ram: 512 * 1024 ** 2,
+      swap: 0,
+      load: 0.2,
+      load5: 0.15,
+      load15: 0.1,
+      temp: null,
+      disk: 4 * 1024 ** 3,
+      net_in: 128,
+      net_out: 256,
+      net_total_up: 1024,
+      net_total_down: 2048,
+      process: 64,
+      connections: 12,
+      connections_udp: 2,
+      online: true,
+      uptime: 3600,
+    }
+  }
+
+  const manualId = '00000000-0000-4000-8000-000000000435'
+  const autoId = '00000000-0000-4000-8000-000000000436'
+  const oldExpiredId = '00000000-0000-4000-8000-000000000437'
+
+  const clients: Record<string, WireClient> = {
+    [manualId]: makeSyntheticClient({
+      uuid: manualId,
+      name: 'expiring-manual-3d',
+      region: 'SG',
+      weight: 1,
+      auto_renewal: false,
+      expired_at: new Date(now + 3 * dayMs).toISOString(),
+    }),
+    [autoId]: makeSyntheticClient({
+      uuid: autoId,
+      name: 'expiring-auto-10d',
+      region: 'JP',
+      weight: 2,
+      price: 18,
+      auto_renewal: true,
+      expired_at: new Date(now + 10 * dayMs).toISOString(),
+    }),
+    [oldExpiredId]: makeSyntheticClient({
+      uuid: oldExpiredId,
+      name: 'expired-old-45d',
+      region: 'DE',
+      weight: 3,
+      price: 9,
+      auto_renewal: false,
+      expired_at: new Date(now - 45 * dayMs).toISOString(),
+    }),
+  }
+
+  const statuses: Record<string, NodeStatus> = {
+    [manualId]: makeOnlineStatus(),
+    [autoId]: makeOnlineStatus(),
+    [oldExpiredId]: makeOnlineStatus(),
+  }
+
+  await page.route('**/api/rpc2', async (route) => {
+    const body = route.request().postDataJSON() as { id?: number, method?: string } | null
+    if (body?.method === 'common:getDashboard') {
+      await route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            probe_window: { start: 0, width: 60_000 },
+            clients,
+            statuses,
+          },
+        },
+      })
+      return
+    }
+    if (body?.method === 'common:getNodesLatestStatus') {
+      await route.fulfill({
+        json: {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: statuses,
+        },
+      })
+      return
+    }
+    await route.continue()
+  })
+
+  await login(page)
+
+  const trigger = page.getByRole('button', { name: /即将到期 · \d+ 个节点/ })
+  await expect(trigger).toBeVisible({ timeout: 20_000 })
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  await expect(trigger).toContainText('即将到期 · 2 个节点')
+  await expect(trigger).toContainText('expiring-manual-3d')
+
+  const drawer = page.getByRole('region', { name: '即将到期节点列表' })
+  await expect(drawer).toHaveCount(0)
+
+  await trigger.focus()
+  await trigger.press('Enter')
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  await expect(drawer).toBeVisible()
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-manual-3d 详情' })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expired-old-45d 详情' })).toHaveCount(0)
+
+  await page.keyboard.press('Escape')
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  await expect(drawer).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+
+  await trigger.click()
+  await expect(drawer).toBeVisible()
+
+  const windowGroup = drawer.getByRole('group', { name: '到期时间窗口' })
+  const window7 = windowGroup.getByRole('button', { name: '7天', exact: true })
+  const window30 = windowGroup.getByRole('button', { name: '30天', exact: true })
+  const manualOnly = drawer.getByRole('button', { name: '仅手动续费', exact: true })
+
+  await window7.click()
+  await expect(window7).toHaveAttribute('aria-pressed', 'true')
+  await expect(trigger).toContainText('即将到期 · 1 个节点')
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-manual-3d 详情' })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toHaveCount(0)
+
+  await window30.click()
+  await expect(window30).toHaveAttribute('aria-pressed', 'true')
+  await expect(trigger).toContainText('即将到期 · 2 个节点')
+
+  await manualOnly.click()
+  await expect(manualOnly).toHaveAttribute('aria-pressed', 'true')
+  await expect(trigger).toContainText('即将到期 · 1 个节点')
+  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toHaveCount(0)
+
+  const accessibility = await new AxeBuilder({ page }).disableRules(['color-contrast']).analyze()
+  expect(accessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])
+
+  await manualOnly.focus()
+  await page.keyboard.press('Escape')
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  await expect(drawer).toHaveCount(0)
+  await expect(trigger).toBeFocused()
 })
