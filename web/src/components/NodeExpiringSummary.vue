@@ -12,7 +12,7 @@ import {
   summarizeExpiringCounts,
 } from '@/utils/nodeExpiry'
 import { hasRegion } from '@/utils/nodeHelpers'
-import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
+import { getFlagSrc } from '@/utils/regionHelper'
 import { useNow } from '@/utils/vueHelpers'
 
 const props = defineProps<{ nodes: NodeData[], standalone?: boolean, nowMs?: number }>()
@@ -179,7 +179,6 @@ function handleEscape(): void {
           v-for="item in visibleItems"
           :key="item.node.uuid"
           :to="{ name: 'instance-detail', params: { id: item.node.uuid } }"
-          :aria-label="`查看即将到期节点 ${item.node.name} 详情`"
           class="expiring-columns expiring-row"
         >
           <span class="cell-node">
@@ -191,7 +190,7 @@ function handleEscape(): void {
             <img
               v-if="hasRegion(item.node.region)"
               :src="getFlagSrc(item.node.region)"
-              :alt="getRegionDisplayName(item.node.region)"
+              alt=""
               class="region-flag"
             >
             <span class="node-name">{{ item.node.name }}</span>

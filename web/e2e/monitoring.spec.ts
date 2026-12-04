@@ -939,9 +939,9 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await trigger.press('Enter')
   await expect(trigger).toHaveAttribute('aria-expanded', 'true')
   await expect(drawer).toBeVisible()
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-manual-3d 详情' })).toBeVisible()
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toBeVisible()
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expired-old-45d 详情' })).toHaveCount(0)
+  await expect(drawer.getByRole('link', { name: /expiring-manual-3d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expired-old-45d/ })).toHaveCount(0)
 
   await page.keyboard.press('Escape')
   await expect(trigger).toHaveAttribute('aria-expanded', 'false')
@@ -959,8 +959,8 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await window7.click()
   await expect(window7).toHaveAttribute('aria-pressed', 'true')
   await expect(trigger).toContainText('即将到期 · 1 个节点')
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-manual-3d 详情' })).toBeVisible()
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toHaveCount(0)
+  await expect(drawer.getByRole('link', { name: /expiring-manual-3d/ })).toBeVisible()
+  await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toHaveCount(0)
 
   await window30.click()
   await expect(window30).toHaveAttribute('aria-pressed', 'true')
@@ -969,7 +969,7 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await manualOnly.click()
   await expect(manualOnly).toHaveAttribute('aria-pressed', 'true')
   await expect(trigger).toContainText('即将到期 · 1 个节点')
-  await expect(drawer.getByRole('link', { name: '查看即将到期节点 expiring-auto-10d 详情' })).toHaveCount(0)
+  await expect(drawer.getByRole('link', { name: /expiring-auto-10d/ })).toHaveCount(0)
 
   const accessibility = await new AxeBuilder({ page }).disableRules(['color-contrast']).analyze()
   expect(accessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])

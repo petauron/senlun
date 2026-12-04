@@ -93,7 +93,12 @@ describe('node helpers', () => {
     expect(getExpireText(nextDayEarly, lateNight)).toBe('1 天')
     expect(getPriceTags({ ...base, expired_at: nextDayEarly }, 'card', lateNight)).toEqual([
       { text: '¥10/月' },
-      { text: '余 1 天', prefix: '余 ', value: '1', suffix: ' 天' },
+      {
+        text: '余 1 天',
+        prefix: '余 ',
+        value: '1',
+        suffix: ' 天',
+      },
     ])
 
     expect(getExpireStatus(alreadyExpired, nowMs)).toBe('expired')

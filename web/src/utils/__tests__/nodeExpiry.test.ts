@@ -102,16 +102,66 @@ describe('node expiry helpers', () => {
       severity,
       countdownLabel,
     }))).toEqual([
-      { uuid: 'expired-days', days: -3, severity: 'expired', countdownLabel: '已过期 3 天' },
-      { uuid: 'expired-same-day', days: 0, severity: 'expired', countdownLabel: '已过期' },
-      { uuid: 'expired-exact', days: 0, severity: 'expired', countdownLabel: '已过期' },
-      { uuid: 'today', days: 0, severity: 'critical', countdownLabel: '今日到期' },
-      { uuid: 'crit-1', days: 1, severity: 'critical', countdownLabel: '余 1 天' },
-      { uuid: 'crit-6', days: 6, severity: 'critical', countdownLabel: '余 6 天' },
-      { uuid: 'warn-7', days: 7, severity: 'warning', countdownLabel: '余 7 天' },
-      { uuid: 'warn-14', days: 14, severity: 'warning', countdownLabel: '余 14 天' },
-      { uuid: 'soon-15', days: 15, severity: 'soon', countdownLabel: '余 15 天' },
-      { uuid: 'soon-30', days: 30, severity: 'soon', countdownLabel: '余 30 天' },
+      {
+        uuid: 'expired-days',
+        days: -3,
+        severity: 'expired',
+        countdownLabel: '已过期 3 天',
+      },
+      {
+        uuid: 'expired-same-day',
+        days: 0,
+        severity: 'expired',
+        countdownLabel: '已过期',
+      },
+      {
+        uuid: 'expired-exact',
+        days: 0,
+        severity: 'expired',
+        countdownLabel: '已过期',
+      },
+      {
+        uuid: 'today',
+        days: 0,
+        severity: 'critical',
+        countdownLabel: '今日到期',
+      },
+      {
+        uuid: 'crit-1',
+        days: 1,
+        severity: 'critical',
+        countdownLabel: '余 1 天',
+      },
+      {
+        uuid: 'crit-6',
+        days: 6,
+        severity: 'critical',
+        countdownLabel: '余 6 天',
+      },
+      {
+        uuid: 'warn-7',
+        days: 7,
+        severity: 'warning',
+        countdownLabel: '余 7 天',
+      },
+      {
+        uuid: 'warn-14',
+        days: 14,
+        severity: 'warning',
+        countdownLabel: '余 14 天',
+      },
+      {
+        uuid: 'soon-15',
+        days: 15,
+        severity: 'soon',
+        countdownLabel: '余 15 天',
+      },
+      {
+        uuid: 'soon-30',
+        days: 30,
+        severity: 'soon',
+        countdownLabel: '余 30 天',
+      },
     ])
 
     expect(summarizeExpiringCounts(items)).toEqual({
@@ -162,14 +212,54 @@ describe('node expiry helpers', () => {
 
   it('enforces exact diffMs boundaries for 7, 15, and 30 day windows and filters base items', () => {
     const nodes = [
-      makeNode({ uuid: 'expired', name: 'demo-expired', expired_at: new Date(NOW_MS - 2 * DAY_MS).toISOString(), auto_renewal: false }),
-      makeNode({ uuid: 'day-5-auto', name: 'demo-day-5-auto', expired_at: new Date(NOW_MS + 5 * DAY_MS).toISOString(), auto_renewal: true }),
-      makeNode({ uuid: 'exact-7', name: 'demo-exact-7', expired_at: new Date(NOW_MS + 7 * DAY_MS).toISOString(), auto_renewal: false }),
-      makeNode({ uuid: 'over-7', name: 'demo-over-7', expired_at: new Date(NOW_MS + 7 * DAY_MS + 1).toISOString(), auto_renewal: false }),
-      makeNode({ uuid: 'exact-15', name: 'demo-exact-15', expired_at: new Date(NOW_MS + 15 * DAY_MS).toISOString(), auto_renewal: false }),
-      makeNode({ uuid: 'over-15', name: 'demo-over-15', expired_at: new Date(NOW_MS + 15 * DAY_MS + 1).toISOString(), auto_renewal: true }),
-      makeNode({ uuid: 'exact-30', name: 'demo-exact-30', expired_at: new Date(NOW_MS + 30 * DAY_MS).toISOString(), auto_renewal: false }),
-      makeNode({ uuid: 'over-30', name: 'demo-over-30', expired_at: new Date(NOW_MS + 30 * DAY_MS + 1).toISOString(), auto_renewal: false }),
+      makeNode({
+        uuid: 'expired',
+        name: 'demo-expired',
+        expired_at: new Date(NOW_MS - 2 * DAY_MS).toISOString(),
+        auto_renewal: false,
+      }),
+      makeNode({
+        uuid: 'day-5-auto',
+        name: 'demo-day-5-auto',
+        expired_at: new Date(NOW_MS + 5 * DAY_MS).toISOString(),
+        auto_renewal: true,
+      }),
+      makeNode({
+        uuid: 'exact-7',
+        name: 'demo-exact-7',
+        expired_at: new Date(NOW_MS + 7 * DAY_MS).toISOString(),
+        auto_renewal: false,
+      }),
+      makeNode({
+        uuid: 'over-7',
+        name: 'demo-over-7',
+        expired_at: new Date(NOW_MS + 7 * DAY_MS + 1).toISOString(),
+        auto_renewal: false,
+      }),
+      makeNode({
+        uuid: 'exact-15',
+        name: 'demo-exact-15',
+        expired_at: new Date(NOW_MS + 15 * DAY_MS).toISOString(),
+        auto_renewal: false,
+      }),
+      makeNode({
+        uuid: 'over-15',
+        name: 'demo-over-15',
+        expired_at: new Date(NOW_MS + 15 * DAY_MS + 1).toISOString(),
+        auto_renewal: true,
+      }),
+      makeNode({
+        uuid: 'exact-30',
+        name: 'demo-exact-30',
+        expired_at: new Date(NOW_MS + 30 * DAY_MS).toISOString(),
+        auto_renewal: false,
+      }),
+      makeNode({
+        uuid: 'over-30',
+        name: 'demo-over-30',
+        expired_at: new Date(NOW_MS + 30 * DAY_MS + 1).toISOString(),
+        auto_renewal: false,
+      }),
     ]
 
     const baseItems = collectExpiringNodes(nodes, { nowMs: NOW_MS })
