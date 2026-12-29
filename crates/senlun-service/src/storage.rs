@@ -1,0 +1,2276 @@
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt::{self, Display, Formatter, Write as _},
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, backup::Backup, params};
+use senlun_protocol::{EnrollmentRequest, EnrollmentResponse, SystemSnapshot};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+use crate::control::unsigned;
+use crate::ingest::IngestOutcome;
+use crate::snapshot_validation::SnapshotMetrics;
+
+pub(crate) mod metrics;
+pub(crate) mod rollups;
+
+pub(crate) const SCHEMA_VERSION: i64 = 15;
+const MIN_SNAPSHOT_SPACING_MS: i64 = 950;
+const SNAPSHOT_DUPLICATE_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE node_id=?1 AND sample_id=?2)
+         OR EXISTS(SELECT 1 FROM node_state WHERE node_id=?1 AND last_sample_id=?2)
+         OR EXISTS(SELECT 1 FROM snapshot_minutes m,json_each(m.data,'$.recent_ids') i
+             WHERE m.node_id=?1 AND m.dedup_until_ms>?3 AND m.bucket_ms>=?3-660000 AND i.value=?2)";
+const SNAPSHOT_BUCKET_COUNT_SQL: &str = "SELECT
+    coalesce((SELECT sum(samples) FROM (SELECT samples FROM snapshot_minutes
+        WHERE node_id=?1 AND bucket_ms=?2 LIMIT 65)),0) +
+    (SELECT count(*) FROM hot.snapshots INDEXED BY snapshots_node_received
+        WHERE node_id=?1 AND received_at_ms>=?2
+        AND received_at_ms<?2+60000 AND persisted=0)";
+pub(crate) const RETENTION_PRUNE_BATCH_SIZE: usize = 10_000;
+
+/// Service-local evidence for the currently authenticated monitoring credential.
+#[derive(Debug, Serialize)]
+pub struct NodeReportingRecord {
+    pub node_id: String,
+    pub observed_at_unix_ms: u64,
+    pub rotated_at_unix_ms: Option<u64>,
+    pub last_seen_at_unix_ms: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum StorageError {
+    Unauthorized,
+    InvalidEnrollment,
+    NodeLimit,
+    RateLimited,
+    NotFound,
+    InvalidInput(&'static str),
+    Conflict(&'static str),
+    Database(rusqlite::Error),
+}
+
+impl Display for StorageError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => formatter.write_str("unauthorized"),
+            Self::InvalidEnrollment => formatter.write_str("invalid enrollment token"),
+            Self::NodeLimit => formatter.write_str("node limit reached"),
+            Self::RateLimited => formatter.write_str("snapshot rate limited"),
+            Self::NotFound => formatter.write_str("record not found"),
+            Self::InvalidInput(message) | Self::Conflict(message) => formatter.write_str(message),
+            Self::Database(error) => write!(formatter, "database error: {error}"),
+        }
+    }
+}
+
+impl Error for StorageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+pub(crate) struct Storage {
+    connection: Mutex<Connection>,
+    path: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentSecret {
+    pub id: String,
+    pub token: String,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentRecord {
+    pub id: String,
+    pub expires_at_unix_ms: u64,
+    pub consumed_at_unix_ms: Option<u64>,
+    pub node_id: Option<String>,
+    pub node_active: bool,
+}
+
+/// Persisted revocation of the exact enrolled node.
+#[derive(Debug, Serialize)]
+pub struct NodeRetirementRecord {
+    pub node_id: String,
+    pub disabled_at_unix_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditEvent {
+    pub happened_at_unix_ms: u64,
+    pub action: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HistoryCoverage {
+    pub requested_start_unix_ms: u64,
+    pub requested_end_unix_ms: u64,
+    pub actual_start_unix_ms: Option<u64>,
+    pub actual_end_unix_ms: Option<u64>,
+    pub source_points: u64,
+    pub returned_points: usize,
+    pub bucket_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_resolution_ms: Option<u64>,
+    pub downsampled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HistorySeries {
+    pub records: Vec<Value>,
+    pub coverage: HistoryCoverage,
+}
+
+impl Storage {
+    pub(crate) fn open(
+        path: &Path,
+        max_database_bytes: u64,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        prepare_database_path(path)?;
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        metrics::configure_limit(&connection, "main", max_database_bytes)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            )
+            .into());
+        }
+        if version == 0 {
+            let objects: i64 =
+                connection
+                    .query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
+            if objects != 0 {
+                return Err("refusing to initialize into a non-empty unversioned database".into());
+            }
+            metrics::attach_fresh(&connection, path, max_database_bytes)?;
+            initialize_fresh_schema(&mut connection)?;
+            metrics::configure_runtime(&connection)?;
+        } else if version == SCHEMA_VERSION {
+            metrics::attach_existing(&mut connection, path, max_database_bytes)?;
+        } else {
+            return Err(format!(
+                "unsupported legacy database schema version {version}; expected {SCHEMA_VERSION}"
+            )
+            .into());
+        }
+        rollups::initialize_hot(&connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.connection
+            .lock()
+            .map_err(|_| StorageError::Database(rusqlite::Error::InvalidQuery))
+    }
+
+    pub(crate) fn create_enrollment(
+        &self,
+        ttl_seconds: u64,
+        now_ms: u64,
+    ) -> Result<EnrollmentSecret, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let id = Uuid::new_v4().to_string();
+        let token = format!(
+            "senlun_enroll_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let expires_at = now_ms.saturating_add(ttl_seconds.saturating_mul(1_000));
+        transaction.execute(
+            "INSERT INTO enrollment_tokens
+                (id, token_hash, created_at_ms, expires_at_ms, consumed_at_ms, node_id)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+            params![id, hash_token(&token), to_i64(now_ms)?, to_i64(expires_at)?],
+        )?;
+        insert_audit_transaction(&transaction, now_ms, "enrollment.create", &id)?;
+        transaction.commit()?;
+        Ok(EnrollmentSecret {
+            id,
+            token,
+            expires_at_unix_ms: expires_at,
+        })
+    }
+
+    pub(crate) fn inspect_enrollment(&self, id: &str) -> Result<EnrollmentRecord, StorageError> {
+        // Read the original persisted association, including after expiry or
+        // revocation. Names and addresses are never used as recovery identity.
+        self.connection()?
+            .query_row(
+                "SELECT e.id, e.expires_at_ms, e.consumed_at_ms, e.node_id,
+                        n.id IS NOT NULL AND n.disabled_at_ms IS NULL
+                 FROM enrollment_tokens e LEFT JOIN nodes n ON n.id = e.node_id
+                 WHERE e.id = ?1",
+                [id],
+                |row| {
+                    Ok(EnrollmentRecord {
+                        id: row.get(0)?,
+                        expires_at_unix_ms: unsigned(row.get(1)?),
+                        consumed_at_unix_ms: row.get::<_, Option<i64>>(2)?.map(unsigned),
+                        node_id: row.get(3)?,
+                        node_active: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound)
+    }
+
+    pub(crate) fn revoke_enrollment(&self, id: &str, now_ms: u64) -> Result<(), StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE enrollment_tokens
+             SET expires_at_ms = MIN(expires_at_ms, ?2)
+             WHERE id = ?1 AND consumed_at_ms IS NULL",
+            params![id, to_i64(now_ms)?],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound);
+        }
+        insert_audit_transaction(&transaction, now_ms, "enrollment.revoke", id)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn enroll(
+        &self,
+        request: &EnrollmentRequest,
+        enrollment_token_hash: &str,
+        max_nodes: u32,
+        now_ms: u64,
+    ) -> Result<EnrollmentResponse, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let enrollment: Option<(String, i64, Option<i64>)> = transaction
+            .query_row(
+                "SELECT id, expires_at_ms, consumed_at_ms
+                 FROM enrollment_tokens WHERE token_hash = ?1",
+                params![enrollment_token_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((enrollment_id, expires_at_ms, consumed_at_ms)) = enrollment else {
+            return Err(StorageError::InvalidEnrollment);
+        };
+        let now = to_i64(now_ms)?;
+        if consumed_at_ms.is_some() || expires_at_ms < now {
+            return Err(StorageError::InvalidEnrollment);
+        }
+        let count: u32 = transaction.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE disabled_at_ms IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= max_nodes {
+            return Err(StorageError::NodeLimit);
+        }
+
+        let node_id = Uuid::new_v4().to_string();
+        let agent_token = new_agent_token();
+        transaction.execute(
+            "INSERT INTO nodes (
+                id, token_hash, name, agent_version, region, node_group,
+                created_at_ms, updated_at_ms, disabled_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, NULL)",
+            params![
+                node_id,
+                hash_token(&agent_token),
+                request.node_name,
+                request.agent_version,
+                request.region,
+                request.group,
+                now,
+            ],
+        )?;
+        let consumed = transaction.execute(
+            "UPDATE enrollment_tokens
+             SET consumed_at_ms = ?2, node_id = ?3
+             WHERE id = ?1 AND consumed_at_ms IS NULL AND expires_at_ms >= ?2",
+            params![enrollment_id, now, node_id],
+        )?;
+        if consumed != 1 {
+            return Err(StorageError::InvalidEnrollment);
+        }
+        insert_audit_transaction(&transaction, now_ms, "node.enroll", &node_id)?;
+        transaction.commit()?;
+
+        Ok(EnrollmentResponse {
+            node_id,
+            agent_token,
+        })
+    }
+
+    pub(crate) fn rotate_node_token(
+        &self,
+        node_id: &str,
+        now_ms: u64,
+    ) -> Result<String, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let token = new_agent_token();
+        let changed = transaction.execute(
+            "UPDATE nodes SET token_hash = ?2, updated_at_ms = ?3
+             WHERE id = ?1 AND disabled_at_ms IS NULL",
+            params![node_id, hash_token(&token), to_i64(now_ms)?],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound);
+        }
+        insert_audit_transaction(&transaction, now_ms, "node.token.rotate", node_id)?;
+        transaction.commit()?;
+        Ok(token)
+    }
+
+    pub(crate) fn inspect_node_reporting(
+        &self,
+        node_id: &str,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<NodeReportingRecord, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1 AND token_hash=?2 AND disabled_at_ms IS NULL)",
+            params![node_id, hash_token(token)],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(StorageError::Unauthorized);
+        }
+        let rotated_at: Option<i64> = transaction.query_row(
+            "SELECT MAX(happened_at_ms) FROM audit_events WHERE action='node.token.rotate' AND subject=?1",
+            params![node_id],
+            |row| row.get(0),
+        )?;
+        let last_seen: Option<i64> = transaction
+            .query_row(
+                "SELECT last_seen_at_ms FROM node_state WHERE node_id=?1",
+                params![node_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        transaction.commit()?;
+        Ok(NodeReportingRecord {
+            node_id: node_id.to_owned(),
+            observed_at_unix_ms: now_ms,
+            rotated_at_unix_ms: rotated_at.map(unsigned),
+            last_seen_at_unix_ms: last_seen.map(unsigned),
+        })
+    }
+
+    // Resolve all supplied registration evidence in one write transaction.
+    // An expired but consumed token still proves the original node identity.
+    pub(crate) fn retire_enrollments(
+        &self,
+        ids: &[String],
+        now_ms: u64,
+    ) -> Result<NodeRetirementRecord, StorageError> {
+        if ids.is_empty() || ids.len() > 64 {
+            return Err(StorageError::Unauthorized);
+        }
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        if unique.len() != ids.len() || ids.iter().any(|id| Uuid::parse_str(id).is_err()) {
+            return Err(StorageError::Unauthorized);
+        }
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut node_id = None;
+        for id in ids {
+            let (consumed, owner, exists): (Option<i64>, Option<String>, bool) = transaction
+                .query_row(
+                    "SELECT e.consumed_at_ms, e.node_id, n.id IS NOT NULL
+                     FROM enrollment_tokens e LEFT JOIN nodes n ON n.id=e.node_id
+                     WHERE e.id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(StorageError::NotFound)?;
+            if consumed.is_none() && owner.is_none() {
+                continue;
+            }
+            let owner = owner.filter(|_| consumed.is_some() && exists);
+            if owner.is_none() || node_id.is_some() && node_id != owner {
+                return Err(StorageError::Unauthorized);
+            }
+            node_id = owner;
+        }
+        let node_id = node_id.ok_or(StorageError::Unauthorized)?;
+        let now = to_i64(now_ms)?;
+        for id in ids {
+            let changed = transaction.execute(
+                "UPDATE enrollment_tokens SET expires_at_ms=?2
+                 WHERE id=?1 AND consumed_at_ms IS NULL AND expires_at_ms>?2",
+                params![id, now],
+            )?;
+            if changed != 0 {
+                insert_audit_transaction(&transaction, now_ms, "enrollment.revoke", id)?;
+            }
+        }
+        Self::revoke_node_in(&transaction, &node_id, now_ms)?;
+        let disabled_at: i64 = transaction.query_row(
+            "SELECT disabled_at_ms FROM nodes WHERE id=?1 AND disabled_at_ms IS NOT NULL",
+            [&node_id],
+            |row| row.get(0),
+        )?;
+        transaction.commit()?;
+        Ok(NodeRetirementRecord {
+            node_id,
+            disabled_at_unix_ms: unsigned(disabled_at),
+        })
+    }
+
+    pub(crate) fn revoke_node(&self, node_id: &str, now_ms: u64) -> Result<(), StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        if !Self::revoke_node_in(&transaction, node_id, now_ms)? {
+            return Err(StorageError::NotFound);
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn revoke_node_in(
+        transaction: &Transaction<'_>,
+        node_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let changed = transaction.execute(
+            "UPDATE nodes
+             SET disabled_at_ms = ?2, token_hash = ?3, updated_at_ms = ?2
+             WHERE id = ?1 AND disabled_at_ms IS NULL",
+            params![
+                node_id,
+                to_i64(now_ms)?,
+                hash_token(&format!("revoked-{}", Uuid::new_v4()))
+            ],
+        )?;
+        if changed != 0 {
+            insert_audit_transaction(transaction, now_ms, "node.revoke", node_id)?;
+        }
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn delete_node(&self, node_id: &str, now_ms: u64) -> Result<(), StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        crate::control::remove_node_assignments(&transaction, node_id)?;
+        let changed = transaction.execute("DELETE FROM nodes WHERE id = ?1", params![node_id])?;
+        if changed == 0 {
+            return Err(StorageError::NotFound);
+        }
+        insert_audit_transaction(&transaction, now_ms, "node.delete", node_id)?;
+        transaction.commit()?;
+        // Control-plane deletion is durable first. Startup retries interrupted
+        // metric cleanup, since WAL commits are not atomic across both files.
+        metrics::delete_node(&mut connection, node_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn audit_events(&self, limit: u32) -> Result<Vec<AuditEvent>, StorageError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT happened_at_ms, action, subject
+             FROM audit_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], |row| {
+            Ok(AuditEvent {
+                happened_at_unix_ms: unsigned(row.get(0)?),
+                action: row.get(1)?,
+                subject: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub(crate) fn backup(&self) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+        let mut connection = self
+            .connection()
+            .map_err(|error| -> Box<dyn Error + Send + Sync> { Box::new(error) })?;
+        let tx = connection.transaction()?;
+        rollups::flush(&tx, unix_time_ms()?, true)?;
+        tx.commit()?;
+        metrics::backup(&mut connection, &self.path)
+    }
+
+    pub(crate) fn prune_expired(
+        &self,
+        now_ms: u64,
+        retention_days: u32,
+    ) -> Result<usize, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let cutoff_ms = now_ms.saturating_sub(u64::from(retention_days) * 86_400_000);
+        let cutoff = to_i64(cutoff_ms)?;
+        let hot_snapshots = transaction.execute(
+            "DELETE FROM hot.snapshots WHERE received_at_ms<?1",
+            [cutoff],
+        )?;
+        let hot_probes = transaction.execute(
+            "DELETE FROM hot.probe_results WHERE received_at_ms<?1",
+            [cutoff],
+        )?;
+        let removed=transaction.execute("DELETE FROM snapshot_minutes WHERE id IN
+            (SELECT id FROM snapshot_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
+        let probe_removed=transaction.execute("DELETE FROM probe_minutes WHERE id IN
+            (SELECT id FROM probe_minutes WHERE bucket_ms<=?1-60000 ORDER BY bucket_ms LIMIT 10000)",[cutoff])?;
+        let archived_removed = rollups::tiers::prune(&transaction, cutoff_ms)?;
+        rollups::flush(&transaction, now_ms, false)?;
+        transaction.commit()?;
+        Ok(removed
+            .saturating_add(probe_removed)
+            .saturating_add(archived_removed)
+            .saturating_add(hot_snapshots)
+            .saturating_add(hot_probes))
+    }
+
+    pub(crate) fn compact_history(&self, now_ms: u64) -> Result<bool, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let moved = rollups::tiers::compact(&transaction, now_ms)?;
+        transaction.commit()?;
+        Ok(moved)
+    }
+
+    pub(crate) fn flush_monitoring(
+        &self,
+        now_ms: u64,
+        include_open: bool,
+    ) -> Result<(), StorageError> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        rollups::flush(&tx, now_ms, include_open)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn ingest_snapshot_with_options(
+        transaction: &Connection,
+        node_id: String,
+        snapshot: &SystemSnapshot,
+        received_at_ms: u64,
+        options: Option<&mut HashMap<String, Option<crate::control::NodeOptions>>>,
+    ) -> Result<IngestOutcome, StorageError> {
+        SnapshotMetrics::from(snapshot).validate_integers()?;
+
+        let received_at = to_i64(received_at_ms)?;
+        let sample_key = params![node_id, snapshot.sample_id, received_at];
+        let duplicate: bool = transaction
+            .prepare_cached(SNAPSHOT_DUPLICATE_SQL)?
+            .query_row(sample_key, |r| r.get(0))?;
+        if duplicate {
+            return Ok(IngestOutcome::Deduplicated);
+        }
+        let previous_received_at: Option<i64> = transaction
+            .prepare_cached("SELECT last_seen_at_ms FROM node_state WHERE node_id = ?1")?
+            .query_row(params![node_id], |row| row.get(0))
+            .optional()?;
+        if previous_received_at
+            .is_some_and(|previous| received_at.saturating_sub(previous) < MIN_SNAPSHOT_SPACING_MS)
+        {
+            return Err(StorageError::RateLimited);
+        }
+        let bucket = received_at / 60_000 * 60_000;
+        let in_bucket: i64 = transaction
+            .prepare_cached(SNAPSHOT_BUCKET_COUNT_SQL)?
+            .query_row(params![node_id, bucket], |r| r.get(0))?;
+        if in_bucket >= 64 {
+            return Err(StorageError::RateLimited);
+        }
+
+        update_node_from_snapshot(transaction, &node_id, snapshot, received_at)?;
+        insert_snapshot(transaction, &node_id, snapshot, received_at)?;
+        if let Some(cached) = options.as_ref().and_then(|cache| cache.get(&node_id)) {
+            crate::control::update_traffic(
+                transaction,
+                &node_id,
+                snapshot,
+                received_at_ms,
+                cached.as_ref(),
+            )?;
+            return Ok(IngestOutcome::Inserted);
+        }
+        let loaded = crate::control::options_or_none(transaction, &node_id)?;
+        crate::control::update_traffic(
+            transaction,
+            &node_id,
+            snapshot,
+            received_at_ms,
+            loaded.as_ref(),
+        )?;
+        if let Some(cache) = options {
+            cache.insert(node_id, loaded);
+        }
+        Ok(IngestOutcome::Inserted)
+    }
+
+    pub(crate) fn emerald_statuses(
+        &self,
+        offline_after_seconds: u64,
+        limit: u32,
+        id: Option<&str>,
+    ) -> Result<serde_json::Map<String, Value>, StorageError> {
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let page = query_page(&db, limit, id, PageView::Statuses, |r| {
+            r.get::<_, String>(1)
+        })?;
+        if page.is_empty() {
+            return Ok(serde_json::Map::new());
+        }
+        let keys = json!(page.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
+        let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        let statuses = query_latest_statuses(&db, &keys, &clock)?;
+        let mut traffic = crate::control::TrafficBatch::load(
+            &db,
+            page.iter()
+                .filter(|(id, _)| statuses.contains_key(id))
+                .map(|(id, _)| id.as_str()),
+        )?;
+        let mut values = serde_json::Map::new();
+        for (id, options) in page {
+            if let Some((status, ext)) = statuses.get(&id) {
+                let meta = traffic.take(&id, options.as_ref(), clock.now);
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
+                values.insert(id, value);
+            }
+        }
+        db.commit()?;
+        Ok(values)
+    }
+
+    pub(crate) fn emerald_dashboard(
+        &self,
+        offline_after_seconds: u64,
+        limit: u32,
+        id: Option<&str>,
+    ) -> Result<ClientProjection, StorageError> {
+        let mut connection = self.connection()?;
+        let db = connection.transaction()?;
+        let page = query_page(&db, limit, id, PageView::Clients, client_row)?;
+        let clock = DashboardClock::read(&db, offline_after_seconds)?;
+        let mut projection = ClientProjection {
+            probe_window: crate::control::dashboard_probe_window(clock.now),
+            ..ClientProjection::default()
+        };
+        if page.is_empty() {
+            return Ok(projection);
+        }
+        projection.scores_enabled = clock.scores_enabled;
+        let nodes = || page.iter().map(|(client, _)| client.id.as_str());
+        let keys = json!(nodes().collect::<Vec<_>>()).to_string();
+        let statuses = query_latest_statuses(&db, &keys, &clock)?;
+        let tasks = crate::control::list_probe_tasks(&db)?;
+        let mut probes = crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now)?;
+        let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
+            &db,
+            page.iter()
+                .filter(|(_, options)| options.is_some())
+                .map(|(client, _)| client.id.as_str()),
+            clock.now,
+        )?;
+        let mut traffic = crate::control::TrafficBatch::load(
+            &db,
+            page.iter().map(|(client, _)| client.id.as_str()),
+        )?;
+        for (client, options) in &page {
+            let id = &client.id;
+            let status = statuses.get(id);
+            let meta = traffic.take(id, options.as_ref(), clock.now);
+            let mut value = client.emerald_value();
+            meta.decorate_client(
+                &mut value,
+                options.as_ref(),
+                status.map(|(_, ext)| ext),
+                status.is_none(),
+            );
+            routes.decorate(id, &mut value);
+            unlocks.decorate(id, &mut value);
+            if let Some((status, ext)) = status {
+                let mut value = status.emerald_value();
+                meta.decorate_status(&mut value, ext);
+                projection.statuses.insert(id.clone(), value);
+            }
+            value["probes"] = Value::Array(probes.remove(id.as_str()).unwrap_or_default());
+            projection.addresses.insert(
+                id.clone(),
+                options
+                    .as_ref()
+                    .map(|o| [o.ipv4.clone(), o.ipv6.clone()])
+                    .unwrap_or_default(),
+            );
+            projection.clients.insert(id.clone(), value);
+        }
+        db.commit()?;
+        Ok(projection)
+    }
+
+    pub(crate) fn history(
+        &self,
+        node_id: &str,
+        hours: u32,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<HistorySeries, StorageError> {
+        let requested_start = now_ms.saturating_sub(u64::from(hours) * 60 * 60 * 1_000);
+        let requested_end = now_ms;
+        let connection = self.connection()?;
+        if !crate::control::visible(&connection, node_id)? {
+            return Err(StorageError::NotFound);
+        }
+        rollups::history(&connection, node_id, requested_start, requested_end, limit)
+    }
+}
+
+fn update_node_from_snapshot(
+    transaction: &Connection,
+    node_id: &str,
+    snapshot: &SystemSnapshot,
+    received_at: i64,
+) -> Result<(), StorageError> {
+    transaction.prepare_cached(
+        "UPDATE nodes SET
+            name = COALESCE(?2, name), agent_version = ?3, operating_system = ?4,
+            kernel_version = ?5, architecture = ?6, cpu_name = ?7, cpu_cores = ?8,
+            virtualization = ?9, region = ?10, node_group = ?11,
+            memory_total_bytes = ?12, swap_total_bytes = ?13, disk_total_bytes = ?14,
+            updated_at_ms = ?15
+         WHERE id = ?1 AND (
+            name IS NOT COALESCE(?2, name) OR agent_version IS NOT ?3 OR
+            operating_system IS NOT ?4 OR kernel_version IS NOT ?5 OR
+            architecture IS NOT ?6 OR cpu_name IS NOT ?7 OR cpu_cores IS NOT ?8 OR
+            virtualization IS NOT ?9 OR region IS NOT ?10 OR node_group IS NOT ?11 OR
+            memory_total_bytes IS NOT ?12 OR swap_total_bytes IS NOT ?13 OR disk_total_bytes IS NOT ?14
+         )",
+    )?.execute(
+        params![
+            node_id,
+            snapshot.host_name.as_deref(),
+            snapshot.agent_version,
+            snapshot.operating_system,
+            snapshot.kernel_version,
+            snapshot.architecture,
+            snapshot.cpu_name,
+            snapshot.cpu_cores,
+            snapshot.virtualization,
+            snapshot.region,
+            snapshot.group,
+            to_i64(snapshot.memory_total_bytes)?,
+            to_i64(snapshot.swap_total_bytes)?,
+            to_i64(snapshot.disk_total_bytes)?,
+            received_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_snapshot(
+    transaction: &Connection,
+    node_id: &str,
+    snapshot: &SystemSnapshot,
+    received_at: i64,
+) -> Result<(), StorageError> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO snapshots (
+            node_id, sample_id, collected_at_ms, received_at_ms, uptime_seconds,
+            cpu_usage_percent, load_one, load_five, load_fifteen,
+            memory_total_bytes, memory_used_bytes, swap_total_bytes, swap_used_bytes,
+            disk_total_bytes, disk_used_bytes, network_receive_bytes_per_second,
+            network_transmit_bytes_per_second, network_total_received_bytes,
+            network_total_transmitted_bytes, process_count, extensions
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+         )",
+        )?
+        .execute(params![
+            node_id,
+            snapshot.sample_id,
+            to_i64(snapshot.collected_at_unix_ms)?,
+            received_at,
+            to_i64(snapshot.uptime_seconds)?,
+            snapshot.cpu_usage_percent,
+            snapshot.load_one,
+            snapshot.load_five,
+            snapshot.load_fifteen,
+            to_i64(snapshot.memory_total_bytes)?,
+            to_i64(snapshot.memory_used_bytes)?,
+            to_i64(snapshot.swap_total_bytes)?,
+            to_i64(snapshot.swap_used_bytes)?,
+            to_i64(snapshot.disk_total_bytes)?,
+            to_i64(snapshot.disk_used_bytes)?,
+            to_i64(snapshot.network_receive_bytes_per_second)?,
+            to_i64(snapshot.network_transmit_bytes_per_second)?,
+            to_i64(snapshot.network_total_received_bytes)?,
+            to_i64(snapshot.network_total_transmitted_bytes)?,
+            snapshot.process_count.map(to_i64).transpose()?,
+            json!({"tcp_connection_count":snapshot.tcp_connection_count,
+                "udp_connection_count":snapshot.udp_connection_count,"gpus":snapshot.gpus})
+            .to_string(),
+        ])?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO node_state(node_id,last_seen_at_ms,last_sample_id) VALUES(?1,?2,?3)
+         ON CONFLICT(node_id) DO UPDATE SET last_seen_at_ms=excluded.last_seen_at_ms,last_sample_id=excluded.last_sample_id",
+        )?
+        .execute(params![node_id, received_at, snapshot.sample_id])?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct ClientProjection {
+    probe_window: (u64, u64),
+    pub clients: serde_json::Map<String, Value>,
+    pub statuses: serde_json::Map<String, Value>,
+    pub addresses: HashMap<String, [String; 2]>,
+    pub scores_enabled: bool,
+}
+
+impl ClientProjection {
+    pub(crate) fn dashboard(self) -> Value {
+        let (start, width) = self.probe_window;
+        json!({
+            "clients": self.clients,
+            "statuses": self.statuses,
+            "probe_window": { "start": start, "width": width },
+        })
+    }
+}
+
+struct DashboardClock {
+    scores_enabled: bool,
+    now: u64,
+    offline_ms: u64,
+}
+
+impl DashboardClock {
+    fn read(db: &Connection, offline_seconds: u64) -> Result<Self, StorageError> {
+        let settings = crate::control::read_settings(db)?;
+        Ok(Self {
+            scores_enabled: settings.ip_info_enabled,
+            now: unix_time_ms()?,
+            offline_ms: settings.offline_ms(offline_seconds.saturating_mul(1000)),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PageView {
+    Clients,
+    Statuses,
+}
+
+// Keep the site's configured top-N boundary even when an administrator lowers
+// max_nodes below the existing enrollment count. Apply the requested ID filter
+// in SQLite before retrieving client columns or decoding any selected options.
+fn query_page<T>(
+    db: &Connection,
+    limit: u32,
+    id: Option<&str>,
+    view: PageView,
+    read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<(T, Option<crate::control::NodeOptions>)>, StorageError> {
+    // Enrollments normally fit the cap. In that case a requested node can
+    // seek the nodes primary key directly without sorting all visible options.
+    let direct = if id.is_some() {
+        !db.prepare_cached("SELECT EXISTS(SELECT 1 FROM nodes LIMIT 1 OFFSET ?1)")?
+            .query_row([limit], |row| row.get::<_, bool>(0))?
+    } else {
+        false
+    };
+    let (scope, filter) = if direct {
+        (" AND n.id = ?2", "")
+    } else if id.is_some() {
+        ("", "WHERE p.id = ?2")
+    } else {
+        ("", "")
+    };
+    let (columns, join) = match view {
+        PageView::Statuses => ("p.id", ""),
+        PageView::Clients => (CLIENT_COLUMNS, "JOIN nodes n ON n.id=p.id"),
+    };
+    let sql = format!(
+        "WITH page AS (
+        SELECT n.id,o.data,n.created_at_ms,coalesce(json_extract(o.data,'$.weight'),0) AS weight
+        FROM nodes n LEFT JOIN node_options o ON o.node_id=n.id
+        WHERE n.disabled_at_ms IS NULL AND coalesce(json_extract(o.data,'$.hidden'),0) != 1{scope}
+        ORDER BY weight DESC,n.created_at_ms ASC LIMIT ?1)
+        SELECT p.data,{columns} FROM page p {join} {filter} ORDER BY p.weight DESC,p.created_at_ms ASC"
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut rows = if let Some(id) = id {
+        stmt.query(params![limit, id])?
+    } else {
+        stmt.query(params![limit])?
+    };
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: Option<String> = row.get(0)?;
+        let options = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| StorageError::InvalidInput("invalid node options"))?;
+        result.push((read(row)?, options));
+    }
+    Ok(result)
+}
+
+const CLIENT_COLUMNS: &str =
+    "n.id,n.name,n.agent_version,n.operating_system,n.kernel_version,n.architecture,
+    n.cpu_name,n.cpu_cores,n.virtualization,n.region,n.node_group,n.memory_total_bytes,
+    n.swap_total_bytes,n.disk_total_bytes,n.created_at_ms,n.updated_at_ms";
+
+fn client_row(row: &Row<'_>) -> rusqlite::Result<DashboardClient> {
+    Ok(DashboardClient {
+        id: row.get(1)?,
+        name: row.get(2)?,
+        agent_version: row.get(3)?,
+        operating_system: row.get(4)?,
+        kernel_version: row.get(5)?,
+        architecture: row.get(6)?,
+        cpu_name: row.get(7)?,
+        cpu_cores: row.get(8)?,
+        virtualization: row.get(9)?,
+        region: row.get(10)?,
+        group: row.get(11)?,
+        memory_total_bytes: unsigned(row.get(12)?),
+        swap_total_bytes: unsigned(row.get(13)?),
+        disk_total_bytes: unsigned(row.get(14)?),
+        created_at_ms: unsigned(row.get(15)?),
+        updated_at_ms: unsigned(row.get(16)?),
+    })
+}
+
+const LATEST_STATUSES_SQL: &str = "SELECT s.node_id, s.received_at_ms, s.uptime_seconds,
+                s.cpu_usage_percent, s.load_one, s.load_five, s.load_fifteen,
+                s.memory_total_bytes, s.memory_used_bytes, s.swap_total_bytes,
+                s.swap_used_bytes, s.disk_total_bytes, s.disk_used_bytes,
+                s.network_receive_bytes_per_second, s.network_transmit_bytes_per_second,
+                s.network_total_received_bytes, s.network_total_transmitted_bytes,
+                s.process_count, s.extensions
+         FROM nodes n
+         JOIN snapshots s ON s.id = (
+            SELECT s2.id FROM snapshots s2 WHERE s2.node_id = n.id
+            ORDER BY s2.received_at_ms DESC, s2.id DESC LIMIT 1
+         )
+         WHERE n.id IN (SELECT value FROM json_each(?1))";
+
+fn query_latest_statuses(
+    connection: &Connection,
+    ids: &str,
+    clock: &DashboardClock,
+) -> Result<HashMap<String, (DashboardStatus, Value)>, StorageError> {
+    let mut statement = connection.prepare_cached(LATEST_STATUSES_SQL)?;
+    let rows = statement.query_map([ids], |row| {
+        let last_seen_at_ms = unsigned(row.get::<_, i64>(1)?);
+        Ok((
+            row.get::<_, String>(0)?,
+            DashboardStatus {
+                received_at_ms: last_seen_at_ms,
+                uptime_seconds: unsigned(row.get(2)?),
+                cpu_usage_percent: row.get(3)?,
+                load_one: row.get(4)?,
+                load_five: row.get(5)?,
+                load_fifteen: row.get(6)?,
+                memory_total_bytes: unsigned(row.get(7)?),
+                memory_used_bytes: unsigned(row.get(8)?),
+                swap_total_bytes: unsigned(row.get(9)?),
+                swap_used_bytes: unsigned(row.get(10)?),
+                disk_total_bytes: unsigned(row.get(11)?),
+                disk_used_bytes: unsigned(row.get(12)?),
+                network_receive_bytes_per_second: unsigned(row.get(13)?),
+                network_transmit_bytes_per_second: unsigned(row.get(14)?),
+                network_total_received_bytes: unsigned(row.get(15)?),
+                network_total_transmitted_bytes: unsigned(row.get(16)?),
+                process_count: row.get::<_, Option<i64>>(17)?.map(unsigned),
+                online: clock.now.saturating_sub(last_seen_at_ms) <= clock.offline_ms,
+            },
+            row.get::<_, String>(18)?,
+        ))
+    })?;
+    let mut statuses = HashMap::new();
+    for row in rows {
+        let (node_id, status, raw) = row?;
+        let ext = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidInput("invalid snapshot extensions"))?;
+        statuses.insert(node_id, (status, ext));
+    }
+    for (summary, last_seen) in rollups::latest_minutes(connection, ids)? {
+        let value = summary.last;
+        let integer = |key: &str| value[key].as_u64().unwrap_or(0);
+        let number = |key: &str| value[key].as_f64().unwrap_or(0.0);
+        let node_id = value["client"].as_str().unwrap_or_default().to_owned();
+        let status = DashboardStatus {
+            received_at_ms: summary.last_received,
+            uptime_seconds: integer("uptime"),
+            cpu_usage_percent: number("cpu"),
+            load_one: number("load"),
+            load_five: number("load5"),
+            load_fifteen: number("load15"),
+            memory_total_bytes: integer("ram_total"),
+            memory_used_bytes: integer("ram"),
+            swap_total_bytes: integer("swap_total"),
+            swap_used_bytes: integer("swap"),
+            disk_total_bytes: integer("disk_total"),
+            disk_used_bytes: integer("disk"),
+            network_receive_bytes_per_second: integer("net_in"),
+            network_transmit_bytes_per_second: integer("net_out"),
+            network_total_received_bytes: integer("net_total_down"),
+            network_total_transmitted_bytes: integer("net_total_up"),
+            process_count: value["process"].as_u64(),
+            online: last_seen
+                .is_some_and(|seen| clock.now.saturating_sub(seen) <= clock.offline_ms),
+        };
+        statuses.insert(node_id, (status, value["extensions"].clone()));
+    }
+    Ok(statuses)
+}
+
+fn snapshot_row(row: &Row<'_>, full: bool) -> rusqlite::Result<Value> {
+    let mut value = json!({
+        "cpu": row.get::<_, f64>(3)?,
+        "gpu": Value::Null,
+        "ram": unsigned(row.get(4)?),
+        "ram_total": unsigned(row.get(5)?),
+        "swap": unsigned(row.get(6)?),
+        "swap_total": unsigned(row.get(7)?),
+        "load": row.get::<_, f64>(8)?,
+        "temp": Value::Null,
+        "disk": unsigned(row.get(11)?),
+        "disk_total": unsigned(row.get(12)?),
+        "net_in": unsigned(row.get(13)?),
+        "net_out": unsigned(row.get(14)?),
+        "net_total_down": unsigned(row.get(15)?),
+        "net_total_up": unsigned(row.get(16)?),
+        "process": row.get::<_, Option<i64>>(17)?.map(unsigned),
+        "connections": Value::Null,
+        "connections_udp": Value::Null
+    });
+    let raw: String = row.get(18)?;
+    let data: Value = serde_json::from_str(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    crate::control::apply_extensions(&data, &mut value);
+    if full {
+        let received_at = unsigned(row.get(1)?);
+        value["time"] = json!(format_timestamp(received_at));
+        let collected_at = unsigned(row.get(2)?);
+        value["client"] = json!(row.get::<_, String>(0)?);
+        value["collected_time"] = json!(format_timestamp(collected_at));
+        value["clock_skew_ms"] = json!(signed_difference(received_at, collected_at));
+        value["load5"] = json!(row.get::<_, f64>(9)?);
+        value["load15"] = json!(row.get::<_, f64>(10)?);
+        value["extensions"] = data;
+        value["uptime"] = json!(unsigned(row.get(19)?));
+    }
+    Ok(value)
+}
+
+fn initialize_fresh_schema(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
+        "CREATE TABLE nodes (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            agent_version TEXT NOT NULL,
+            operating_system TEXT NOT NULL DEFAULT '',
+            kernel_version TEXT NOT NULL DEFAULT '',
+            architecture TEXT NOT NULL DEFAULT '',
+            cpu_name TEXT NOT NULL DEFAULT '',
+            cpu_cores INTEGER NOT NULL DEFAULT 1,
+            virtualization TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
+            node_group TEXT NOT NULL DEFAULT '',
+            memory_total_bytes INTEGER NOT NULL DEFAULT 0,
+            swap_total_bytes INTEGER NOT NULL DEFAULT 0,
+            disk_total_bytes INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            disabled_at_ms INTEGER
+        );
+        CREATE TABLE enrollment_tokens (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            consumed_at_ms INTEGER,
+            node_id TEXT UNIQUE REFERENCES nodes(id) ON DELETE SET NULL
+        );
+        CREATE TABLE audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            happened_at_ms INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            subject TEXT NOT NULL
+        );
+        CREATE INDEX audit_events_time ON audit_events(happened_at_ms DESC);
+        CREATE TABLE main.storage_identity (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            store_id TEXT NOT NULL
+        );",
+    )?;
+    crate::control::create_schema(&transaction)?;
+    crate::auth::migrate(&transaction)?;
+    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::ReturnRoute)?;
+    crate::ip_info::migrate(&transaction)?;
+    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::IpUnlock)?;
+    transaction.execute_batch(metrics::SCHEMA)?;
+    let identity = Uuid::new_v4().to_string();
+    transaction.execute(
+        "INSERT INTO main.storage_identity VALUES(1, ?1)",
+        [&identity],
+    )?;
+    transaction.execute(
+        "INSERT INTO metrics.storage_identity VALUES(1, ?1)",
+        [&identity],
+    )?;
+    transaction.pragma_update(Some("main"), "user_version", SCHEMA_VERSION)?;
+    transaction.pragma_update(
+        Some("metrics"),
+        "user_version",
+        metrics::METRICS_SCHEMA_VERSION,
+    )?;
+    transaction.commit()
+}
+
+fn insert_audit_transaction(
+    transaction: &Transaction<'_>,
+    now_ms: u64,
+    action: &str,
+    subject: &str,
+) -> Result<(), StorageError> {
+    transaction.execute(
+        "INSERT INTO audit_events (happened_at_ms, action, subject) VALUES (?1, ?2, ?3)",
+        params![to_i64(now_ms)?, action, subject],
+    )?;
+    Ok(())
+}
+
+fn prepare_database_path(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+        set_private_directory_permissions(parent)?;
+    }
+    if path.exists() {
+        ensure_private_file(path, "database")?;
+        return Ok(());
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    return Err("Senlun Service database storage is supported only on Unix platforms".into());
+    #[cfg(unix)]
+    {
+        options.open(path)?;
+        ensure_private_file(path, "database")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_directory_permissions(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_private_directory_permissions(_path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    Err("Senlun Service database storage is supported only on Unix platforms".into())
+}
+
+#[cfg(unix)]
+fn ensure_private_file(path: &Path, description: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{description} {} must have mode 0600 or stricter; fix permissions before starting Senlun",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_file(
+    _path: &Path,
+    _description: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    Err("Senlun Service database storage is supported only on Unix platforms".into())
+}
+
+#[cfg(unix)]
+fn online_backup(source: &Connection, target: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("backup path must end in a valid UTF-8 file name")?;
+    let temporary = target.with_file_name(format!(".{target_name}.partial"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    // A pre-existing temporary path is not ours to clean up on failure.
+    drop(options.open(&temporary)?);
+    let backup_result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut destination = Connection::open(&temporary)?;
+        destination.busy_timeout(Duration::from_secs(5))?;
+        {
+            let backup = Backup::new(source, &mut destination)?;
+            backup.run_to_completion(128, Duration::from_millis(10), None)?;
+        }
+        // Publish a standalone snapshot, not a WAL-mode file that may require
+        // creating sidecars when opened read-only on another SQLite runtime.
+        let journal: String =
+            destination.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        if journal != "delete" {
+            return Err("SQLite backup could not be finalized without WAL sidecars".into());
+        }
+        let integrity: String =
+            destination.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(format!("SQLite backup integrity check failed: {integrity}").into());
+        }
+        drop(destination);
+        ensure_private_file(&temporary, "database backup")?;
+        fs::File::open(&temporary)?.sync_all()?;
+        fs::hard_link(&temporary, target)?;
+        fs::remove_file(&temporary)?;
+        ensure_private_file(target, "database backup")?;
+        fs::File::open(containing_directory(target))?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = backup_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn online_backup(_source: &Connection, _target: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    Err("Senlun Service database backups are supported only on Unix platforms".into())
+}
+
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn backup_path(path: &Path) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("database path must end in a valid UTF-8 file name")?;
+    Ok(path.with_file_name(format!(
+        "{file_name}.backup-{timestamp}-{}",
+        Uuid::new_v4().simple()
+    )))
+}
+
+pub(crate) fn unix_time_ms() -> Result<u64, StorageError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StorageError::Database(rusqlite::Error::InvalidQuery))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| StorageError::Database(rusqlite::Error::InvalidQuery))
+}
+
+fn to_i64(value: u64) -> Result<i64, StorageError> {
+    value
+        .try_into()
+        .map_err(|_| StorageError::Database(rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX)))
+}
+
+pub(crate) fn format_timestamp(timestamp_ms: u64) -> String {
+    let nanos = i128::from(timestamp_ms) * 1_000_000;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .and_then(|timestamp| timestamp.format(&Rfc3339).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn hash_token(token: &str) -> String {
+    let mut encoded = String::with_capacity(64);
+    for byte in Sha256::digest(token.as_bytes()) {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+pub(crate) fn signed_difference(left: u64, right: u64) -> i64 {
+    let difference = i128::from(left) - i128::from(right);
+    difference
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+        .try_into()
+        .unwrap_or_else(|_| {
+            if difference.is_negative() {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        })
+}
+
+fn new_agent_token() -> String {
+    format!(
+        "senlun_agent_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DashboardClient {
+    id: String,
+    name: String,
+    agent_version: String,
+    operating_system: String,
+    kernel_version: String,
+    architecture: String,
+    cpu_name: String,
+    cpu_cores: u32,
+    virtualization: String,
+    region: String,
+    group: String,
+    memory_total_bytes: u64,
+    swap_total_bytes: u64,
+    disk_total_bytes: u64,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+impl DashboardClient {
+    fn emerald_value(&self) -> Value {
+        json!({
+            "uuid": self.id,
+            "name": self.name,
+            "cpu_name": self.cpu_name,
+            "virtualization": self.virtualization,
+            "arch": self.architecture,
+            "cpu_cores": self.cpu_cores,
+            "os": self.operating_system,
+            "kernel_version": self.kernel_version,
+            "gpu_name": "",
+            "region": self.region,
+            "public_remark": "",
+            "mem_total": self.memory_total_bytes,
+            "swap_total": self.swap_total_bytes,
+            "disk_total": self.disk_total_bytes,
+            "version": self.agent_version,
+            "weight": 0,
+            "price": 0,
+            "billing_cycle": 0,
+            "auto_renewal": false,
+            "currency": "USD",
+            "expired_at": "",
+            "group": self.group,
+            "tags": "",
+            "hidden": false,
+            "traffic_limit": 0,
+            "traffic_limit_type": "sum",
+            "created_at": format_timestamp(self.created_at_ms),
+            "updated_at": format_timestamp(self.updated_at_ms)
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DashboardStatus {
+    received_at_ms: u64,
+    uptime_seconds: u64,
+    cpu_usage_percent: f64,
+    load_one: f64,
+    load_five: f64,
+    load_fifteen: f64,
+    memory_total_bytes: u64,
+    memory_used_bytes: u64,
+    swap_total_bytes: u64,
+    swap_used_bytes: u64,
+    disk_total_bytes: u64,
+    disk_used_bytes: u64,
+    network_receive_bytes_per_second: u64,
+    network_transmit_bytes_per_second: u64,
+    network_total_received_bytes: u64,
+    network_total_transmitted_bytes: u64,
+    process_count: Option<u64>,
+    online: bool,
+}
+
+impl DashboardStatus {
+    fn emerald_value(&self) -> Value {
+        json!({
+            "time": format_timestamp(self.received_at_ms),
+            "cpu": self.cpu_usage_percent,
+            "gpu": Value::Null,
+            "ram": self.memory_used_bytes,
+            "ram_total": self.memory_total_bytes,
+            "swap": self.swap_used_bytes,
+            "swap_total": self.swap_total_bytes,
+            "load": self.load_one,
+            "load5": self.load_five,
+            "load15": self.load_fifteen,
+            "temp": Value::Null,
+            "disk": self.disk_used_bytes,
+            "disk_total": self.disk_total_bytes,
+            "net_in": self.network_receive_bytes_per_second,
+            "net_out": self.network_transmit_bytes_per_second,
+            "net_total_up": self.network_total_transmitted_bytes,
+            "net_total_down": self.network_total_received_bytes,
+            "process": self.process_count,
+            "connections": Value::Null,
+            "connections_udp": Value::Null,
+            "online": self.online,
+            "uptime": self.uptime_seconds
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use senlun_protocol::PROTOCOL_VERSION;
+    use tempfile::{TempDir, tempdir};
+
+    fn sample(sample_id: String, collected_at: u64) -> SystemSnapshot {
+        SystemSnapshot {
+            protocol_version: PROTOCOL_VERSION,
+            sample_id,
+            collected_at_unix_ms: collected_at,
+            host_name: Some("test-node".to_owned()),
+            agent_version: "test".to_owned(),
+            operating_system: "Linux".to_owned(),
+            kernel_version: "6.0".to_owned(),
+            architecture: "x86_64".to_owned(),
+            cpu_name: "Test CPU".to_owned(),
+            cpu_cores: 2,
+            virtualization: "kvm".to_owned(),
+            region: "SG".to_owned(),
+            group: "test".to_owned(),
+            uptime_seconds: 100,
+            cpu_usage_percent: 12.5,
+            load_one: 0.1,
+            load_five: 0.2,
+            load_fifteen: 0.3,
+            memory_total_bytes: 1_024,
+            memory_used_bytes: 512,
+            swap_total_bytes: 256,
+            swap_used_bytes: 0,
+            disk_total_bytes: 4_096,
+            disk_used_bytes: 1_024,
+            network_receive_bytes_per_second: 10,
+            network_transmit_bytes_per_second: 20,
+            network_total_received_bytes: 100,
+            network_total_transmitted_bytes: 200,
+            process_count: None,
+            tcp_connection_count: None,
+            udp_connection_count: None,
+            gpus: None,
+        }
+    }
+
+    fn request() -> EnrollmentRequest {
+        EnrollmentRequest {
+            protocol_version: PROTOCOL_VERSION,
+            node_name: "test-node".to_owned(),
+            agent_version: "test".to_owned(),
+            region: "SG".to_owned(),
+            group: "test".to_owned(),
+        }
+    }
+
+    fn enrolled_storage() -> (TempDir, Storage, EnrollmentResponse) {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        let enrollment = storage.create_enrollment(600, 10_000).unwrap();
+        let credentials = storage
+            .enroll(&request(), &hash_token(&enrollment.token), 10, 11_000)
+            .unwrap();
+        (directory, storage, credentials)
+    }
+
+    #[test]
+    fn reporting_inspection_binds_current_credential_and_service_timestamps() {
+        let (_directory, storage, original) = enrolled_storage();
+        let before = storage
+            .inspect_node_reporting(&original.node_id, &original.agent_token, 12_000)
+            .unwrap();
+        assert_eq!(before.rotated_at_unix_ms, None);
+        assert_eq!(before.last_seen_at_unix_ms, None);
+        storage
+            .ingest(
+                &hash_token(&original.agent_token),
+                &sample(Uuid::new_v4().to_string(), 13_000),
+                13_000,
+            )
+            .unwrap();
+        let token = storage
+            .rotate_node_token(&original.node_id, 14_000)
+            .unwrap();
+        assert!(matches!(
+            storage.inspect_node_reporting(&original.node_id, &original.agent_token, 15_000),
+            Err(StorageError::Unauthorized)
+        ));
+        let retained = storage
+            .inspect_node_reporting(&original.node_id, &token, 15_000)
+            .unwrap();
+        assert_eq!(retained.rotated_at_unix_ms, Some(14_000));
+        assert_eq!(retained.last_seen_at_unix_ms, Some(13_000));
+        storage
+            .ingest(
+                &hash_token(&token),
+                &sample(Uuid::new_v4().to_string(), 16_000),
+                16_000,
+            )
+            .unwrap();
+        let changes = storage.connection().unwrap().total_changes();
+        let reporting = storage
+            .inspect_node_reporting(&original.node_id, &token, 17_000)
+            .unwrap();
+        assert_eq!(reporting.node_id, original.node_id);
+        assert_eq!(reporting.observed_at_unix_ms, 17_000);
+        assert_eq!(reporting.rotated_at_unix_ms, Some(14_000));
+        assert_eq!(reporting.last_seen_at_unix_ms, Some(16_000));
+        assert_eq!(storage.connection().unwrap().total_changes(), changes);
+        let encoded = serde_json::to_string(&reporting).unwrap();
+        assert!(!encoded.contains(&token));
+        assert!(!encoded.contains(&hash_token(&token)));
+        let next = storage
+            .rotate_node_token(&original.node_id, 18_000)
+            .unwrap();
+        assert!(matches!(
+            storage.inspect_node_reporting(&original.node_id, &token, 19_000),
+            Err(StorageError::Unauthorized)
+        ));
+        assert_eq!(
+            storage
+                .inspect_node_reporting(&original.node_id, &next, 19_000)
+                .unwrap()
+                .rotated_at_unix_ms,
+            Some(18_000)
+        );
+        storage.revoke_node(&original.node_id, 20_000).unwrap();
+        assert!(matches!(
+            storage.inspect_node_reporting(&original.node_id, &next, 21_000),
+            Err(StorageError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn discovered_region_updates_existing_node_and_dashboard_without_reenrollment() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("senlun.db");
+        let storage = Storage::open(&path, 64 * 1024 * 1024).unwrap();
+        let enrollment = storage.create_enrollment(600, 10_000).unwrap();
+        let mut enrollment_request = request();
+        enrollment_request.region.clear();
+        let credentials = storage
+            .enroll(
+                &enrollment_request,
+                &hash_token(&enrollment.token),
+                10,
+                11_000,
+            )
+            .unwrap();
+        let token = hash_token(&credentials.agent_token);
+        assert_eq!(
+            storage.emerald_dashboard(90, 10, None).unwrap().dashboard()["clients"]
+                [&credentials.node_id]["region"],
+            ""
+        );
+
+        for (index, region) in ["", "US", "JP"].into_iter().enumerate() {
+            let mut snapshot = sample(Uuid::new_v4().to_string(), 20_000);
+            snapshot.region = region.to_owned();
+            storage
+                .ingest(
+                    &token,
+                    &snapshot,
+                    20_000 + u64::try_from(index).unwrap() * 5_000,
+                )
+                .unwrap();
+            let dashboard = storage.emerald_dashboard(90, 10, None).unwrap().dashboard();
+            assert_eq!(dashboard["clients"].as_object().unwrap().len(), 1);
+            assert_eq!(dashboard["clients"][&credentials.node_id]["region"], region);
+        }
+
+        drop(storage);
+        let reopened = Storage::open(&path, 64 * 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened
+                .emerald_dashboard(90, 10, None)
+                .unwrap()
+                .dashboard()["clients"][&credentials.node_id]["region"],
+            "JP"
+        );
+    }
+
+    #[test]
+    fn credentials_use_durable_wal_commits() {
+        let (_directory, storage, _credentials) = enrolled_storage();
+        let connection = storage.connection().unwrap();
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            synchronous, 2,
+            "FULL synchronization is required for credential lifecycle durability"
+        );
+        let metrics_sync: i64 = connection
+            .query_row("PRAGMA metrics.synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(metrics_sync, 2, "acknowledged samples must remain durable");
+    }
+
+    #[test]
+    fn ordinary_samples_do_not_write_the_control_database() {
+        let (directory, storage, credentials) = enrolled_storage();
+        let token = hash_token(&credentials.agent_token);
+        storage
+            .ingest(&token, &sample(Uuid::new_v4().to_string(), 20_000), 20_000)
+            .unwrap();
+        let observer = Connection::open(directory.path().join("senlun.db")).unwrap();
+        let version = || {
+            observer
+                .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = version();
+        for index in 1..=10 {
+            let now = 20_000 + index * 1000;
+            let mut snapshot = sample(Uuid::new_v4().to_string(), now);
+            snapshot.network_total_received_bytes += index;
+            storage.ingest(&token, &snapshot, now).unwrap();
+        }
+        assert_eq!(
+            version(),
+            before,
+            "routine samples must not dirty main pages"
+        );
+        let db = storage.connection().unwrap();
+        let seen: i64 = db
+            .query_row(
+                "SELECT last_seen_at_ms FROM node_state WHERE node_id=?1",
+                [&credentials.node_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, 30_000);
+        drop(db);
+        let mut changed = sample(Uuid::new_v4().to_string(), 31_000);
+        changed.region = "JP".into();
+        storage.ingest(&token, &changed, 31_000).unwrap();
+        assert_ne!(
+            version(),
+            before,
+            "actual metadata changes must remain persistent"
+        );
+    }
+
+    #[test]
+    fn latest_status_lookup_does_not_scan_snapshot_history() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let mut connection = storage.connection().unwrap();
+        let transaction = connection.transaction().unwrap();
+        for index in 0..1_000_i64 {
+            insert_snapshot(
+                &transaction,
+                &credentials.node_id,
+                &sample(Uuid::new_v4().to_string(), 1),
+                20_000 + index * 5_000,
+            )
+            .unwrap();
+        }
+        transaction.commit().unwrap();
+        let mut statement = connection.prepare(LATEST_STATUSES_SQL).unwrap();
+        let received = statement
+            .query_map([json!([credentials.node_id]).to_string()], |row| {
+                row.get::<_, i64>(1)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(received, vec![5_015_000]);
+        assert!(
+            statement.get_status(rusqlite::StatementStatus::FullscanStep) < 10,
+            "latest status must seek by node, not walk snapshot history"
+        );
+    }
+
+    #[test]
+    fn enrollment_inspection_retains_exact_association_without_credentials() {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        let first = storage.create_enrollment(60, 1_000).unwrap();
+        let second = storage.create_enrollment(60, 1_000).unwrap();
+        let original = storage
+            .enroll(&request(), &hash_token(&first.token), 10, 2_000)
+            .unwrap();
+        // Identical display names must not confuse the persisted association.
+        let other = storage
+            .enroll(&request(), &hash_token(&second.token), 10, 2_000)
+            .unwrap();
+        storage
+            .ingest(
+                &hash_token(&original.agent_token),
+                &sample(Uuid::new_v4().to_string(), 3_000),
+                3_000,
+            )
+            .unwrap();
+        let changes = storage.connection().unwrap().total_changes();
+        let record = storage.inspect_enrollment(&first.id).unwrap();
+        assert_eq!(record.node_id.as_deref(), Some(original.node_id.as_str()));
+        assert_eq!(record.consumed_at_unix_ms, Some(2_000));
+        assert_eq!(record.expires_at_unix_ms, 61_000);
+        assert!(record.node_active);
+        assert_eq!(storage.connection().unwrap().total_changes(), changes);
+        assert_eq!(
+            storage.inspect_enrollment(&second.id).unwrap().node_id,
+            Some(other.node_id)
+        );
+        let encoded = serde_json::to_string(&record).unwrap();
+        for secret in [
+            first.token.clone(),
+            original.agent_token.clone(),
+            hash_token(&first.token),
+            hash_token(&original.agent_token),
+        ] {
+            assert!(!encoded.contains(&secret));
+        }
+        assert!(!encoded.contains("token"));
+
+        let rotated = storage
+            .rotate_node_token(&original.node_id, 70_000)
+            .unwrap();
+        assert_eq!(
+            storage.inspect_enrollment(&first.id).unwrap().node_id,
+            Some(original.node_id.clone())
+        );
+        assert!(matches!(
+            storage.ingest(
+                &hash_token(&original.agent_token),
+                &sample(Uuid::new_v4().to_string(), 71_000),
+                71_000
+            ),
+            Err(StorageError::Unauthorized)
+        ));
+        storage
+            .ingest(
+                &hash_token(&rotated),
+                &sample(Uuid::new_v4().to_string(), 71_000),
+                71_000,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .history(&original.node_id, 1, 10, 72_000)
+                .unwrap()
+                .records
+                .len(),
+            2
+        );
+        storage.revoke_node(&original.node_id, 73_000).unwrap();
+        assert!(matches!(
+            storage.ingest(
+                &hash_token(&rotated),
+                &sample(Uuid::new_v4().to_string(), 73_500),
+                73_500
+            ),
+            Err(StorageError::Unauthorized)
+        ));
+        let revoked = storage.inspect_enrollment(&first.id).unwrap();
+        assert_eq!(revoked.node_id, Some(original.node_id.clone()));
+        assert!(!revoked.node_active);
+        storage.delete_node(&original.node_id, 74_000).unwrap();
+        let deleted = storage.inspect_enrollment(&first.id).unwrap();
+        assert!(deleted.node_id.is_none());
+        assert!(!deleted.node_active);
+        assert_eq!(deleted.consumed_at_unix_ms, Some(2_000));
+        let events = storage.audit_events(20).unwrap();
+        for action in ["node.token.rotate", "node.revoke", "node.delete"] {
+            assert!(
+                events.iter().any(|event| event.action == action),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn enrolled_node_retirement_is_atomic_and_replayable() {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+        let first = storage.create_enrollment(60, 1_000).unwrap();
+        let second = storage.create_enrollment(60, 1_000).unwrap();
+        let unused = storage.create_enrollment(60, 1_000).unwrap();
+        let original = storage
+            .enroll(&request(), &hash_token(&first.token), 10, 2_000)
+            .unwrap();
+        storage
+            .enroll(&request(), &hash_token(&second.token), 10, 2_000)
+            .unwrap();
+        storage
+            .ingest(
+                &hash_token(&original.agent_token),
+                &sample(Uuid::new_v4().to_string(), 3_000),
+                3_000,
+            )
+            .unwrap();
+        assert!(
+            storage
+                .retire_enrollments(std::slice::from_ref(&unused.id), 4_000)
+                .is_err()
+        );
+        assert!(
+            storage
+                .retire_enrollments(&[first.id.clone(), second.id.clone()], 4_000)
+                .is_err()
+        );
+        assert!(storage.inspect_enrollment(&first.id).unwrap().node_active);
+        assert!(storage.inspect_enrollment(&second.id).unwrap().node_active);
+        let ids = [first.id.clone(), unused.id.clone()];
+        let retired = storage.retire_enrollments(&ids, 5_000).unwrap();
+        assert_eq!(retired.node_id, original.node_id);
+        assert_eq!(retired.disabled_at_unix_ms, 5_000);
+        let replay = storage.retire_enrollments(&ids, 6_000).unwrap();
+        assert_eq!(replay.node_id, retired.node_id);
+        assert_eq!(replay.disabled_at_unix_ms, retired.disabled_at_unix_ms);
+        assert_eq!(
+            storage
+                .inspect_enrollment(&unused.id)
+                .unwrap()
+                .expires_at_unix_ms,
+            5_000
+        );
+        assert!(!storage.inspect_enrollment(&first.id).unwrap().node_active);
+        assert!(storage.inspect_enrollment(&second.id).unwrap().node_active);
+        let samples: i64 = storage
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM snapshots WHERE node_id=?1",
+                [&retired.node_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(samples, 1);
+    }
+
+    #[test]
+    fn enrollment_is_expiring_single_use_and_revocable() {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("senlun.db"), 64 * 1024 * 1024).unwrap();
+
+        let expired = storage.create_enrollment(60, 1_000).unwrap();
+        assert!(matches!(
+            storage.enroll(&request(), &hash_token(&expired.token), 10, 62_000),
+            Err(StorageError::InvalidEnrollment)
+        ));
+
+        let revoked = storage.create_enrollment(60, 2_000).unwrap();
+        let unused = storage.inspect_enrollment(&revoked.id).unwrap();
+        assert!(unused.node_id.is_none() && !unused.node_active);
+        storage.revoke_enrollment(&revoked.id, 3_000).unwrap();
+        assert_eq!(
+            storage
+                .inspect_enrollment(&revoked.id)
+                .unwrap()
+                .expires_at_unix_ms,
+            3_000
+        );
+        assert!(matches!(
+            storage.inspect_enrollment("missing' OR 1=1 --"),
+            Err(StorageError::NotFound)
+        ));
+        assert!(matches!(
+            storage.enroll(&request(), &hash_token(&revoked.token), 10, 4_000),
+            Err(StorageError::InvalidEnrollment)
+        ));
+
+        let usable = storage.create_enrollment(60, 5_000).unwrap();
+        storage
+            .enroll(&request(), &hash_token(&usable.token), 10, 6_000)
+            .unwrap();
+        assert!(matches!(
+            storage.enroll(&request(), &hash_token(&usable.token), 10, 7_000),
+            Err(StorageError::InvalidEnrollment)
+        ));
+    }
+
+    #[test]
+    fn server_receive_time_controls_ordering_and_idempotency() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let token = hash_token(&credentials.agent_token);
+        let duplicate_id = Uuid::new_v4().to_string();
+        storage
+            .ingest(&token, &sample(duplicate_id.clone(), 999_999_999), 20_000)
+            .unwrap();
+        storage
+            .ingest(&token, &sample(duplicate_id, 1), 25_000)
+            .unwrap();
+        storage
+            .ingest(&token, &sample(Uuid::new_v4().to_string(), 1), 25_000)
+            .unwrap();
+
+        let series = storage
+            .history(&credentials.node_id, 1, 10, 30_000)
+            .unwrap();
+        assert_eq!(series.records.len(), 2);
+        assert_eq!(series.records[0]["time"], json!(format_timestamp(20_000)));
+        assert_eq!(series.records[1]["time"], json!(format_timestamp(25_000)));
+    }
+
+    #[test]
+    fn retention_uses_receive_time_not_agent_clock() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let token = hash_token(&credentials.agent_token);
+        storage
+            .ingest(
+                &token,
+                &sample(Uuid::new_v4().to_string(), u64::MAX / 2),
+                10_000,
+            )
+            .unwrap();
+        storage
+            .ingest(&token, &sample(Uuid::new_v4().to_string(), 1), 86_410_001)
+            .unwrap();
+        let count: i64 = storage
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn retention_maintenance_recovers_from_the_sqlite_page_limit() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let token_hash = hash_token(&credentials.agent_token);
+        let mut received_at = 100_000_u64;
+        for _ in 0..200 {
+            storage
+                .ingest(
+                    &token_hash,
+                    &sample(Uuid::new_v4().to_string(), received_at),
+                    received_at,
+                )
+                .unwrap();
+            received_at += 5_000;
+        }
+        {
+            let connection = storage.connection().unwrap();
+            connection
+                .execute_batch("PRAGMA metrics.wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let page_count: i64 = connection
+                .query_row("PRAGMA metrics.page_count", [], |row| row.get(0))
+                .unwrap();
+            connection
+                .pragma_update(Some("metrics"), "max_page_count", page_count)
+                .unwrap();
+        }
+
+        let full_at = (0..2_000)
+            .find_map(|_| {
+                let candidate_time = received_at;
+                received_at += 5_000;
+                match storage.ingest(
+                    &token_hash,
+                    &sample(Uuid::new_v4().to_string(), candidate_time),
+                    candidate_time,
+                ) {
+                    Ok(()) => None,
+                    Err(StorageError::Database(rusqlite::Error::SqliteFailure(code, _)))
+                        if code.code == rusqlite::ErrorCode::DiskFull =>
+                    {
+                        Some(candidate_time)
+                    }
+                    Err(error) => panic!("unexpected ingestion error: {error}"),
+                }
+            })
+            .expect("database should reach its configured page limit");
+
+        let recovered_at = full_at + 86_400_001;
+        storage.prune_expired(recovered_at, 1).unwrap();
+        storage
+            .ingest(
+                &token_hash,
+                &sample(Uuid::new_v4().to_string(), recovered_at),
+                recovered_at,
+            )
+            .unwrap();
+        let remaining: (i64, i64) = storage
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*), MAX(received_at_ms) FROM snapshots",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(remaining, (1, i64::try_from(recovered_at).unwrap()));
+    }
+
+    #[test]
+    fn history_downsampling_covers_entire_window() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let token = hash_token(&credentials.agent_token);
+        for index in 0..20_u64 {
+            storage
+                .ingest(
+                    &token,
+                    &sample(Uuid::new_v4().to_string(), 900_000 - index),
+                    100_000 + index * 5_000,
+                )
+                .unwrap();
+        }
+        let series = storage
+            .history(&credentials.node_id, 1, 5, 200_000)
+            .unwrap();
+        assert!(series.coverage.downsampled);
+        assert_eq!(series.coverage.source_points, 20);
+        assert!(series.records.len() <= 5);
+        assert_eq!(series.coverage.actual_start_unix_ms, Some(100_000));
+        assert_eq!(series.coverage.actual_end_unix_ms, Some(195_000));
+        assert_eq!(
+            series.records.last().unwrap()["time"],
+            json!(format_timestamp(195_000))
+        );
+    }
+
+    #[test]
+    fn lifecycle_changes_roll_back_when_audit_insertion_fails() {
+        let (_directory, storage, credentials) = enrolled_storage();
+        let enrollment = storage.create_enrollment(600, 12_000).unwrap();
+        let original_token_hash = hash_token(&credentials.agent_token);
+        let (enrollment_count, enrollment_expiry, node_updated_at) = {
+            let connection = storage.connection().unwrap();
+            let count = connection
+                .query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            let expiry = connection
+                .query_row(
+                    "SELECT expires_at_ms FROM enrollment_tokens WHERE id = ?1",
+                    params![enrollment.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            let updated_at = connection
+                .query_row(
+                    "SELECT updated_at_ms FROM nodes WHERE id = ?1",
+                    params![credentials.node_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_audit_insert
+                     BEFORE INSERT ON audit_events
+                     BEGIN
+                       SELECT RAISE(ABORT, 'injected audit failure');
+                     END;",
+                )
+                .unwrap();
+            (count, expiry, updated_at)
+        };
+
+        assert!(storage.create_enrollment(600, 20_000).is_err());
+        assert!(storage.revoke_enrollment(&enrollment.id, 20_000).is_err());
+        assert!(
+            storage
+                .rotate_node_token(&credentials.node_id, 20_000)
+                .is_err()
+        );
+        assert!(storage.revoke_node(&credentials.node_id, 20_000).is_err());
+
+        let connection = storage.connection().unwrap();
+        let current_enrollment_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let current_enrollment_expiry: i64 = connection
+            .query_row(
+                "SELECT expires_at_ms FROM enrollment_tokens WHERE id = ?1",
+                params![enrollment.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (current_token_hash, current_updated_at, disabled_at): (String, i64, Option<i64>) =
+            connection
+                .query_row(
+                    "SELECT token_hash, updated_at_ms, disabled_at_ms FROM nodes WHERE id = ?1",
+                    params![credentials.node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(current_enrollment_count, enrollment_count);
+        assert_eq!(current_enrollment_expiry, enrollment_expiry);
+        assert_eq!(current_token_hash, original_token_hash);
+        assert_eq!(current_updated_at, node_updated_at);
+        assert_eq!(disabled_at, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_and_backups_have_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("senlun.db");
+        let storage = Storage::open(&database, 64 * 1024 * 1024).unwrap();
+        assert_eq!(
+            fs::metadata(&database).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backup = storage.backup().unwrap();
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for file in ["senlun.db", "senlun.metrics.db", "manifest.json"] {
+            assert_eq!(
+                fs::metadata(backup.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(storage);
+        assert!(Storage::open(&database, 64 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn backup_does_not_delete_an_existing_temporary_file() {
+        let directory = tempdir().unwrap();
+        let source = Connection::open_in_memory().unwrap();
+        source
+            .execute("CREATE TABLE sample(value INTEGER)", [])
+            .unwrap();
+        let target = directory.path().join("backup.db");
+        let temporary = directory.path().join(".backup.db.partial");
+        fs::write(&temporary, "preserve-existing-file").unwrap();
+        assert!(online_backup(&source, &target).is_err());
+        assert_eq!(
+            fs::read_to_string(&temporary).unwrap(),
+            "preserve-existing-file"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn wal_backup_is_a_standalone_read_only_file() {
+        let directory = tempdir().unwrap();
+        let source = Connection::open(directory.path().join("source.db")).unwrap();
+        source.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES(42);").unwrap();
+        let target = directory.path().join("backup.db");
+        online_backup(&source, &target).unwrap();
+        let backup =
+            Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(
+            backup
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "delete"
+        );
+        assert_eq!(
+            backup
+                .query_row("SELECT value FROM sample", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+        assert!(!directory.path().join("backup.db-wal").exists());
+        assert!(!directory.path().join("backup.db-shm").exists());
+    }
+
+    #[test]
+    fn fresh_database_initializes_current_schema_and_rejects_legacy_versions() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("senlun.db");
+        let storage = Storage::open(&database, 64 * 1024 * 1024).unwrap();
+        let settings = storage.settings().unwrap();
+        assert_eq!(settings.site_name, "Senlun");
+        assert!(settings.private_site);
+        {
+            let connection = storage.connection().unwrap();
+            let control_version: i64 = connection
+                .query_row("PRAGMA main.user_version", [], |row| row.get(0))
+                .unwrap();
+            let metrics_version: i64 = connection
+                .query_row("PRAGMA metrics.user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(control_version, SCHEMA_VERSION);
+            assert_eq!(metrics_version, metrics::METRICS_SCHEMA_VERSION);
+        }
+        drop(storage);
+
+        let legacy_dir = tempdir().unwrap();
+        let legacy_db = legacy_dir.path().join("senlun.db");
+        prepare_database_path(&legacy_db).unwrap();
+        let conn = Connection::open(&legacy_db).unwrap();
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        drop(conn);
+        let error = Storage::open(&legacy_db, 64 * 1024 * 1024)
+            .err()
+            .expect("legacy schema should fail closed")
+            .to_string();
+        assert!(
+            error.contains("unsupported legacy database schema version"),
+            "unexpected error: {error}"
+        );
+    }
+}
