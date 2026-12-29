@@ -16,12 +16,11 @@ import {
   formatBytesWithConfig as formatBytes,
   formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatDateTime,
-  formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,
   getStatus,
 } from '@/utils/helper'
 import { getNodeDisplayTags } from '@/utils/nodeBadges'
-import { formatNodeExpiryDate, getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
+import { formatNodeExpiryDate, formatSelectedTrafficQuota, getDiskPercentage, getMemPercentage, getPriceTags, getRemainingTimeTagClass, hasRegion, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 
@@ -67,14 +66,7 @@ const trafficMode = computed(() => {
     return '流量计数方式未知'
   return localTrafficModes[props.node.traffic_limit_type] ?? '本地计数方式未知'
 })
-const selectedQuota = computed(() => {
-  const selection = selectedTraffic.value
-  if (selection?.status === 'unlimited')
-    return '∞'
-  return selection?.limit_bytes
-    ? formatTrafficQuota(selection.limit_bytes)
-    : '额度未知'
-})
+const selectedQuota = computed(() => formatSelectedTrafficQuota(selectedTraffic.value))
 const customTags = computed(() => getNodeDisplayTags(props.node.tags))
 </script>
 

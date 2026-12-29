@@ -110,6 +110,9 @@ test('release workflow retains draft permissions, identity gates and one publica
   assert.ok(binding.run.includes('$GITHUB_RUN_ATTEMPT'));
   assert.ok(binding.run.includes('.runDetails.metadata.invocationId = $invocation'));
   assert.ok(workflow.jobs['release-pr'].if.includes("pending_draft != 'true'"));
+  const pendingStep = workflow.jobs.prepare.steps.find((step) => step.id === 'pending');
+  assert.ok(pendingStep.run.includes('workflow_dispatch'));
+  assert.ok(pendingStep.run.includes('release_tag='));
   assert.ok(!/actions\/(?:upload|download)-artifact@/.test(text));
   assert.equal(workflow.env.DOCKER_BUILD_RECORD_UPLOAD, 'false');
   const agentPublish = readFileSync('scripts/publish-agent-draft.sh', 'utf8');
@@ -119,7 +122,9 @@ test('release workflow retains draft permissions, identity gates and one publica
   assert.equal(notify['continue-on-error'], true);
   assert.equal(notify.permissions.contents, 'read');
   assert.ok(notify.if.includes('!cancelled()'), 'notify-catalog must include !cancelled() because mutually exclusive needs jobs are skipped');
-  assert.ok(notify.if.includes("github.event_name == 'push'"));
+  assert.ok(!notify.if.includes("github.event_name == 'push'"), 'notify-catalog must also wake catalog after manual workflow_dispatch Service recovery');
+  assert.ok(notify.if.includes("needs.publish.result == 'success'"));
+  assert.ok(notify.if.includes("needs.recover-agent.result == 'success'"));
   assert.ok(notify.if.includes("github.repository == 'petauron/senlun'"));
   assert.ok(notify.if.includes("github.ref == 'refs/heads/main'"));
   const tokenStep = notify.steps.find((step) => step.uses?.startsWith('actions/create-github-app-token@'));
@@ -130,4 +135,231 @@ test('release workflow retains draft permissions, identity gates and one publica
   const dispatchStep = notify.steps.find((step) => step.run?.includes('repos/petauron/catalog/dispatches'));
   assert.ok(dispatchStep.run.includes('event_type=catalog-reconcile'));
   assert.ok(!dispatchStep.run.includes('client_payload'));
+});
+
+function evalActionsExpr(expr, ctx) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    if (/\s/.test(expr[i])) {
+      i += 1;
+      continue;
+    }
+    if (expr.startsWith('&&', i) || expr.startsWith('||', i) || expr.startsWith('==', i) || expr.startsWith('!=', i)) {
+      tokens.push({ type: expr.slice(i, i + 2) });
+      i += 2;
+      continue;
+    }
+    if ('!()'.includes(expr[i])) {
+      tokens.push({ type: expr[i] });
+      i += 1;
+      continue;
+    }
+    if (expr[i] === '\'') {
+      let j = i + 1;
+      let val = '';
+      while (j < expr.length) {
+        if (expr[j] === '\'' && expr[j + 1] === '\'') {
+          val += '\'';
+          j += 2;
+        } else if (expr[j] === '\'') {
+          break;
+        } else {
+          val += expr[j];
+          j += 1;
+        }
+      }
+      assert.equal(expr[j], '\'', `Unterminated string in expression: ${expr}`);
+      tokens.push({ type: 'str', value: val });
+      i = j + 1;
+      continue;
+    }
+    const ident = /^[A-Za-z_][A-Za-z0-9_.-]*/.exec(expr.slice(i));
+    assert.ok(ident, `Unexpected token in expression at ${i}: ${expr.slice(i)}`);
+    tokens.push({ type: 'ident', value: ident[0] });
+    i += ident[0].length;
+  }
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = (expected) => {
+    const tok = tokens[pos++];
+    assert.equal(tok?.type, expected, `Expected ${expected}, got ${tok?.type}`);
+    return tok;
+  };
+  const lookup = (path) => {
+    let cur = ctx;
+    for (const part of path.split('.')) cur = cur?.[part];
+    return cur ?? '';
+  };
+
+  function parseOr() {
+    let left = parseAnd();
+    while (peek()?.type === '||') {
+      pos += 1;
+      const right = parseAnd();
+      left = Boolean(left) || Boolean(right);
+    }
+    return left;
+  }
+  function parseAnd() {
+    let left = parseEq();
+    while (peek()?.type === '&&') {
+      pos += 1;
+      const right = parseEq();
+      left = Boolean(left) && Boolean(right);
+    }
+    return left;
+  }
+  function parseEq() {
+    let left = parseUnary();
+    while (peek()?.type === '==' || peek()?.type === '!=') {
+      const op = tokens[pos++].type;
+      const right = parseUnary();
+      left = op === '==' ? left === right : left !== right;
+    }
+    return left;
+  }
+  function parseUnary() {
+    if (peek()?.type === '!') {
+      pos += 1;
+      return !parseUnary();
+    }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const tok = peek();
+    if (tok?.type === '(') {
+      pos += 1;
+      const value = parseOr();
+      consume(')');
+      return value;
+    }
+    if (tok?.type === 'str') {
+      pos += 1;
+      return tok.value;
+    }
+    if (tok?.type === 'ident') {
+      pos += 1;
+      if (peek()?.type === '(') {
+        consume('(');
+        consume(')');
+        assert.equal(tok.value, 'cancelled', `Unsupported function call: ${tok.value}`);
+        return Boolean(ctx.cancelled);
+      }
+      return lookup(tok.value);
+    }
+    throw new Error(`Unexpected token: ${JSON.stringify(tok)}`);
+  }
+
+  const result = Boolean(parseOr());
+  assert.equal(pos, tokens.length, `Unparsed trailing tokens in expression: ${expr}`);
+  return result;
+}
+
+test('notify-catalog condition matrix evaluates actual release.yml expression across all paths', () => {
+  const workflow = parse(readFileSync('.github/workflows/release.yml', 'utf8'));
+  const condition = workflow.jobs['notify-catalog'].if;
+  const base = {
+    cancelled: false,
+    github: {
+      event_name: 'push',
+      repository: 'petauron/senlun',
+      ref: 'refs/heads/main',
+    },
+    needs: {
+      prepare: { outputs: { agent_created: '' } },
+      publish: { result: 'skipped' },
+      'publish-agent': { result: 'skipped' },
+      'recover-agent': { result: 'skipped' },
+    },
+  };
+  const runCase = (overrides) => evalActionsExpr(condition, {
+    ...base,
+    ...overrides,
+    github: { ...base.github, ...overrides.github },
+    needs: {
+      ...base.needs,
+      ...overrides.needs,
+      prepare: { outputs: { ...base.needs.prepare.outputs, ...overrides.needs?.prepare?.outputs } },
+    },
+  });
+
+  // 1. Normal push Service-only release.
+  assert.equal(runCase({
+    needs: { publish: { result: 'success' }, 'publish-agent': { result: 'skipped' } },
+  }), true);
+
+  // 2. Normal push joint Service + Agent release.
+  assert.equal(runCase({
+    needs: {
+      prepare: { outputs: { agent_created: 'true' } },
+      publish: { result: 'success' },
+      'publish-agent': { result: 'success' },
+    },
+  }), true);
+
+  // 3. Manual workflow_dispatch Service-only recovery.
+  assert.equal(runCase({
+    github: { event_name: 'workflow_dispatch' },
+    needs: { publish: { result: 'success' }, 'publish-agent': { result: 'skipped' } },
+  }), true);
+
+  // 4. Manual workflow_dispatch joint Service + Agent recovery.
+  assert.equal(runCase({
+    github: { event_name: 'workflow_dispatch' },
+    needs: {
+      prepare: { outputs: { agent_created: 'true' } },
+      publish: { result: 'success' },
+      'publish-agent': { result: 'success' },
+    },
+  }), true);
+
+  // 5. Manual workflow_dispatch standalone Agent recovery.
+  assert.equal(runCase({
+    github: { event_name: 'workflow_dispatch' },
+    needs: { 'recover-agent': { result: 'success' } },
+  }), true);
+
+  // 6. Upstream failure: Service publish failed.
+  assert.equal(runCase({
+    needs: { publish: { result: 'failure' } },
+  }), false);
+
+  // 7. Upstream failure: Agent created & publish-agent failed.
+  assert.equal(runCase({
+    needs: {
+      prepare: { outputs: { agent_created: 'true' } },
+      publish: { result: 'success' },
+      'publish-agent': { result: 'failure' },
+    },
+  }), false);
+
+  // 8. Upstream skip mismatch: Agent created but publish-agent skipped.
+  assert.equal(runCase({
+    needs: {
+      prepare: { outputs: { agent_created: 'true' } },
+      publish: { result: 'success' },
+      'publish-agent': { result: 'skipped' },
+    },
+  }), false);
+
+  // 9. All release jobs skipped (non-release push).
+  assert.equal(runCase({}), false);
+
+  // 10. Cancelled run must never wake catalog even if publish succeeded.
+  assert.equal(runCase({
+    cancelled: true,
+    needs: { publish: { result: 'success' } },
+  }), false);
+
+  // 11. Wrong repository or non-main ref must never wake catalog.
+  assert.equal(runCase({
+    github: { repository: 'fork/senlun' },
+    needs: { publish: { result: 'success' } },
+  }), false);
+  assert.equal(runCase({
+    github: { ref: 'refs/heads/feature' },
+    needs: { publish: { result: 'success' } },
+  }), false);
 });

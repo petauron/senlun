@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
 import { getSharedApi } from '@/utils/api'
 import { normalizeIpClassification } from '@/utils/nodeBadges'
+import { applyRefreshedIpScore, isIpScoreLookupEnabled } from '@/utils/nodeHelpers'
 
 const props = withDefaults(defineProps<{ node: NodeData, compact?: boolean, mobileTouchTarget?: boolean }>(), {
   compact: false,
@@ -33,11 +34,13 @@ const hint = computed(() => {
     return '节点离线，暂时无法检测'
   if (!address.value)
     return '当前网络版本尚未配置地址'
-  if (props.node.return_route_capability === 'upgrade_required')
-    return '请先更新该节点的监控探针'
+  if (props.node.return_route_capability === 'pending' || props.node.return_route_capability === undefined)
+    return '等待探针上报能力'
   if (props.node.return_route_capability === 'unavailable')
     return '该节点暂不具备回程检测条件'
-  return '检测当前网络版本的上海三网回程，并更新 IP 评分'
+  return isIpScoreLookupEnabled(props.node)
+    ? '检测当前网络版本的上海三网回程，并更新 IP 评分'
+    : '检测当前网络版本的上海三网回程'
 })
 const status = computed(() => {
   if (active.value && active.value.family !== family.value)
@@ -127,39 +130,34 @@ async function detect() {
   try {
     const result = await getSharedApi().post<NetworkState>(`admin/nodes/${encodeURIComponent(uuid)}/return-routes/check`, { family: selectedFamily })
     apply(uuid, result)
-    try {
-      const score = await getSharedApi().post<{
-        data: {
-          reputation: { trust_score: number | null }
-          classification?: IpClassification | null
-        }
-        meta: { updated_at: string }
-      }>('admin/ip-info/v1/refresh', { uuid, ip })
-      const node = nodes.nodes.find(value => value.uuid === uuid)
-      const nowAddress = selectedFamily === 4
-        ? node?.ipv4
-        : node?.ipv6
-      if (node && nowAddress === ip) {
-        node.ip_scores = [
-          ...(node.ip_scores ?? []).filter(value => value.family !== selectedFamily),
-          {
-            family: selectedFamily,
-            score: score.data.reputation.trust_score,
-            provider: 'Net.Coffee',
-            updated_at_unix_ms: Date.parse(score.meta.updated_at),
-            classification: normalizeIpClassification(score.data.classification),
-          },
-        ]
+    const currentNode = nodes.nodes.find(value => value.uuid === uuid) ?? props.node
+    if (ip && isIpScoreLookupEnabled(currentNode)) {
+      try {
+        const score = await getSharedApi().post<{
+          data: {
+            reputation: { trust_score: number | null }
+            classification?: IpClassification | null
+          }
+          meta: { updated_at: string }
+        }>('admin/ip-info/v1/refresh', { uuid, ip })
+        const node = nodes.nodes.find(value => value.uuid === uuid)
+        applyRefreshedIpScore(node, selectedFamily, ip, {
+          family: selectedFamily,
+          score: score.data.reputation.trust_score,
+          provider: 'Net.Coffee',
+          updated_at_unix_ms: Date.parse(score.meta.updated_at),
+          classification: normalizeIpClassification(score.data.classification),
+        })
       }
-    }
-    catch {
-      if (!disposed && family.value === selectedFamily)
-        message.value = 'IP 评分暂未更新，回程状态见上方。'
+      catch {
+        if (!disposed && family.value === selectedFamily)
+          message.value = 'IP 评分暂未更新，回程状态见上方。'
+      }
     }
   }
   catch {
     if (!disposed && props.node.uuid === uuid && family.value === selectedFamily)
-      message.value = '暂未发起检测，请确认节点在线及探针已更新，或稍后重试。'
+      message.value = '暂未发起检测，请确认节点在线且探针已上报能力，或稍后重试。'
   }
   finally {
     submitting.value = false

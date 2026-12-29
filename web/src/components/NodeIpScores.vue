@@ -12,6 +12,7 @@ import { useNodesStore } from '@/stores/nodes'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices } from '@/utils/ipUnlock'
 import { getIpClassificationDisplay, getIpScoreGrade, nodeBadgeClass, normalizeIpClassification } from '@/utils/nodeBadges'
+import { applyRefreshedIpScore, isIpScoreLookupEnabled } from '@/utils/nodeHelpers'
 
 const props = withDefaults(defineProps<{ node: NodeData, showChinaBadge?: boolean }>(), {
   showChinaBadge: true,
@@ -45,6 +46,15 @@ const unlockActive = computed(() => props.node.ip_unlock_checks?.find(check => c
 const unlockCurrent = computed(() => props.node.ip_unlock_checks?.find(check => check.family === family.value))
 const unlockBusy = computed(() => submittingUnlock.value || !!unlockActive.value)
 const unlockReady = computed(() => props.node.online && !!address.value && props.node.ip_unlock_capability === 'ready')
+const scoreLookupEnabled = computed(() => isIpScoreLookupEnabled(props.node))
+const scoreRefreshReady = computed(() => scoreLookupEnabled.value && !!address.value)
+const scoreRefreshHint = computed(() => {
+  if (!scoreLookupEnabled.value)
+    return 'IP 信息查询未启用，请先在「站点设置」中开启'
+  if (!address.value)
+    return '当前网络版本暂无可查询的地址'
+  return '向 Net.Coffee 刷新当前 IP 评分与分类'
+})
 const googleInfo = computed(() => getGoogleUnlockDisplay(unlockReport.value))
 const triggerAriaLabel = computed(() => {
   const parts = [`${props.node.name} IPv${family.value} IP 评分 ${displayScore.value} ${grade.value.label}`]
@@ -63,8 +73,8 @@ const unlockHint = computed(() => {
     return '节点离线，暂时无法检测解锁'
   if (!address.value)
     return '当前网络版本暂无可查询的地址'
-  if (props.node.ip_unlock_capability === 'upgrade_required' || props.node.ip_unlock_capability === undefined)
-    return '请先更新该节点的监控探针以支持解锁检测'
+  if (props.node.ip_unlock_capability === 'pending' || props.node.ip_unlock_capability === undefined)
+    return '等待探针上报能力，请稍后重试'
   if (props.node.ip_unlock_capability !== 'ready')
     return '该节点暂不具备解锁检测条件'
   return '通过节点 Agent 轻量探测流媒体解锁与 Google 送中状态'
@@ -154,7 +164,7 @@ async function refresh() {
   const selectedFamily = family.value
   const uuid = props.node.uuid
   const ip = address.value
-  if (!auth.loggedIn || !ip || busy.value)
+  if (!auth.loggedIn || !scoreLookupEnabled.value || !ip || busy.value)
     return
   busy.value = true
   message.value = ''
@@ -167,22 +177,16 @@ async function refresh() {
       meta: { cache: string, updated_at: string, stale: boolean, warning: string | null }
     }>('admin/ip-info/v1/refresh', { uuid, ip })
     const current = nodesStore.nodes.find(node => node.uuid === uuid)
-    const currentAddress = selectedFamily === 4
-      ? current?.ipv4
-      : current?.ipv6
-    if (!current || currentAddress !== ip)
-      return
     const classification = normalizeIpClassification(result.data.classification)
-    current.ip_scores = [
-      ...(current.ip_scores ?? []).filter(old => old.family !== selectedFamily),
-      {
-        family: selectedFamily,
-        score: result.data.reputation.trust_score,
-        provider: 'Net.Coffee',
-        updated_at_unix_ms: Date.parse(result.meta.updated_at),
-        classification,
-      },
-    ]
+    const updated = applyRefreshedIpScore(current, selectedFamily, ip, {
+      family: selectedFamily,
+      score: result.data.reputation.trust_score,
+      provider: 'Net.Coffee',
+      updated_at_unix_ms: Date.parse(result.meta.updated_at),
+      classification,
+    })
+    if (!updated)
+      return
     if (family.value !== selectedFamily)
       return
     message.value = result.meta.stale || result.meta.warning
@@ -227,7 +231,7 @@ async function detectUnlock() {
       else if (error instanceof ApiError && error.statusCode === 409 && error.message === 'unlock_check_busy')
         message.value = '解锁检测进行中，请等待完成后再试。'
       else
-        message.value = '暂未发起解锁检测，请确认节点在线及探针已更新，或稍后重试。'
+        message.value = '暂未发起解锁检测，请确认节点在线且探针已上报能力，或稍后重试。'
     }
   }
   finally {
@@ -330,14 +334,17 @@ async function detectUnlock() {
       <p v-if="auth.loggedIn && !address" class="text-xs text-muted-foreground">
         当前网络版本暂无可查询的地址。
       </p>
-      <p v-else-if="auth.loggedIn && !unlockReady" class="text-xs text-muted-foreground">
+      <p v-else-if="auth.loggedIn && !scoreLookupEnabled" class="text-xs text-muted-foreground">
+        IP 信息查询未启用，请先在「站点设置」中开启后再更新评分。
+      </p>
+      <p v-if="auth.loggedIn && address && !unlockReady" class="text-xs text-muted-foreground">
         {{ unlockHint }}
       </p>
       <p v-if="message" role="status" class="text-xs text-muted-foreground">
         {{ message }}
       </p>
       <div v-if="auth.loggedIn" class="grid grid-cols-2 gap-2">
-        <Button variant="secondary" class="w-full rounded-lg" :disabled="busy || !address" @click="refresh">
+        <Button variant="secondary" class="w-full rounded-lg" :title="scoreRefreshHint" :disabled="busy || !scoreRefreshReady" @click="refresh">
           <Icon icon="lucide:refresh-cw" class="mr-1.5 size-4" :class="{ 'animate-spin motion-reduce:animate-none': busy }" aria-hidden="true" />
           {{ busy ? '更新中…' : '更新评分' }}
         </Button>

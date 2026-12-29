@@ -40,8 +40,8 @@ fn batch_preserves_every_sample_and_exact_deltas_across_duplicates_and_counter_r
     let state = storage
         .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
         .unwrap();
-    assert_eq!(state["nodes"][0]["traffic_used_up"], 130);
-    assert_eq!(state["nodes"][0]["traffic_used_down"], 250);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["up_bytes"], 130);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["down_bytes"], 250);
     let times: Vec<i64> = storage
         .connection()
         .unwrap()
@@ -424,8 +424,8 @@ fn out_of_range_snapshot_is_isolated_from_valid_samples_in_same_batch() {
     let state = storage
         .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
         .unwrap();
-    assert_eq!(state["nodes"][0]["traffic_used_up"], 100);
-    assert_eq!(state["nodes"][0]["traffic_used_down"], 250);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["up_bytes"], 100);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["down_bytes"], 250);
 }
 
 #[test]

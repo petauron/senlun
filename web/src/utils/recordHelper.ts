@@ -1,6 +1,5 @@
 /**
  * 数据处理工具函数
- * 参考 React 版本的 RecordHelper.tsx 实现
  */
 
 export function historyResolutionLabel(ms = 60_000): string {

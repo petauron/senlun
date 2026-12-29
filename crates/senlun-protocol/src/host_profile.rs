@@ -64,7 +64,7 @@ pub struct CompactSystemSnapshot {
     pub network_transmit_bytes_per_second: u64,
     pub network_total_received_bytes: u64,
     pub network_total_transmitted_bytes: u64,
-    /// Optional additive v2 metrics. Missing capabilities are null, not zero.
+    /// Optional extended metrics. Missing capabilities are null, not zero.
     #[serde(default)]
     pub process_count: Option<u64>,
     /// All TCP sockets in the Agent's network namespace, including listeners.

@@ -4,12 +4,12 @@
 /web/playwright-report/
 /web/test-results/
 /agent-credentials.json
-/agent-credentials.tmp-*
+.agent-credentials-*
 /senlun.db
 /senlun.db-shm
 /senlun.db-wal
 /senlun.db.backup-*
-# Pre-migration copies, paired backup directories and unpublished partial backups.
+# Database backup copies, paired backup directories and unpublished partial backups.
 *.backup-*
 .DS_Store
 .env
@@ -23,7 +23,3 @@
 /web/dist/
 /RUST_THIRD_PARTY_LICENSES.html
 /RUST_STDLIB_LICENSES.html
-
-/tasks/
-/archive/
-/workspaces/

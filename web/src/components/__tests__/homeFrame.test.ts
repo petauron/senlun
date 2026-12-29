@@ -183,7 +183,20 @@ describe('node card local traffic', () => {
     expect(pending).not.toContain('data-testid="traffic-progress"')
   })
 
-  it('renders unlimited local traffic without a progress bar', async () => {
+  it('renders unlimited local traffic and zero-limit no_data without a progress bar', async () => {
+    selectTraffic({
+      status: 'no_data',
+      used_bytes: null,
+      limit_bytes: 0,
+      up_bytes: null,
+      down_bytes: null,
+      percentage: null,
+    })
+    const noDataUnlimited = await renderSource()
+    expect(noDataUnlimited).toMatch(/暂无用量\s*\/\s*∞/)
+    expect(noDataUnlimited).toContain('尚无本周期本地采样')
+    expect(noDataUnlimited).not.toContain('data-testid="traffic-progress"')
+
     selectTraffic({
       status: 'unlimited',
       limit_bytes: 0,

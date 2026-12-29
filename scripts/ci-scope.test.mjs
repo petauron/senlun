@@ -78,7 +78,7 @@ function release(overrides = {}) {
 
 test('documentation and repository config files select no code jobs', () => {
   const scope = classifyPaths([
-    'docs/OPERATIONS.md',
+    'AGENTS.md',
     'README.md',
     'web/UPSTREAM.md',
     '.editorconfig',
@@ -168,7 +168,7 @@ test('files asserted by release-source and release-please checks keep their cove
 
 test('workflow, classifier and unknown paths fail closed to the complete suite', () => {
   for (const path of ['.github/workflows/ci.yml', 'scripts/ci-scope.mjs', 'scripts/repo-invariants.mjs', '.gitignore', 'new-top-level-file.txt', 'crates/new-crate/src/lib.rs']) {
-    const scope = classifyPaths(['docs/README.md', path]);
+    const scope = classifyPaths(['README.md', path]);
     assert.deepEqual(jobs(scope), [...CODE_JOBS].sort(), path);
     assert.equal(scope.rustPackages, '--workspace');
     assert.deepEqual(scope.e2eProjects, ALL_E2E_PROJECTS);

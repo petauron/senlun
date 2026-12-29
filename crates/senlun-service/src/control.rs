@@ -65,7 +65,6 @@ pub(crate) struct Settings {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum EarthViewMode {
     #[default]
-    #[serde(alias = "earth", alias = "earth-stop")]
     Maps,
     Cards,
     Hide,
@@ -403,9 +402,6 @@ impl Storage {
                         .is_some_and(|seen| now.saturating_sub(unsigned(seen)) <= offline_ms)
             );
             let metadata = NodeMetadata::admin(&db, &id, &options, now)?;
-            let (up, down) = metadata.local.unwrap_or_default();
-            value["traffic_used_up"] = json!(up);
-            value["traffic_used_down"] = json!(down);
             value["selected_traffic"] = json!(metadata.selected);
             value["traffic_next_reset_unix_ms"] =
                 json!(next_period_start(now, options.traffic_reset_day));
@@ -870,8 +866,8 @@ impl Storage {
     pub(crate) fn probe_history(
         &self,
         node: &str,
-        task_id: Option<&str>,
         hours: u32,
+        retention_days: u32,
         now: u64,
     ) -> Result<Value, StorageError> {
         let db = self.connection()?;
@@ -881,19 +877,15 @@ impl Storage {
         let tasks: Vec<_> = list_probe_tasks(&db)?
             .into_iter()
             .filter(|t| {
-                t.enabled
-                    && (t.node_ids.is_empty() || t.node_ids.iter().any(|id| id == node))
-                    && task_id.is_none_or(|id| t.id == id)
+                t.enabled && (t.node_ids.is_empty() || t.node_ids.iter().any(|id| id == node))
             })
             .collect();
-        if task_id.is_some() && tasks.is_empty() {
-            return Err(StorageError::NotFound);
-        }
+        let max_hours = retention_days.saturating_mul(24).max(1);
         crate::storage::rollups::probe_history(
             &db,
             node,
             &tasks,
-            now.saturating_sub(u64::from(hours.clamp(1, 8760)) * 3_600_000),
+            now.saturating_sub(u64::from(hours.clamp(1, max_hours)) * 3_600_000),
             now,
         )
     }
@@ -1065,7 +1057,7 @@ pub(crate) fn next_expiry(
     days: u32,
     offset_minutes: i16,
 ) -> Option<u64> {
-    // Interpret existing billing periods like Komari.
+    // Map common day-count billing periods to calendar months.
     let months = match days {
         0 => return None,
         27..=32 => 1,
@@ -1197,7 +1189,7 @@ pub(crate) fn reset_day(options: Option<&NodeOptions>) -> u8 {
 }
 
 // Keep the existing cycle's totals until the first boundary of the new
-// schedule. This also applies to transitions saved by the previous release.
+// schedule.
 fn carry_existing_traffic(options: Option<&NodeOptions>, now: u64) -> bool {
     options.is_some_and(|options| {
         options
@@ -1520,8 +1512,8 @@ impl NodeMetadata {
 pub(crate) fn apply_extensions(data: &Value, value: &mut Value) {
     value["connections"] = data["tcp_connection_count"].clone();
     value["connections_udp"] = data["udp_connection_count"].clone();
-    value["gpu"] = data["gpu"].clone();
-    value["temp"] = data["temp"].clone();
+    value["gpu"] = Value::Null;
+    value["temp"] = Value::Null;
     if let Some(gpus) = data["gpus"].as_array() {
         let (usage_sum, usage_count) = gpus
             .iter()

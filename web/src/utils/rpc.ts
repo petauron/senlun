@@ -79,9 +79,8 @@ export interface GoogleUnlockStatus {
 
 export interface UnlockServiceStatus {
   id: 'youtube' | 'netflix' | 'disney_plus' | 'chatgpt' | 'reddit' | 'tiktok' | (string & {})
-  status: 'unlocked' | 'originals_only' | 'app_only' | 'china' | 'blocked' | 'unknown'
+  status: 'unlocked' | 'originals_only' | 'china' | 'blocked' | 'unknown'
   region?: string | null
-  access_type?: 'native' | 'dns' | null
 }
 
 export interface IpUnlockReport {
@@ -102,10 +101,10 @@ export interface IpUnlockCheck {
 
 export interface Client {
   ip_unlock_checks?: IpUnlockCheck[]
-  ip_unlock_capability?: 'ready' | 'unavailable' | 'upgrade_required'
+  ip_unlock_capability?: 'ready' | 'unavailable' | 'pending'
   ip_unlocks?: IpUnlockReport[]
   return_route_checks?: ReturnRouteCheck[]
-  return_route_capability?: 'ready' | 'unavailable' | 'upgrade_required'
+  return_route_capability?: 'ready' | 'unavailable' | 'pending'
   return_routes?: ReturnRoute[]
   ip_scores?: IpScore[]
   probes?: NodeProbe[]
@@ -364,7 +363,6 @@ export class SenlunRpc {
     signal?: AbortSignal,
   ): Promise<HistoryResponse> {
     return this.client.call<HistoryResponse>('common:getRecords', {
-      type: 'load',
       uuid,
       hours,
       max_count: maxCount,

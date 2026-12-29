@@ -14,7 +14,6 @@ import { ProgressThin } from '@/components/ui/progress-thin'
 import {
   formatBytesWithConfig as formatBytes,
   formatBytesPerSecondWithConfig as formatBytesPerSecond,
-  formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,
   getStatus,
 } from '@/utils/helper'
@@ -22,6 +21,7 @@ import { getNodeDisplayTags } from '@/utils/nodeBadges'
 import {
   formatNodeExpiryDate,
   formatOfflineTime,
+  formatSelectedTrafficQuota,
   getDiskPercentage,
   getMemPercentage,
   getPriceTags,
@@ -433,7 +433,7 @@ function getRowTransitionStyle(index: number): Record<string, string> {
                 </div>
                 <template #content>
                   <div class="max-w-xs text-xs">
-                    <p>{{ node.selected_traffic?.used_bytes === null || node.selected_traffic?.used_bytes === undefined ? '暂无用量' : formatBytes(node.selected_traffic.used_bytes) }} / {{ node.selected_traffic?.status === 'unlimited' ? '∞' : node.selected_traffic?.limit_bytes ? formatTrafficQuota(node.selected_traffic.limit_bytes) : '额度未知' }}</p>
+                    <p>{{ node.selected_traffic?.used_bytes === null || node.selected_traffic?.used_bytes === undefined ? '暂无用量' : formatBytes(node.selected_traffic.used_bytes) }} / {{ formatSelectedTrafficQuota(node.selected_traffic) }}</p>
                     <p>{{ trafficSelectionDetails(node.selected_traffic) }}</p>
                   </div>
                 </template>

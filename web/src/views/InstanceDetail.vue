@@ -27,12 +27,11 @@ import {
   formatBytesWithConfig as formatBytes,
   formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatDateTime,
-  formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,
 } from '@/utils/helper'
 import { getInitManager, UUID_PATTERN } from '@/utils/init'
 import { buildInstanceBillingCards } from '@/utils/instanceBilling'
-import { getTrafficUsed } from '@/utils/nodeHelpers'
+import { formatSelectedTrafficQuota, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 import { useNow } from '@/utils/vueHelpers'
@@ -163,31 +162,41 @@ const storageInfo = computed<InfoItem[]>(() => [
   },
 ])
 
-const trafficUsed = computed(() => {
-  if (!data.value)
-    return 0
-  return getTrafficUsed(data.value)
+const selectedTraffic = computed(() => data.value?.selected_traffic)
+
+const trafficProgressPercentage = computed(() => {
+  const percentage = selectedTraffic.value?.percentage
+  if (percentage === null || percentage === undefined)
+    return null
+  return Math.min(percentage, 100)
 })
 
-const hasTrafficLimit = computed(() => (data.value?.traffic_limit ?? 0) > 0)
-
-const trafficUsedPercentage = computed(() => {
-  const trafficLimit = data.value?.traffic_limit ?? 0
-  if (trafficLimit <= 0)
-    return 0
-
-  return Math.min((trafficUsed.value / trafficLimit) * 100, 100)
-})
+const selectedTrafficQuota = computed(() => formatSelectedTrafficQuota(selectedTraffic.value))
 
 const trafficUsageText = computed(() => {
-  if (!hasTrafficLimit.value)
-    return '无限流量'
-
-  return `${formatBytes(trafficUsed.value)} / ${formatTrafficQuota(data.value?.traffic_limit ?? 0)}`
+  const used = selectedTraffic.value?.used_bytes
+  const usedText = used === null || used === undefined
+    ? '暂无用量'
+    : formatBytes(used)
+  return `${usedText} / ${selectedTrafficQuota.value}`
 })
 
+function formatOptionalBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined)
+    return '--'
+  return formatBytes(value)
+}
+
+const trafficDirectionText = computed(() => {
+  const upText = formatOptionalBytes(selectedTraffic.value?.up_bytes)
+  const downText = formatOptionalBytes(selectedTraffic.value?.down_bytes)
+  return `${upText} / ${downText}`
+})
+
+const trafficStatusMessage = computed(() => trafficSelectionMessage(selectedTraffic.value))
+
 const trafficProgressStyle = computed(() => ({
-  width: `${trafficUsedPercentage.value}%`,
+  width: `${trafficProgressPercentage.value ?? 0}%`,
 }))
 </script>
 
@@ -349,20 +358,29 @@ const trafficProgressStyle = computed(() => ({
           <div class="gap-3 grid grid-cols-1 sm:grid-cols-2">
             <div class="relative min-w-0 overflow-hidden rounded-sm bg-slate-500/5 p-2">
               <div
-                v-if="hasTrafficLimit"
+                v-if="trafficProgressPercentage !== null"
+                data-testid="detail-traffic-progress"
                 class="absolute inset-y-0 left-0 rounded-sm bg-primary/10 pointer-events-none transition-[width] duration-300 ease-out"
                 :style="trafficProgressStyle"
               />
               <div class="relative flex flex-col gap-1.5">
                 <div class="flex gap-1 items-center text-foreground/75">
                   <Icon icon="icon-park-outline:transfer-data" :width="14" :height="14" aria-hidden="true" />
-                  <span class="text-xs sm:text-sm">本地网卡流量</span>
+                  <span class="text-xs sm:text-sm">{{ trafficSourceLabel(selectedTraffic) }}</span>
                   <div class="flex-1" />
-                  <span class="hidden sm:block text-[11px] font-medium tabular-nums text-foreground/70">{{
-                    formatBytes(data?.net_total_up ?? 0) }} / {{ formatBytes(data?.net_total_down ?? 0) }}</span>
+                  <span data-testid="detail-traffic-direction" class="hidden sm:block text-[11px] font-medium tabular-nums text-foreground/70">{{ trafficDirectionText }}</span>
                 </div>
-                <span class="text-xs sm:text-sm tabular-nums wrap-anywhere">
+                <span data-testid="detail-traffic-usage" class="text-xs sm:text-sm tabular-nums wrap-anywhere">
                   {{ trafficUsageText }}
+                </span>
+                <span
+                  v-if="trafficStatusMessage"
+                  data-testid="detail-traffic-status"
+                  role="status"
+                  class="text-[11px] text-muted-foreground"
+                  :title="trafficSelectionDetails(selectedTraffic)"
+                >
+                  {{ trafficStatusMessage }}
                 </span>
               </div>
             </div>

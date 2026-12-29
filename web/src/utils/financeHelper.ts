@@ -99,7 +99,7 @@ export function setStoredFinanceCurrency(currency: CurrencyCode): void {
   catch { /* The selection still works when browser storage is unavailable. */ }
 }
 
-// Emerald-Cazi bundled reference rates: units per CNY, not live market quotes.
+// Bundled reference exchange rates: units per CNY, not live market quotes.
 export const REFERENCE_EXCHANGE_RATES: Record<CurrencyCode, number> = {
   AUD: 0.20941,
   BRL: 0.74734,

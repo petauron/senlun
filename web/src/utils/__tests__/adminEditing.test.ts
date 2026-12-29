@@ -137,7 +137,7 @@ describe('admin editing helpers', () => {
       nodes,
     })).toContain('至少选择 1 台活动节点')
 
-    // Explicitly switching to 'all' while enabled still triggers #312 confirmation.
+    // Explicitly switching to 'all' while enabled still requires global-scope widening confirmation.
     expect(requiresGlobalScopeConfirmation(explicitGuard, 'all', true)).toBe(true)
     expect(requiresGlobalScopeConfirmation(explicitGuard, 'scoped', true)).toBe(false)
     expect(validateScopedNodeSelection({

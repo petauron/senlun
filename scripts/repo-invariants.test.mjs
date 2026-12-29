@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkRepoInvariants } from './repo-invariants.mjs';
+import { checkRepoInvariants, stripCfgTest } from './repo-invariants.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -81,6 +81,7 @@ test('rejects tracked web/dist, forbidden deploy/Dockerfile, and committed secre
     writeFileSync(join(dir, 'Dockerfile'), 'FROM scratch\n');
     writeFileSync(join(dir, '.env'), 'SECRET=1\n');
     writeFileSync(join(dir, 'senlun.db'), 'sqlite');
+    writeFileSync(join(dir, '.agent-credentials-tmp123'), '{"token":"secret"}\n');
     writeFileSync(join(dir, 'leaked.txt'), '-----BEGIN PRIVATE KEY-----\nabc\n');
   }, (dir) => {
     const { ok, errors } = checkRepoInvariants(dir);
@@ -90,7 +91,164 @@ test('rejects tracked web/dist, forbidden deploy/Dockerfile, and committed secre
     assert.ok(errors.some(e => e.includes('[forbidden-files]') && e.includes('Dockerfile')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('.env')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('senlun.db')));
+    assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('.agent-credentials-tmp123')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('leaked.txt')));
+  });
+});
+
+test('strips only cfg(test) items without hiding subsequent production violations', () => {
+  const sample = [
+    '#[cfg(test)]',
+    'mod external_tests;',
+    '',
+    '#[cfg(test)]',
+    '#[allow(dead_code)]',
+    'fn test_helper(buf: [u8; 4]) {',
+    '    let _ = "} not a block close";',
+    '    let _ = std::process::Command::new("sh");',
+    '}',
+    '',
+    'pub fn production_fn() {',
+    '    let _ = std::process::Command::new("id");',
+    '}',
+  ].join('\n');
+  const stripped = stripCfgTest(sample);
+  assert.ok(!stripped.includes('Command::new("sh")'));
+  assert.ok(stripped.includes('Command::new("id")'));
+
+  withFixture((dir) => {
+    writeFileSync(
+      join(dir, 'crates/senlun-service/src/after_cfg_test.rs'),
+      sample,
+    );
+    writeFileSync(
+      join(dir, 'crates/senlun-agent/src/after_cfg_test.rs'),
+      '#[cfg(test)]\nmod helper;\nfn prod() { let _ = tokio::net::TcpListener::bind("0.0.0.0:1"); }\n',
+    );
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('after_cfg_test.rs')));
+    assert.ok(errors.some(e => e.includes('[agent-outbound-only]') && e.includes('after_cfg_test.rs')));
+  });
+
+  withFixture((dir) => {
+    writeFileSync(
+      join(dir, 'crates/senlun-service/src/test_only_cmd.rs'),
+      '#[cfg(test)]\nmod tests {\n    fn ok() { let _ = "{"; let _ = std::process::Command::new("sh"); }\n}\npub fn clean() {}\n',
+    );
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, true, errors.join('\n'));
+  });
+});
+
+test('stripCfgTest preserves production code after cfg(test) struct fields and enum variants', () => {
+  const structWithTrailing = [
+    'struct State {',
+    '    #[cfg(test)]',
+    '    pub(crate) probe_map: std::collections::HashMap<String, Vec<u8>>,',
+    '    active: bool,',
+    '}',
+    'fn prod_after_trailing() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const structWithoutTrailing = [
+    'struct StateNoComma {',
+    '    active: bool,',
+    '    #[cfg(test)]',
+    '    debug_label: String',
+    '}',
+    'fn prod_after_no_comma() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const enumVariants = [
+    'enum Event {',
+    '    Live,',
+    '    #[cfg(test)]',
+    '    UnitVariant,',
+    '    #[cfg(test)]',
+    '    TupleVariant(u32, String),',
+    '    #[cfg(test)]',
+    '    StructVariant { a: i32, b: String },',
+    '    #[cfg(test)]',
+    '    LastVariant',
+    '}',
+    'fn prod_after_enum() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const unclosedFailOpen = [
+    '#[cfg(test)]',
+    'struct Unclosed {',
+    'fn prod_after_unclosed() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+
+  for (const snippet of [structWithTrailing, structWithoutTrailing, enumVariants, unclosedFailOpen]) {
+    const stripped = stripCfgTest(snippet);
+    assert.ok(stripped.includes('Command::new("id")'), snippet);
+  }
+  assert.ok(!stripCfgTest(structWithTrailing).includes('probe_map'));
+  assert.ok(stripCfgTest(structWithTrailing).includes('active: bool'));
+  assert.ok(!stripCfgTest(structWithoutTrailing).includes('debug_label'));
+  assert.ok(stripCfgTest(structWithoutTrailing).includes('}'));
+  const strippedEnum = stripCfgTest(enumVariants);
+  assert.ok(!strippedEnum.includes('UnitVariant'));
+  assert.ok(!strippedEnum.includes('TupleVariant'));
+  assert.ok(!strippedEnum.includes('StructVariant'));
+  assert.ok(!strippedEnum.includes('LastVariant'));
+  assert.ok(strippedEnum.includes('Live,'));
+
+  withFixture((dir) => {
+    writeFileSync(join(dir, 'crates/senlun-service/src/struct_trailing.rs'), structWithTrailing);
+    writeFileSync(join(dir, 'crates/senlun-service/src/struct_nocomma.rs'), structWithoutTrailing);
+    writeFileSync(join(dir, 'crates/senlun-service/src/enum_variants.rs'), enumVariants);
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('struct_trailing.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('struct_nocomma.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('enum_variants.rs')));
+  });
+});
+
+test('stripCfgTest stops at statement semicolons even after comparison operators', () => {
+  const ltStmt = [
+    'fn production(n: usize) {',
+    '    #[cfg(test)]',
+    '    let _small = n < 3;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+  const leStmt = [
+    'fn production_le(a: usize, b: usize) {',
+    '    #[cfg(test)]',
+    '    let _le = a <= b;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+  const exprStmt = [
+    'fn production_expr(n: usize, mut flag: bool) {',
+    '    #[cfg(test)]',
+    '    { flag = n < 3; }',
+    '    #[cfg(test)]',
+    '    flag = n < 3;',
+    '    let _ = flag;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+
+  for (const snippet of [ltStmt, leStmt, exprStmt]) {
+    const stripped = stripCfgTest(snippet);
+    assert.ok(stripped.includes('Command::new("example")'), snippet);
+  }
+  assert.ok(!stripCfgTest(ltStmt).includes('let _small'));
+  assert.ok(!stripCfgTest(leStmt).includes('let _le'));
+
+  withFixture((dir) => {
+    writeFileSync(join(dir, 'crates/senlun-service/src/let_lt.rs'), ltStmt);
+    writeFileSync(join(dir, 'crates/senlun-service/src/let_le.rs'), leStmt);
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('let_lt.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('let_le.rs')));
   });
 });
 

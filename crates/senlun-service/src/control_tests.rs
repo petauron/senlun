@@ -88,17 +88,23 @@ fn billing_deltas_reset_and_extended_history_survive_new_snapshots() {
         .ingest(&token_hash, &sample(now + 2000, 1100, 2200), now + 2000)
         .unwrap();
     let current = admin_state(&storage);
-    assert_eq!(current["nodes"][0]["traffic_used_up"], 100);
-    assert_eq!(current["nodes"][0]["traffic_used_down"], 200);
+    assert_eq!(current["nodes"][0]["selected_traffic"]["up_bytes"], 100);
+    assert_eq!(current["nodes"][0]["selected_traffic"]["down_bytes"], 200);
     storage.reset_traffic(&node.node_id).unwrap();
     storage
         .ingest(&token_hash, &sample(now + 4000, 1150, 2300), now + 4000)
         .unwrap();
-    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 50);
+    assert_eq!(
+        admin_state(&storage)["nodes"][0]["selected_traffic"]["up_bytes"],
+        50
+    );
     storage
         .ingest(&token_hash, &sample(now + 6000, 20, 30), now + 6000)
         .unwrap();
-    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 50);
+    assert_eq!(
+        admin_state(&storage)["nodes"][0]["selected_traffic"]["up_bytes"],
+        50
+    );
     let history = storage.history(&node.node_id, 1, 100, now + 7000).unwrap();
     assert_eq!(history.records[0]["connections"], 5);
     assert_eq!(history.records[0]["connections_udp"], 3);
@@ -135,12 +141,15 @@ fn traffic_correction_preserves_deltas_and_rejects_stale_baselines() {
         .correct_traffic(&node.node_id, &correction, now + 1000)
         .unwrap();
     let state = admin_state(&storage);
-    assert_eq!(state["nodes"][0]["traffic_used_up"], 600);
-    assert_eq!(state["nodes"][0]["traffic_used_down"], 1000);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["up_bytes"], 600);
+    assert_eq!(state["nodes"][0]["selected_traffic"]["down_bytes"], 1000);
     storage
         .ingest(&hash, &sample(now + 2000, 1150, 2300), now + 2000)
         .unwrap();
-    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 650);
+    assert_eq!(
+        admin_state(&storage)["nodes"][0]["selected_traffic"]["up_bytes"],
+        650
+    );
     assert!(
         storage
             .correct_traffic(&node.node_id, &correction, now + 120_001)
@@ -159,7 +168,10 @@ fn traffic_correction_preserves_deltas_and_rejects_stale_baselines() {
             .correct_traffic(&node.node_id, &correction, now + 2000)
             .is_err()
     );
-    assert_eq!(admin_state(&storage)["nodes"][0]["traffic_used_up"], 650);
+    assert_eq!(
+        admin_state(&storage)["nodes"][0]["selected_traffic"]["up_bytes"],
+        650
+    );
     assert!(
         storage
             .audit_events(10)
@@ -188,8 +200,8 @@ fn traffic_counter_decreases_rebaseline_each_direction_without_recounting() {
             .unwrap();
     }
     let current = admin_state(&storage);
-    assert_eq!(current["nodes"][0]["traffic_used_up"], 150);
-    assert_eq!(current["nodes"][0]["traffic_used_down"], 300);
+    assert_eq!(current["nodes"][0]["selected_traffic"]["up_bytes"], 150);
+    assert_eq!(current["nodes"][0]["selected_traffic"]["down_bytes"], 300);
 }
 
 fn browser_traffic_request(
@@ -839,7 +851,7 @@ fn existing_transition_skips_old_boundary_and_preserves_usage_until_new_boundary
         .ingest(&token, &sample(first + 1000, 1100, 2200), first + 1000)
         .unwrap();
 
-    // Match the pending transition already persisted by the previous release.
+    // Seed a pending reset-day transition directly in persisted node options.
     let options = NodeOptions {
         id: node.node_id.clone(),
         name: "example".into(),
@@ -933,12 +945,13 @@ fn hidden_metadata_applies_to_all_public_read_models() {
             .unwrap()
             .is_empty()
     );
+    let now = unix_time_ms().unwrap();
     assert!(matches!(
-        storage.history(&node.node_id, 1, 10, unix_time_ms().unwrap()),
+        storage.history(&node.node_id, 1, 10, now),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
-        storage.probe_history(&node.node_id, None, 1, unix_time_ms().unwrap()),
+        storage.probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, now),
         Err(StorageError::NotFound)
     ));
     assert_eq!(admin_state(&storage)["nodes"].as_array().unwrap().len(), 1);
@@ -990,37 +1003,36 @@ fn probes_are_assigned_idempotent_bounded_and_revocable() {
         Err(StorageError::RateLimited)
     ));
     let history = storage
-        .probe_history(&node.node_id, None, 1, now + 200)
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, now + 200)
         .unwrap();
+    assert_eq!(history["records"].as_array().unwrap().len(), 2);
     assert_eq!(history["summary"][0]["samples"], 2);
     assert_eq!(history["summary"][0]["loss_percent"], 0.0);
+    assert_eq!(history["summary"][0]["avg_latency_ms"], 1.0);
     assert!(history["tasks"][0].get("target").is_none());
-    let selected = storage
-        .probe_history(&node.node_id, Some(&task.id), 1, now + 200)
+    let long_retention = storage
+        .probe_history(&node.node_id, 10_000, 400, now + 200)
         .unwrap();
-    assert_eq!(selected["records"].as_array().unwrap().len(), 2);
-    assert_eq!(selected["summary"][0]["samples"], 2);
-    assert!(matches!(
-        storage.probe_history(&node.node_id, Some("unknown"), 1, now + 200),
-        Err(StorageError::NotFound)
-    ));
-    assert_eq!(selected["summary"][0]["avg_latency_ms"], 1.0);
+    assert_eq!(
+        long_retention["range_start_unix_ms"],
+        (now + 200) - 400 * 24 * 3_600_000
+    );
     let later = now + 2 * 3_600_000;
     assert_eq!(
         storage
-            .probe_history(&node.node_id, Some(&task.id), 1, later)
+            .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, later)
             .unwrap()["summary"],
         json!([])
     );
     assert_eq!(
         storage
-            .probe_history(&node.node_id, Some(&task.id), 3, later)
+            .probe_history(&node.node_id, 3, crate::DEFAULT_RETENTION_DAYS, later)
             .unwrap()["summary"][0]["samples"],
         2
     );
     storage.revoke_node(&node.node_id, now + 1000).unwrap();
     assert!(matches!(
-        storage.probe_history(&node.node_id, Some(&task.id), 1, now + 1000),
+        storage.probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, now + 1000),
         Err(StorageError::NotFound)
     ));
     assert!(matches!(
@@ -1068,7 +1080,9 @@ fn probe_history_statistics_cover_samples_outside_chart_limit() {
         tx.commit().unwrap();
     }
     storage.flush_monitoring(now, false).unwrap();
-    let history = storage.probe_history(&node.node_id, None, 1, now).unwrap();
+    let history = storage
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, now)
+        .unwrap();
     let summary = &history["summary"][0];
     let recent = history["records"].as_array().unwrap();
     let chart = history["chart"].as_array().unwrap();
@@ -1596,7 +1610,7 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
     let client = &projection.clients[&first.node_id];
     assert_eq!(client["selected_traffic"]["used_bytes"], 50);
     assert_eq!(client["return_route_capability"], "ready");
-    assert_eq!(client["ip_unlock_capability"], "upgrade_required");
+    assert_eq!(client["ip_unlock_capability"], "pending");
     let second_client = &projection.clients[&second.node_id];
     assert_eq!(second_client["selected_traffic"]["used_bytes"], 50);
     for prefix in ["return_route", "ip_unlock"] {

@@ -1144,10 +1144,13 @@ fn initialize_fresh_schema(connection: &mut Connection) -> rusqlite::Result<()> 
         );",
     )?;
     crate::control::create_schema(&transaction)?;
-    crate::auth::migrate(&transaction)?;
-    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::ReturnRoute)?;
-    crate::ip_info::migrate(&transaction)?;
-    crate::collector_checks::migrate(&transaction, crate::collector_checks::Kind::IpUnlock)?;
+    crate::auth::create_schema(&transaction)?;
+    crate::collector_checks::create_schema(
+        &transaction,
+        crate::collector_checks::Kind::ReturnRoute,
+    )?;
+    crate::ip_info::create_schema(&transaction)?;
+    crate::collector_checks::create_schema(&transaction, crate::collector_checks::Kind::IpUnlock)?;
     transaction.execute_batch(metrics::SCHEMA)?;
     let identity = Uuid::new_v4().to_string();
     transaction.execute(

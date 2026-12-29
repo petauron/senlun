@@ -1,6 +1,6 @@
-import type { NodeData, TrafficLimitType } from '@/stores/nodes'
-import type { NodeProbe, SelectedTraffic } from '@/utils/rpc'
-import { formatDateTime } from '@/utils/helper'
+import type { NodeData } from '@/stores/nodes'
+import type { IpScore, NodeProbe, SelectedTraffic } from '@/utils/rpc'
+import { formatDateTime, formatTrafficQuota } from '@/utils/helper'
 import { formatPriceWithCycle, getDaysUntilExpired, getExpireStatus, getExpireTextClass } from '@/utils/tagHelper'
 
 export interface PriceTagItem {
@@ -21,22 +21,6 @@ export function compareNodeAvailability(a: { online?: boolean }, b: { online?: b
 
 export function hasRegion(region: string | null | undefined): boolean {
   return Boolean(region?.trim())
-}
-
-export function calculateTrafficUsed(upload: number, download: number, type: TrafficLimitType): number {
-  switch (type) {
-    case 'up': return upload
-    case 'down': return download
-    case 'min': return Math.min(upload, download)
-    case 'max': return Math.max(upload, download)
-    case 'sum':
-    default: return upload + download
-  }
-}
-
-export function getTrafficUsed(node: NodeData): number {
-  const { net_total_up = 0, net_total_down = 0, traffic_limit_type } = node
-  return calculateTrafficUsed(net_total_up, net_total_down, traffic_limit_type)
 }
 
 export function trafficSourceLabel(selection: SelectedTraffic | undefined): string {
@@ -62,6 +46,42 @@ export function trafficSelectionDetails(selection: SelectedTraffic | undefined):
     trafficSelectionMessage(selection),
   ].filter(Boolean)
   return details.join(' · ')
+}
+
+export function formatSelectedTrafficQuota(selection: SelectedTraffic | undefined): string {
+  if (!selection)
+    return '额度未知'
+  if (selection.status === 'unlimited' || selection.limit_bytes === 0)
+    return '∞'
+  if (typeof selection.limit_bytes === 'number' && selection.limit_bytes > 0)
+    return formatTrafficQuota(selection.limit_bytes)
+  return '额度未知'
+}
+
+type IpScoreNodeTarget = Pick<NodeData, 'ipv4' | 'ipv6' | 'ip_scores'>
+
+export function isIpScoreLookupEnabled(node: Pick<NodeData, 'ip_scores'> | null | undefined): boolean {
+  return Array.isArray(node?.ip_scores)
+}
+
+export function applyRefreshedIpScore(
+  node: IpScoreNodeTarget | null | undefined,
+  family: 4 | 6,
+  expectedIp: string,
+  score: IpScore,
+): boolean {
+  if (!node || !isIpScoreLookupEnabled(node))
+    return false
+  const currentAddress = family === 4
+    ? node.ipv4
+    : node.ipv6
+  if (currentAddress !== expectedIp)
+    return false
+  node.ip_scores = [
+    ...(node.ip_scores ?? []).filter(old => old.family !== family),
+    score,
+  ]
+  return true
 }
 
 export function formatNodeExpiryDate(node: NodeData): string {
@@ -157,4 +177,17 @@ export function isIPv6Probe(name: string): boolean {
 export function selectHomeProbes(probes: NodeProbe[], ipVersion: 'ipv4' | 'ipv6' = 'ipv4'): Array<NodeProbe | null> {
   const matching = probes.filter(task => isIPv6Probe(task.name) === (ipVersion === 'ipv6'))
   return Array.from({ length: 3 }, (_, index) => matching[index] ?? null)
+}
+
+export function getCompactProbeLabel(task: Pick<NodeProbe, 'name'> | null): string {
+  const name = task?.name.trim()
+  if (!name)
+    return '—'
+  if (name.includes('电信'))
+    return '电'
+  if (name.includes('联通'))
+    return '联'
+  if (name.includes('移动'))
+    return '移'
+  return Array.from(name)[0]!.toUpperCase()
 }

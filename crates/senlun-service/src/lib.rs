@@ -114,7 +114,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns an error when the configuration is invalid or the database cannot be opened,
-    /// secured, backed up, or migrated.
+    /// secured, or initialized.
     pub fn open(config: &ServiceConfig) -> Result<Self, Box<dyn Error + Send + Sync>> {
         validate_config(config)?;
         let storage = Storage::open(&config.database_path, config.max_database_bytes)?;
@@ -300,7 +300,7 @@ impl Administration {
     ///
     /// # Errors
     ///
-    /// Returns an error when the database cannot be opened, secured, backed up, or migrated.
+    /// Returns an error when the database cannot be opened, secured, or initialized.
     pub fn open(
         database_path: &FsPath,
         max_database_bytes: u64,
@@ -2001,7 +2001,7 @@ mod tests {
             .storage
             .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
             .unwrap();
-        assert_eq!(admin["nodes"][0]["traffic_used_up"], 42);
+        assert_eq!(admin["nodes"][0]["selected_traffic"]["up_bytes"], 42);
         state
             .storage
             .flush_monitoring(unix_time_ms().unwrap(), true)
@@ -2378,11 +2378,11 @@ mod tests {
             .unwrap()["nodes"][0]
             .clone();
         let mut node = node.as_object().unwrap().clone();
+        assert!(!node.contains_key("traffic_used_up"));
+        assert!(!node.contains_key("traffic_used_down"));
         for key in [
             "disabled",
             "online",
-            "traffic_used_up",
-            "traffic_used_down",
             "selected_traffic",
             "traffic_next_reset_unix_ms",
         ] {

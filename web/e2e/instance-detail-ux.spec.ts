@@ -102,9 +102,9 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, hours?: number, type?: string }
+      params?: { uuid?: string, hours?: number }
     } | null
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
+    if (body?.method === 'common:getRecords' && body.params?.hours === 1) {
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -193,9 +193,9 @@ test('load chart shows response-driven coverage window and refresh status withou
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, hours?: number, type?: string }
+      params?: { uuid?: string, hours?: number }
     } | null
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1) {
+    if (body?.method === 'common:getRecords' && body.params?.hours === 1) {
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -222,7 +222,7 @@ test('load chart shows response-driven coverage window and refresh status withou
       return
     }
 
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
+    if (body?.method === 'common:getRecords') {
       const hours = body.params?.hours ?? 1
       if (hours === 6) {
         sixHourRequests++
@@ -451,9 +451,9 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, type?: string }
+      params?: { uuid?: string }
     } | null
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
+    if (body?.method === 'common:getRecords') {
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -501,6 +501,7 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   await expect(ipDialog).toBeVisible()
   await expect(ipDialog).toContainText('原生 IP')
   await expect(ipDialog).toContainText('注册 SG · 定位 SG')
+  await expect(ipDialog.getByRole('button', { name: '更新评分' })).toBeEnabled()
   const ipDialogV4Box = await ipDialog.getByRole('button', { name: 'touch-scope-node 显示 IPv4' }).boundingBox()
   expect(ipDialogV4Box?.height ?? 999).toBeLessThan(32)
   await page.keyboard.press('Escape')
@@ -644,9 +645,9 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, type?: string }
+      params?: { uuid?: string }
     } | null
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load') {
+    if (body?.method === 'common:getRecords') {
       await route.fulfill({
         json: {
           jsonrpc: '2.0',
@@ -887,9 +888,9 @@ test('instance detail refreshes one-hour load and cancels pending refresh on ran
     const body = route.request().postDataJSON() as {
       id?: number
       method?: string
-      params?: { uuid?: string, type?: string, hours?: number }
+      params?: { uuid?: string, hours?: number }
     } | null
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.hours === 1 && body.params?.uuid === SLOW_POLL_NODE_ID) {
+    if (body?.method === 'common:getRecords' && body.params?.hours === 1 && body.params?.uuid === SLOW_POLL_NODE_ID) {
       realtimeRequests += 1
       const seq = realtimeRequests
       if (seq === 2) {
@@ -936,7 +937,7 @@ test('instance detail refreshes one-hour load and cancels pending refresh on ran
       catch { /* The browser may already have aborted the superseded request. */ }
       return
     }
-    if (body?.method === 'common:getRecords' && body.params?.type === 'load' && body.params?.uuid === SLOW_POLL_NODE_ID) {
+    if (body?.method === 'common:getRecords' && body.params?.uuid === SLOW_POLL_NODE_ID) {
       historyRequests += 1
       await route.fulfill({
         json: {

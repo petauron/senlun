@@ -189,7 +189,6 @@ pub(crate) async fn agent_probes(
 #[derive(Deserialize)]
 pub(crate) struct ProbeQuery {
     hours: Option<u32>,
-    task_id: Option<String>,
 }
 pub(crate) async fn probe_history(
     State(state): State<AppState>,
@@ -197,11 +196,11 @@ pub(crate) async fn probe_history(
     Query(query): Query<ProbeQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let now = current_time()?;
-    let hours = history_hours(query.hours, state.retention_days);
-    let task_id = query.task_id;
+    let retention_days = state.retention_days;
+    let hours = history_hours(query.hours, retention_days);
     Ok(Json(
         state
-            .database(move |storage| storage.probe_history(&id, task_id.as_deref(), hours, now))
+            .database(move |storage| storage.probe_history(&id, hours, retention_days, now))
             .await?,
     ))
 }

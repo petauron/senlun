@@ -149,7 +149,7 @@ test('public mode still hides hidden nodes and never exposes administrator write
   }
 })
 
-test('administrator can toggle the Emerald header map mode', async ({ page }) => {
+test('administrator can toggle the header map mode', async ({ page }) => {
   await login(page, '/admin?section=site')
   const original = await (await page.request.get('/api/admin/state')).json()
   try {

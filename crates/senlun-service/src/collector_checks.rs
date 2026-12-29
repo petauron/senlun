@@ -86,7 +86,7 @@ pub(crate) trait CollectorKind: 'static {
     fn validate_report(report: &Self::Report, now: u64) -> Result<IpAddr, StorageError>;
 }
 
-pub(crate) fn migrate(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+pub(crate) fn create_schema(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
     let prefix = kind.prefix();
     db.execute_batch(&format!(
         "CREATE TABLE {prefix}_collectors (
@@ -541,7 +541,7 @@ impl Kind {
             let capability = match row.get::<_, Option<i64>>(1)? {
                 Some(1) => "ready",
                 Some(_) => "unavailable",
-                None => "upgrade_required",
+                None => "pending",
             };
             let (_, checks) = nodes.entry(id).or_insert_with(|| (capability, Vec::new()));
             if let Some(family) = row.get::<_, Option<u8>>(2)? {

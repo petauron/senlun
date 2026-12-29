@@ -201,8 +201,8 @@ impl IntoResponse for AuthError {
     }
 }
 
-/// Called only inside Storage's backed-up, forward-only schema migration.
-pub(crate) fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+/// Creates authentication tables during fresh database initialization.
+pub(crate) fn create_schema(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(
         "CREATE TABLE auth_admin (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -236,7 +236,7 @@ pub(crate) fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 impl AuthState {
-    /// Opens only an existing, already migrated database. Never creates tables or migrates.
+    /// Opens only an existing, initialized database. Never creates tables.
     ///
     /// # Errors
     /// Returns an error for invalid configuration or unavailable authentication storage.
@@ -277,7 +277,7 @@ impl AuthState {
             "PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA cache_size = -1024;",
         )?;
         configure_limit(&connection, "main", max_database_bytes)?;
-        // Query all tables up front so startup fails closed if Storage did not migrate.
+        // Query all tables up front so startup fails closed if Storage did not initialize schema.
         connection.query_row("SELECT COUNT(*) FROM auth_admin", [], |row| {
             row.get::<_, i64>(0)
         })?;
@@ -2177,11 +2177,11 @@ mod tests {
     }
 
     #[test]
-    fn migration_rolls_back_and_sensitive_cookie_options_are_fixed() {
+    fn schema_creation_rolls_back_and_sensitive_cookie_options_are_fixed() {
         let mut connection = Connection::open_in_memory().unwrap();
         {
             let transaction = connection.transaction().unwrap();
-            migrate(&transaction).unwrap();
+            create_schema(&transaction).unwrap();
         }
         let tables: i64 = connection
             .query_row(

@@ -29,7 +29,6 @@ const SERVICE_NAMES: Record<string, string> = {
 const unlockGreen = 'border-emerald-500/40 bg-emerald-50 text-emerald-700 dark:border-[#228d5a]/50 dark:bg-[#0d2817] dark:text-[#04b84c]'
 const unlockAmber = 'border-amber-500/40 bg-amber-50 text-amber-800 dark:border-[#ca8f3e]/50 dark:bg-[#302416] dark:text-[#ca8f3e]'
 const unlockRed = 'border-red-500/35 bg-[#fce4ec] text-[#c62828] dark:border-[#f85149]/35 dark:bg-[#2d1416] dark:text-[#f85149]'
-const unlockBlue = 'border-blue-500/40 bg-blue-50 text-blue-700 dark:border-[#5796e6]/45 dark:bg-[#102038] dark:text-[#60a5fa]'
 const unlockMuted = 'border-border/70 bg-muted/70 text-muted-foreground'
 
 export function getUnlockServiceName(id: string) {
@@ -131,12 +130,6 @@ export function getUnlockServiceDisplay(service: UnlockServiceStatus | undefined
           : '仅自制剧',
         tone: unlockAmber,
         title: '仅解锁自制剧内容',
-      }
-    case 'app_only':
-      return {
-        label: 'App可用',
-        tone: unlockBlue,
-        title: 'API 通畅，仅匿名网页受 WAF 限制',
       }
     case 'china':
       return {

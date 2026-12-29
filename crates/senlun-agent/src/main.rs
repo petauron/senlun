@@ -465,10 +465,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 snapshots.send_replace(Some((collected_sequence, snapshot)));
             }
             result = &mut sender => {
+                const UNAUTHORIZED_ERROR: &str = concat!(
+                    "agent credential was rejected; rotate the node token in the admin panel ",
+                    "and run `senlun-agent credentials replace`, or remove the credential file ",
+                    "to re-enroll"
+                );
                 return match result {
-                    Ok(Err(SnapshotSendError::Unauthorized)) => Err(
-                        "agent credential was rejected; follow the documented rotate or re-enroll workflow".into()
-                    ),
+                    Ok(Err(SnapshotSendError::Unauthorized)) => Err(UNAUTHORIZED_ERROR.into()),
                     _ => Err("Agent snapshot sender stopped".into()),
                 };
             }
@@ -939,7 +942,7 @@ fn validate_local_text(
 fn include_network_interface(name: &str, allowed: Option<&HashSet<String>>) -> bool {
     allowed.map_or_else(
         || {
-            // Match Komari's default: virtual bridges and container links must
+            // Exclude virtual bridges and container links by default so they do
             // not double-count provider-facing traffic. An explicit allowlist
             // still overrides the default for intentional custom monitoring.
             const EXCLUDED_PREFIXES: [&str; 12] = [
@@ -971,7 +974,7 @@ fn sum_distinct_disks<'a>(
 
 #[cfg(unix)]
 fn disk_usage(disk: &sysinfo::Disk) -> Option<(u64, u64)> {
-    // Komari counts allocated blocks as used; blocks reserved for the
+    // Count allocated blocks as used; blocks reserved for the
     // filesystem are not ordinary-user available space, but are not used.
     let stats = rustix::fs::statvfs(disk.mount_point()).ok()?;
     Some(disk_usage_from_blocks(
@@ -1100,7 +1103,7 @@ mod tests {
         .unwrap()
     }
 
-    const OLD_ACK: &str = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;
+    const BASE_ACK: &str = r#"{"accepted":true,"server_time_unix_ms":1,"clock_skew_ms":0}"#;
 
     #[tokio::test]
     async fn snapshot_negotiation_replays_the_same_sample_on_conflict() {
@@ -1138,7 +1141,7 @@ mod tests {
             assert_eq!(actual, path);
             assert_eq!(body["sample_id"], format!("sample-{at}"));
             assert_eq!(body.get("host_name").is_some(), path == full);
-            let mut ack: serde_json::Value = serde_json::from_str(OLD_ACK).unwrap();
+            let mut ack: serde_json::Value = serde_json::from_str(BASE_ACK).unwrap();
             if at > 1 && status == 200 {
                 let hash = if path == full {
                     serde_json::from_value::<SystemSnapshot>(body)
@@ -1174,19 +1177,19 @@ mod tests {
         // While the first response is held back, collection can publish twice.
         tx.send_replace(Some((2, sample(2))));
         tx.send_replace(Some((3, sample(3))));
-        reply(&mut first, 200, OLD_ACK).await;
+        reply(&mut first, 200, BASE_ACK).await;
         let (mut second, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(request(&mut second).await.1["collected_at_unix_ms"], 3);
-        reply(&mut second, 200, OLD_ACK).await;
+        reply(&mut second, 200, BASE_ACK).await;
         drop(tx);
         assert!(worker.await.unwrap().is_ok());
     }
 
     #[test]
-    fn network_interface_defaults_match_komari_without_blocking_an_explicit_allowlist() {
+    fn network_interface_defaults_exclude_virtual_links_without_blocking_an_explicit_allowlist() {
         for name in [
             "br0",
             "cni0",
