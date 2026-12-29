@@ -1,0 +1,27 @@
+Senlun
+Copyright 2026 Petauron
+
+This product includes software developed by Petauron contributors.
+
+Rust crate licenses and original copyright/notice files are generated at build
+time into RUST_THIRD_PARTY_LICENSES.html, and notices for the pinned Rust
+standard library into RUST_STDLIB_LICENSES.html. Both files accompany the
+published native release archives.
+
+The Web interface includes modified software from Komari Theme Emerald,
+Copyright 2026 Tokinx, under the MIT License.
+
+Packaged country flags are from flag-icons,
+Copyright 2013 Panayiotis Lipiridis, under the MIT License.
+
+Selected SVG icons are generated from Iconify JSON collections. The included
+IconPark icons are Apache-2.0 licensed; Lucide icons are ISC licensed (with
+some Feather-derived icons under MIT); and Tabler Icons are MIT licensed. See
+web/THIRD_PARTY_NOTICES.md for versions and required notices.
+
+Licenses and notices for JavaScript dependencies included in the production
+bundle are distributed as web/dist/THIRD_PARTY_LICENSES.md.
+
+The Linux Agent statically includes musl libc (MIT license). Its complete
+compiler-sysroot copyright notice is included as MUSL_COPYRIGHT.txt in each
+Linux release archive. The Service retains its GNU libc baseline.
