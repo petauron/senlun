@@ -649,40 +649,28 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
         storage.ingest_probes(&node.agent_token, &extra, start + 2000),
         Err(StorageError::RateLimited)
     ));
-    let history = storage
-        .probe_history(
-            &node.node_id,
-            1,
-            crate::DEFAULT_RETENTION_DAYS,
-            start + 3000,
-        )
-        .unwrap();
+    let history = matching_history(&storage, &node.node_id, 1, start + 3000);
     assert_eq!(history["summary"][0]["samples"], 32);
-    let before: String = storage
-        .connection()
-        .unwrap()
-        .query_row(
-            "SELECT data FROM probe_minutes WHERE node_id=?1 AND task_id=?2",
-            params![node.node_id, task.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let bucket: ProbeMinute = decode(&before).unwrap();
+    let read_probe_minute = |storage: &Storage| -> (String, ProbeMinute) {
+        let raw: String = storage
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT data FROM probe_minutes WHERE node_id=?1 AND task_id=?2",
+                params![node.node_id, task.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bucket = decode(&raw).unwrap();
+        (raw, bucket)
+    };
+    let (before, bucket) = read_probe_minute(&storage);
     assert_eq!(bucket.latencies.len(), 32);
     assert_eq!(bucket.recent_ids.len(), 32);
     storage
         .flush_monitoring(start + 12 * MINUTE, false)
         .unwrap();
-    let after: String = storage
-        .connection()
-        .unwrap()
-        .query_row(
-            "SELECT data FROM probe_minutes WHERE node_id=?1 AND task_id=?2",
-            params![node.node_id, task.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let bucket: ProbeMinute = decode(&after).unwrap();
+    let (after, bucket) = read_probe_minute(&storage);
     assert_eq!(bucket.latencies.len(), 32);
     assert!(bucket.recent_ids.is_empty());
     assert!(after.len() < before.len());

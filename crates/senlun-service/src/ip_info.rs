@@ -691,18 +691,21 @@ mod tests {
     #[tokio::test]
     async fn mainland_china_precheck_falls_back_to_agent_reported_region() {
         let (_directory, state, node_id) = test_state_with_node(true);
-        state
-            .storage
-            .connection()
-            .unwrap()
-            .execute(
-                "UPDATE nodes SET region = 'CN' WHERE id = ?1",
-                params![&node_id],
-            )
-            .unwrap();
+        let db = state.storage.connection().unwrap();
+        db.execute(
+            "UPDATE nodes SET region = 'CN' WHERE id = ?1",
+            params![&node_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE node_options SET data = ?2 WHERE node_id = ?1",
+            params![&node_id, json!({"ipv4": "1.1.1.1"}).to_string()],
+        )
+        .unwrap();
+        drop(db);
         let input = Input {
             uuid: node_id,
-            ip: "198.51.100.10".to_owned(),
+            ip: "1.1.1.1".to_owned(),
         };
         let error = validate(&state, &input).await.unwrap_err();
         assert_eq!(error.message, "mainland China nodes are excluded");
