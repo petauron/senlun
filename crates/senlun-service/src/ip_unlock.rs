@@ -142,14 +142,8 @@ fn validate_report(report: &UnlockReport, now: u64) -> Result<IpAddr, StorageErr
     }
     for entry in &report.services {
         if !required.contains(&entry.id.as_str())
-            || ![
-                "unlocked",
-                "originals_only",
-                "china",
-                "blocked",
-                "unknown",
-            ]
-            .contains(&entry.status.as_str())
+            || !["unlocked", "originals_only", "china", "blocked", "unknown"]
+                .contains(&entry.status.as_str())
             || !valid_region_opt(entry.region.as_deref())
         {
             return Err(StorageError::InvalidInput("invalid unlock service entry"));

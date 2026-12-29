@@ -189,10 +189,16 @@ const trafficUsageText = computed(() => {
   return `${usedText} / ${selectedTrafficQuota.value}`
 })
 
+function formatOptionalBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined)
+    return '--'
+  return formatBytes(value)
+}
+
 const trafficDirectionText = computed(() => {
-  const up = selectedTraffic.value?.up_bytes
-  const down = selectedTraffic.value?.down_bytes
-  return `${up == null ? '--' : formatBytes(up)} / ${down == null ? '--' : formatBytes(down)}`
+  const upText = formatOptionalBytes(selectedTraffic.value?.up_bytes)
+  const downText = formatOptionalBytes(selectedTraffic.value?.down_bytes)
+  return `${upText} / ${downText}`
 })
 
 const trafficStatusMessage = computed(() => trafficSelectionMessage(selectedTraffic.value))

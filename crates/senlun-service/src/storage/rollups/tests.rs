@@ -541,7 +541,12 @@ fn distinct_latencies_and_reverse_source_times_keep_exact_percentiles_and_failur
         .flush_monitoring(start + 12 * MINUTE, false)
         .unwrap();
     let history = storage
-        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 12 * MINUTE)
+        .probe_history(
+            &node.node_id,
+            1,
+            crate::DEFAULT_RETENTION_DAYS,
+            start + 12 * MINUTE,
+        )
         .unwrap();
     let summary = &history["summary"][0];
     assert_eq!(summary["samples"], 25);
@@ -645,7 +650,12 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
         Err(StorageError::RateLimited)
     ));
     let history = storage
-        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 3000)
+        .probe_history(
+            &node.node_id,
+            1,
+            crate::DEFAULT_RETENTION_DAYS,
+            start + 3000,
+        )
         .unwrap();
     assert_eq!(history["summary"][0]["samples"], 32);
     let before: String = storage
@@ -800,7 +810,12 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
     storage.flush_monitoring(start + 2000, true).unwrap();
     // All 33 persisted samples still cover both cold slices of the first hot minute.
     let exact = storage
-        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 2000)
+        .probe_history(
+            &node.node_id,
+            1,
+            crate::DEFAULT_RETENTION_DAYS,
+            start + 2000,
+        )
         .unwrap();
     assert_eq!(exact["history_resolution_ms"], 0);
     assert_eq!(exact["chart_source_points"], 33);
@@ -818,7 +833,12 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
         )
         .unwrap();
     let history = storage
-        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 4000)
+        .probe_history(
+            &node.node_id,
+            1,
+            crate::DEFAULT_RETENTION_DAYS,
+            start + 4000,
+        )
         .unwrap();
     assert_eq!(history["history_resolution_ms"], MINUTE);
     assert_eq!(history["summary"][0]["samples"], 33);
@@ -846,7 +866,12 @@ fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
     };
     let count = |storage: &Storage, after, samples: u64, resolution: u64| {
         let detail = storage
-            .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 10_000)
+            .probe_history(
+                &node.node_id,
+                1,
+                crate::DEFAULT_RETENTION_DAYS,
+                start + 10_000,
+            )
             .unwrap();
         assert_eq!(detail["summary"][0]["p95_latency_ms"], 10.0);
         assert_eq!(detail["chart_source_points"], samples);
