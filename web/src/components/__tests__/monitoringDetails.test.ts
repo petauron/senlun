@@ -29,10 +29,12 @@ vi.mock('@/stores/app', () => ({
 }))
 
 vi.mock('@/components/LoadChart.vue', () => ({
+  __esModule: true,
   default: () => null,
 }))
 
 vi.mock('@/components/ProbeHistory.vue', () => ({
+  __esModule: true,
   default: () => null,
 }))
 
