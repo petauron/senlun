@@ -1,0 +1,171 @@
+import type { SelectedTraffic } from './rpc'
+import { getSharedApi } from './api'
+
+export interface SiteSettings {
+  site_name: string
+  private_site: boolean
+  agent_interval_seconds: number
+  ip_info_enabled?: boolean
+  daily_exchange_rates?: boolean
+  earth_view_mode: 'maps' | 'cards' | 'hide'
+}
+
+export interface ManagedNode {
+  id: string
+  name: string
+  region: string
+  group: string
+  weight: number
+  hidden: boolean
+  tags: string
+  public_remark: string
+  ipv4?: string
+  ipv6?: string
+  price: number
+  currency: string
+  billing_cycle_days: number
+  expired_at_unix_ms: number | null
+  auto_renewal: boolean
+  auto_extend_expiry?: boolean
+  billing_utc_offset_minutes?: number
+  estimated_expiry_unix_ms?: number
+  selected_traffic?: SelectedTraffic
+  traffic_limit_bytes: number
+  traffic_limit_type: 'sum' | 'max' | 'min' | 'up' | 'down'
+  traffic_reset_day: number
+  traffic_next_reset_unix_ms?: number | null
+  disabled?: boolean
+  online?: boolean
+}
+
+export interface ProbeTask {
+  id: string
+  name: string
+  weight: number
+  kind: 'icmp' | 'tcp' | 'http'
+  target: string
+  interval_seconds: number
+  timeout_seconds: number
+  enabled: boolean
+  scope_mode?: 'all' | 'selected'
+  node_ids: string[]
+}
+
+export interface NotificationChannel {
+  id: string
+  name: string
+  kind: 'webhook'
+  url: string
+  enabled: boolean
+}
+
+export interface AlertRule {
+  id: string
+  name: string
+  scope_mode?: 'all' | 'selected'
+  node_ids: string[]
+  metric: 'offline' | 'cpu' | 'memory' | 'disk' | 'traffic' | 'expiry'
+  threshold: number
+  duration_seconds: number
+  cooldown_seconds: number
+  channel_ids: string[]
+  enabled: boolean
+}
+
+export interface Incident {
+  id: string
+  node_id: string
+  rule_id: string
+  message: string
+  status: string
+  opened_at_unix_ms: number
+  updated_at_unix_ms: number
+}
+
+export interface AdminState {
+  settings: SiteSettings
+  nodes: ManagedNode[]
+  probes: ProbeTask[]
+  alert_rules: AlertRule[]
+  channels: NotificationChannel[]
+  incidents: Incident[]
+  notification_failures: { happened_at_unix_ms: number, subject: string }[]
+}
+
+export interface ProbeRecord {
+  task_id: string
+  collected_at_unix_ms: number
+  received_at_unix_ms: number
+  latency_ms: number | null
+  success: boolean
+  error: string | null
+  samples?: number
+  failed_samples?: number
+  resolution_ms?: number
+  aggregated?: boolean
+}
+
+export interface ProbeHistory {
+  tasks: Pick<ProbeTask, 'id' | 'name' | 'kind' | 'interval_seconds'>[]
+  records: ProbeRecord[]
+  chart: {
+    task_id: string
+    received_at_unix_ms: number
+    latency_ms: number | null
+    failed_samples: number
+    samples: number
+  }[]
+  summary: {
+    task_id: string
+    samples: number
+    loss_percent: number
+    avg_latency_ms: number | null
+    min_latency_ms: number | null
+    max_latency_ms: number | null
+    latest_latency_ms: number | null
+    p50_latency_ms: number | null
+    p95_latency_ms: number | null
+    p99_latency_ms: number | null
+    p99_p50_ratio: number | null
+  }[]
+  chart_source_points: number
+  history_resolution_ms?: number
+  chart_bucket_ms: number
+  range_start_unix_ms: number
+  range_end_unix_ms: number
+}
+
+/** Do not send read-only counters or newly added admin-state fields as metadata. */
+export function nodeMetadata(node: ManagedNode): ManagedNode {
+  const { id, name, region, group, weight, hidden, tags, public_remark, ipv4, ipv6, price, currency, billing_cycle_days, expired_at_unix_ms, auto_renewal, traffic_limit_bytes, traffic_limit_type, traffic_reset_day } = node
+  return {
+    id,
+    name,
+    region,
+    group,
+    weight,
+    hidden,
+    tags,
+    public_remark,
+    ipv4: ipv4 ?? '',
+    ipv6: ipv6 ?? '',
+    price,
+    currency,
+    billing_cycle_days,
+    expired_at_unix_ms,
+    auto_renewal,
+    ...(node.auto_extend_expiry === undefined
+      ? {}
+      : { auto_extend_expiry: node.auto_extend_expiry }),
+    ...(node.billing_utc_offset_minutes === undefined
+      ? {}
+      : { billing_utc_offset_minutes: node.billing_utc_offset_minutes }),
+    traffic_limit_bytes,
+    traffic_limit_type,
+    traffic_reset_day,
+  }
+}
+
+export function fetchProbeHistory(id: string, hours: number, signal?: AbortSignal): Promise<ProbeHistory> {
+  return getSharedApi().get(`v1/nodes/${encodeURIComponent(id)}/probes?hours=${hours}`, signal)
+}
