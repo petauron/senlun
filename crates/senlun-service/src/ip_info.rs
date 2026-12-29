@@ -691,18 +691,19 @@ mod tests {
     #[tokio::test]
     async fn mainland_china_precheck_falls_back_to_agent_reported_region() {
         let (_directory, state, node_id) = test_state_with_node(true);
-        let db = state.storage.connection().unwrap();
-        db.execute(
-            "UPDATE nodes SET region = 'CN' WHERE id = ?1",
-            params![&node_id],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE node_options SET data = ?2 WHERE node_id = ?1",
-            params![&node_id, json!({"ipv4": "1.1.1.1"}).to_string()],
-        )
-        .unwrap();
-        drop(db);
+        {
+            let db = state.storage.connection().unwrap();
+            db.execute(
+                "UPDATE nodes SET region = 'CN' WHERE id = ?1",
+                params![&node_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE node_options SET data = ?2 WHERE node_id = ?1",
+                params![&node_id, json!({"ipv4": "1.1.1.1"}).to_string()],
+            )
+            .unwrap();
+        }
         let input = Input {
             uuid: node_id,
             ip: "1.1.1.1".to_owned(),
