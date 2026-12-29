@@ -2,15 +2,12 @@
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode, Url};
-use senlun_protocol::{
-    AgentTaskBatch, AgentTaskClaim, IP_UNLOCK_SCHEMA_VERSION, IpUnlockClaim,
-    RETURN_ROUTE_SCHEMA_VERSION, ReturnRouteClaim,
-};
+use senlun_protocol::{AgentTaskBatch, AgentTaskClaim, IP_UNLOCK_SCHEMA_VERSION, IpUnlockClaim};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::{
-    ip_unlock, read_json_limited, return_routes,
+    ip_unlock, read_json_limited,
     task_lease::{ResultDelivery, post_result},
 };
 
@@ -84,34 +81,20 @@ impl Control {
 
 #[derive(Default)]
 struct Workers {
-    routes: JoinSet<ResultDelivery>,
     unlock: JoinSet<ResultDelivery>,
 }
 
 impl Workers {
     fn reap(&mut self) -> bool {
-        for slot in [&mut self.routes, &mut self.unlock] {
-            if let Some(result) = slot.try_join_next()
-                && !matches!(result, Ok(ResultDelivery::Done))
-            {
-                return false;
-            }
+        if let Some(result) = self.unlock.try_join_next()
+            && !matches!(result, Ok(ResultDelivery::Done))
+        {
+            return false;
         }
         true
     }
 
     fn dispatch(&mut self, control: &Control, batch: AgentTaskBatch, started: Instant) {
-        if let Some(task) = batch.return_route
-            && self.routes.is_empty()
-        {
-            let control = control.clone();
-            self.routes.spawn(async move {
-                let result = return_routes::execute(task, started).await;
-                control
-                    .deliver("api/v1/agents/return-routes/result", result)
-                    .await
-            });
-        }
         if let Some(task) = batch.ip_unlock
             && self.unlock.is_empty()
         {
@@ -128,30 +111,17 @@ impl Workers {
 
 async fn run(control: Control) {
     let mut workers = Workers::default();
-    let mut availability = return_routes::AvailabilityCache::new();
     loop {
         if !workers.reap() {
             return;
         }
-        let return_routes = if workers.routes.is_empty() {
-            Some(ReturnRouteClaim {
-                schema_version: RETURN_ROUTE_SCHEMA_VERSION,
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                available: availability.get().await,
-            })
-        } else {
-            None
-        };
         let ip_unlock = workers.unlock.is_empty().then(|| IpUnlockClaim {
             schema_version: IP_UNLOCK_SCHEMA_VERSION,
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             available: true,
         });
-        if return_routes.is_some() || ip_unlock.is_some() {
-            let claim = AgentTaskClaim {
-                return_routes,
-                ip_unlock,
-            };
+        if ip_unlock.is_some() {
+            let claim = AgentTaskClaim { ip_unlock };
             let started = Instant::now();
             match control.claim("api/v1/agents/tasks/claim", &claim).await {
                 Ok(batch) => workers.dispatch(&control, batch, started),
@@ -194,29 +164,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn combined_workers_deliver_independently_and_retry_within_the_lease() {
+    async fn ip_unlock_worker_delivers_and_retries_within_the_lease() {
         let (listener, worker) = fixture().await;
         let (mut first, path, _) = next(&listener).await;
         assert_eq!(path, "/api/v1/agents/tasks/claim");
-        // Valid IDs with invalid expiry exercise independent result delivery
-        // without launching external network collectors.
+        // A valid ID with invalid expiry exercises result delivery and retry
+        // without launching external network requests.
         let task = json!({
             "id": uuid::Uuid::new_v4().to_string(), "family": 4,
             "address": "1.1.1.1", "expires_at_unix_ms": 0
         });
-        let batch = json!({"return_route":task,"ip_unlock":task});
+        let batch = json!({"ip_unlock": task});
         reply(&mut first, 200, &batch.to_string()).await;
-        let mut held = None;
-        for _ in 0..2 {
-            let (mut stream, path, outcome) = next(&listener).await;
-            assert_eq!(outcome["error"], "invalid_task");
-            if path == "/api/v1/agents/return-routes/result" {
-                held = Some(stream);
-            } else {
-                assert_eq!(path, "/api/v1/agents/ip-unlock/result");
-                reply(&mut stream, 503, "").await;
-            }
-        }
+        let (mut failed, path, outcome) = next(&listener).await;
+        assert_eq!(path, "/api/v1/agents/ip-unlock/result");
+        assert_eq!(outcome["error"], "invalid_task");
+        reply(&mut failed, 503, "").await;
         let (mut retry, path, outcome) = next(&listener).await;
         assert_eq!(path, "/api/v1/agents/ip-unlock/result");
         assert_eq!(outcome["id"], task["id"]);
@@ -224,12 +187,10 @@ mod tests {
         let (mut idle, path, claim) = next(&listener).await;
         assert_eq!(path, "/api/v1/agents/tasks/claim");
         assert!(claim.get("ip_unlock").is_some());
-        assert!(claim.get("return_routes").is_none());
         reply(&mut idle, 401, "").await;
         timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()
             .unwrap();
-        drop(held.unwrap());
     }
 }

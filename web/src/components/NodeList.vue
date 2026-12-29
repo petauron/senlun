@@ -7,7 +7,6 @@ import NodeBandwidthBadge from '@/components/NodeBandwidthBadge.vue'
 import NodeIpScores from '@/components/NodeIpScores.vue'
 import NodeNetworkControls from '@/components/NodeNetworkControls.vue'
 import NodeProbePanel from '@/components/NodeProbePanel.vue'
-import NodeReturnRoutes from '@/components/NodeReturnRoutes.vue'
 import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { DataTooltip } from '@/components/ui/data-tooltip'
 import { ProgressThin } from '@/components/ui/progress-thin'
@@ -63,19 +62,13 @@ const columns: ColumnConfig[] = [
   {
     key: 'quality',
     label: 'IP 质量',
-    width: '236px',
+    width: '216px',
     sortable: false,
   },
   {
     key: 'latency',
-    label: '三网延迟',
+    label: '探测延迟',
     width: '240px',
-    sortable: false,
-  },
-  {
-    key: 'routes',
-    label: '三网回程',
-    width: '244px',
     sortable: false,
   },
   {
@@ -346,9 +339,6 @@ function getRowTransitionStyle(index: number): Record<string, string> {
             </div>
             <div v-else-if="col.key === 'latency'" role="cell" class="relative z-10 min-w-0">
               <NodeProbePanel :node="node" compact />
-            </div>
-            <div v-else-if="col.key === 'routes'" role="cell" class="relative z-10 min-w-0">
-              <NodeReturnRoutes :node="node" compact />
             </div>
             <!-- 操作系统 -->
             <div v-else-if="col.key === 'os'" role="cell" class="flex justify-center">

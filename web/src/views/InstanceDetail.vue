@@ -6,7 +6,6 @@ import { useRoute, useRouter } from 'vue-router'
 import NodeBandwidthBadge from '@/components/NodeBandwidthBadge.vue'
 import NodeIpScores from '@/components/NodeIpScores.vue'
 import NodeNetworkControls from '@/components/NodeNetworkControls.vue'
-import NodeReturnRoutes from '@/components/NodeReturnRoutes.vue'
 import NodeUnlockSummary from '@/components/NodeUnlockSummary.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -15,6 +14,7 @@ import { Empty } from '@/components/ui/empty'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useExchangeRates } from '@/composables/useExchangeRates'
+import { getAvailableIpVersions } from '@/composables/useNodeIpVersion'
 import { useNodesStore } from '@/stores/nodes'
 import {
   DETAIL_HISTORY_HOURS,
@@ -53,6 +53,7 @@ onMounted(() => {
 
 const uuid = computed(() => String(route.params.id ?? ''))
 const data = computed(() => nodesStore.nodesByUuid.get(uuid.value))
+const hasMultipleIpVersions = computed(() => Boolean(data.value && getAvailableIpVersions(data.value).length > 1))
 const detailStatus = computed(() => {
   if (!UUID_PATTERN.test(uuid.value))
     return 'missing'
@@ -248,12 +249,11 @@ const trafficProgressStyle = computed(() => ({
         <NodeIpScores :node="data" :show-china-badge="false" />
         <NodeUnlockSummary :node="data" mode="badge" />
       </div>
-      <div class="px-4">
+      <div v-if="hasMultipleIpVersions" class="px-4">
         <div
           class="max-w-md rounded-xl border border-border/60 px-3 py-2 transition-colors bg-background/60"
         >
           <NodeNetworkControls :node="data" mobile-touch-target />
-          <NodeReturnRoutes :node="data" />
         </div>
       </div>
       <NodeUnlockSummary :node="data" mode="panel" />

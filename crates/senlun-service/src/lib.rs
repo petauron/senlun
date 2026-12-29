@@ -36,7 +36,6 @@ mod ip_info;
 mod ip_unlock;
 mod management;
 mod notifications;
-mod return_routes;
 mod session_gate;
 mod snapshot_validation;
 mod storage;
@@ -459,7 +458,6 @@ pub fn router(state: AppState) -> Router {
         .merge(management::routes())
         .merge(ip_info::routes())
         .merge(collector_checks::routes::<ip_unlock::IpUnlock>())
-        .merge(collector_checks::routes::<return_routes::ReturnRoute>())
         .route("/api/rpc2", post(rpc_handler))
         .route("/api/public", get(public_settings))
         .route("/api/me", get(me))
@@ -622,46 +620,21 @@ async fn claim_tasks(
     Json(input): Json<senlun_protocol::AgentTaskClaim>,
 ) -> Result<Json<senlun_protocol::AgentTaskBatch>, ApiError> {
     let token = bearer_token(&headers)?.to_owned();
-    if input.return_routes.is_none() && input.ip_unlock.is_none() {
-        return Err(ApiError::bad_request("no collectors requested"));
-    }
-    if let Some(claim) = &input.return_routes {
-        Storage::validate_collector_claim::<return_routes::ReturnRoute>(claim)
-            .map_err(map_storage_error)?;
-    }
-    if let Some(claim) = &input.ip_unlock {
-        Storage::validate_collector_claim::<ip_unlock::IpUnlock>(claim)
-            .map_err(map_storage_error)?;
-    }
+    let claim = input
+        .ip_unlock
+        .ok_or_else(|| ApiError::bad_request("no collectors requested"))?;
+    Storage::validate_collector_claim::<ip_unlock::IpUnlock>(&claim)
+        .map_err(map_storage_error)?;
     let now = current_time()?;
     state
         .database(move |storage| {
             let mut db = storage.connection()?;
             let tx = db.transaction()?;
             let node = control::authenticated_node(&tx, &token)?;
-            let return_route = input
-                .return_routes
-                .as_ref()
-                .map(|claim| {
-                    Storage::claim_collector_tx::<return_routes::ReturnRoute>(
-                        &tx, &node, claim, now,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let ip_unlock = input
-                .ip_unlock
-                .as_ref()
-                .map(|claim| {
-                    Storage::claim_collector_tx::<ip_unlock::IpUnlock>(&tx, &node, claim, now)
-                })
-                .transpose()?
-                .flatten();
+            let ip_unlock =
+                Storage::claim_collector_tx::<ip_unlock::IpUnlock>(&tx, &node, &claim, now)?;
             tx.commit()?;
-            Ok(senlun_protocol::AgentTaskBatch {
-                return_route,
-                ip_unlock,
-            })
+            Ok(senlun_protocol::AgentTaskBatch { ip_unlock })
         })
         .await
         .map(Json)
@@ -2026,78 +1999,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn combined_claim_is_atomic_and_preserves_independent_leases() {
+    async fn task_claim_validates_payload_and_leases_ip_unlock() {
         let (_directory, state) = test_state();
         let node = control_tests::enroll_node(&state.storage);
-        for table in ["return_route_checks", "ip_unlock_checks"] {
-            queue_check(&state.storage, &node.node_id, table, table, false);
-        }
+        queue_check(
+            &state.storage,
+            &node.node_id,
+            "ip_unlock_checks",
+            "ip_unlock_checks",
+            false,
+        );
         let claim = json!({"schema_version":1,"agent_version":"test","available":true});
         let path = "/api/v1/agents/tasks/claim";
         let token = &node.agent_token;
         let invalid = json!({"schema_version":0,"agent_version":"test","available":true});
-        let invalid_request = json!({"return_routes":claim,"ip_unlock":invalid});
+        let invalid_request = json!({"ip_unlock": invalid});
         for bad in [json!({}), invalid_request] {
             let response = agent_post(&state, path, token, &bad).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
-        let request = json!({"return_routes":claim,"ip_unlock":claim});
+        let before = unix_time_ms().unwrap();
+        let request = json!({"ip_unlock": claim});
         let response = agent_post(&state, path, token, &request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let batch: senlun_protocol::AgentTaskBatch =
             serde_json::from_value(response_json(response).await).unwrap();
-        let route = batch.return_route.unwrap();
         let unlock = batch.ip_unlock.unwrap();
-        assert_eq!(route.id, "return_route_checks");
         assert_eq!(unlock.id, "ip_unlock_checks");
-        assert_eq!(
-            route.expires_at_unix_ms - senlun_protocol::RETURN_ROUTE_LEASE_MS,
-            unlock.expires_at_unix_ms - senlun_protocol::IP_UNLOCK_LEASE_MS
-        );
-        state
-            .storage
-            .connection()
-            .unwrap()
-            .execute_batch(
-                "UPDATE return_route_checks SET state='pending';
-                 UPDATE ip_unlock_checks SET state='pending';",
-            )
-            .unwrap();
-        let response = agent_post(&state, path, token, &json!({"ip_unlock":claim})).await;
-        let only_unlock = response_json(response).await;
-        assert!(only_unlock.get("return_route").is_none());
-        assert_eq!(only_unlock["ip_unlock"]["id"], "ip_unlock_checks");
+        assert!(unlock.expires_at_unix_ms >= before + senlun_protocol::IP_UNLOCK_LEASE_MS);
     }
 
     #[tokio::test]
-    async fn combined_claim_observes_separate_running_limits() {
+    async fn task_claim_enforces_ip_unlock_running_limit() {
         let (_directory, state) = test_state();
         let node = control_tests::enroll_node(&state.storage);
-        for table in ["return_route_checks", "ip_unlock_checks"] {
-            queue_check(&state.storage, &node.node_id, table, table, false);
-        }
+        queue_check(
+            &state.storage,
+            &node.node_id,
+            "ip_unlock_checks",
+            "waiting",
+            false,
+        );
         for _ in 0..4 {
             let busy = control_tests::enroll_node(&state.storage).node_id;
             queue_check(&state.storage, &busy, "ip_unlock_checks", &busy, true);
         }
         let claim = json!({"schema_version":1,"agent_version":"test","available":true});
-        let request = json!({"return_routes":claim,"ip_unlock":claim});
+        let request = json!({"ip_unlock": claim});
         let path = "/api/v1/agents/tasks/claim";
         let response = agent_post(&state, path, &node.agent_token, &request).await;
-        let batch = response_json(response).await;
-        assert_eq!(batch["return_route"]["id"], "return_route_checks");
-        assert!(batch.get("ip_unlock").is_none());
-        let busy = control_tests::enroll_node(&state.storage).node_id;
-        queue_check(&state.storage, &busy, "return_route_checks", &busy, true);
-        let waiting = control_tests::enroll_node(&state.storage);
-        queue_check(
-            &state.storage,
-            &waiting.node_id,
-            "return_route_checks",
-            "waiting",
-            false,
-        );
-        let response = agent_post(&state, path, &waiting.agent_token, &request).await;
         assert_eq!(response_json(response).await, json!({}));
     }
 

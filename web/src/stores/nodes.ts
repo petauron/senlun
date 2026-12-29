@@ -12,9 +12,6 @@ export interface NodeData {
   ip_unlock_checks?: Client['ip_unlock_checks']
   ip_unlock_capability?: Client['ip_unlock_capability']
   ip_unlocks?: Client['ip_unlocks']
-  return_route_checks?: Client['return_route_checks']
-  return_route_capability?: Client['return_route_capability']
-  return_routes?: Client['return_routes']
   ip_scores?: Client['ip_scores']
   probes?: NodeProbe[]
   uuid: string
@@ -134,9 +131,6 @@ const useNodesStore = defineStore('nodes', () => {
       ip_unlock_checks: client.ip_unlock_checks,
       ip_unlock_capability: client.ip_unlock_capability,
       ip_unlocks: client.ip_unlocks,
-      return_route_checks: client.return_route_checks,
-      return_route_capability: client.return_route_capability,
-      return_routes: client.return_routes,
       ip_scores: client.ip_scores,
       ipv4: client.ipv4,
       ipv6: client.ipv6,

@@ -54,24 +54,6 @@ export interface IpScore {
   classification?: IpClassification | null
 }
 
-export interface ReturnRoute {
-  family: 4 | 6
-  region: string
-  protocol: string
-  source: string
-  checked_at_unix_ms: number
-  address_changed: boolean
-  carriers: { carrier: string, target: string, status: string, label: string }[]
-}
-
-export interface ReturnRouteCheck {
-  family: 4 | 6
-  state: 'pending' | 'running' | 'succeeded' | 'failed'
-  error: string
-  created_at_unix_ms: number
-  finished_at_unix_ms: number
-}
-
 export interface GoogleUnlockStatus {
   status: 'normal' | 'china' | 'captcha' | 'unknown'
   region?: string | null
@@ -103,9 +85,6 @@ export interface Client {
   ip_unlock_checks?: IpUnlockCheck[]
   ip_unlock_capability?: 'ready' | 'unavailable' | 'pending'
   ip_unlocks?: IpUnlockReport[]
-  return_route_checks?: ReturnRouteCheck[]
-  return_route_capability?: 'ready' | 'unavailable' | 'pending'
-  return_routes?: ReturnRoute[]
   ip_scores?: IpScore[]
   probes?: NodeProbe[]
   uuid: string

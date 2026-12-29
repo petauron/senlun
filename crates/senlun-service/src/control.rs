@@ -111,8 +111,6 @@ pub(crate) struct NodeOptions {
     pub hidden: bool,
     pub tags: String,
     #[serde(default)]
-    pub return_routes: Vec<crate::return_routes::RouteReport>,
-    #[serde(default)]
     pub ip_unlocks: Vec<crate::ip_unlock::UnlockReport>,
     pub public_remark: String,
     pub ipv4: String,
@@ -471,11 +469,8 @@ impl Storage {
         options.estimated_expiry_unix_ms = same_expiry
             .filter(|_| options.auto_extend_expiry == Some(true))
             .and_then(|old| old.estimated_expiry_unix_ms);
-        // Route and unlock reports are read-only metadata here; only an authenticated,
+        // Unlock reports are read-only metadata here; only an authenticated,
         // matching one-shot result may replace them. Preserve them on unrelated editor saves.
-        options.return_routes = previous
-            .as_ref()
-            .map_or_else(Vec::new, |old| old.return_routes.clone());
         options.ip_unlocks = previous
             .as_ref()
             .map_or_else(Vec::new, |old| old.ip_unlocks.clone());
@@ -1460,7 +1455,6 @@ impl NodeMetadata {
             value["selected_traffic"] = json!(self.selected);
         }
         if let Some(o) = options {
-            crate::return_routes::decorate(o, value);
             crate::ip_unlock::decorate(o, value);
             value["name"] = json!(o.name);
             if !o.region.is_empty() {

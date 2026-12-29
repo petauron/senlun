@@ -5,7 +5,6 @@ import { createSSRApp, reactive } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import NodeNetworkControls from '@/components/NodeNetworkControls.vue'
 import NodeProbeSummary from '@/components/NodeProbeSummary.vue'
-import { useAuthStore } from '@/stores/auth'
 import { useNodesStore } from '@/stores/nodes'
 import InstanceDetail from '@/views/InstanceDetail.vue'
 
@@ -177,83 +176,47 @@ describe('node probe summary compact list view', () => {
   })
 })
 
-describe('node network controls pending capability', () => {
-  it('shows pending capability guidance instead of asking to upgrade the agent', async () => {
-    const auth = useAuthStore(pinia)
-    auth.status = {
-      initialized: true,
-      logged_in: true,
-      username: 'admin',
-      csrf_token: 'csrf',
-      totp_enabled: false,
-      oauth_enabled: false,
-      oauth_totp_required: false,
-    }
+describe('node network controls IP version switching', () => {
+  it('renders IPv4/IPv6 switching for dual-stack nodes and hides the panel for single-stack nodes', async () => {
     const store = useNodesStore(pinia)
     store.initNodes({
       [NODE_UUID]: makeClient({
         ipv4: '198.51.100.61',
-        return_route_capability: 'pending',
-      }),
-    }, {
-      [NODE_UUID]: {
-        time: '2026-06-01T12:00:00Z',
-        cpu: 0,
-        gpu: null,
-        ram: 0,
-        swap: 0,
-        load: 0,
-        load5: 0,
-        load15: 0,
-        temp: null,
-        disk: 0,
-        net_in: 0,
-        net_out: 0,
-        net_total_up: 0,
-        net_total_down: 0,
-        process: null,
-        connections: null,
-        connections_udp: null,
-        online: true,
-        uptime: 100,
-      },
-    })
-    const node = store.nodesByUuid.get(NODE_UUID)!
-    const html = await renderToString(createSSRApp(NodeNetworkControls, { node }).use(pinia))
-
-    expect(html).toContain('title="等待探针上报能力"')
-    expect(html).not.toContain('请先更新')
-  })
-
-  it('omits IP score refresh wording from network control hint when IP lookup is disabled', async () => {
-    const auth = useAuthStore(pinia)
-    auth.status = {
-      initialized: true,
-      logged_in: true,
-      username: 'admin',
-      csrf_token: 'csrf',
-      totp_enabled: false,
-      oauth_enabled: false,
-      oauth_totp_required: false,
-    }
-    const store = useNodesStore(pinia)
-    store.initNodes({
-      [NODE_UUID]: makeClient({
-        ipv4: '198.51.100.61',
-        ip_scores: undefined,
-        return_route_capability: 'ready',
+        ipv6: '2001:db8::61',
       }),
     }, {
       [NODE_UUID]: makeLiveStatus(),
     })
-    const node = store.nodesByUuid.get(NODE_UUID)!
-    const disabledHtml = await renderToString(createSSRApp(NodeNetworkControls, { node }).use(pinia))
-    expect(disabledHtml).toContain('title="检测当前网络版本的上海三网回程"')
-    expect(disabledHtml).not.toContain('并更新 IP 评分')
+    const dualStackNode = store.nodesByUuid.get(NODE_UUID)!
+    const compactHtml = await renderToString(createSSRApp(NodeNetworkControls, {
+      node: dualStackNode,
+      compact: true,
+    }).use(pinia))
+    expect(compactHtml).toContain('当前 IPv4，切换 IP 版本')
+    expect(compactHtml).not.toContain('检测')
 
-    node.ip_scores = []
-    const enabledHtml = await renderToString(createSSRApp(NodeNetworkControls, { node }).use(pinia))
-    expect(enabledHtml).toContain('title="检测当前网络版本的上海三网回程，并更新 IP 评分"')
+    const panelHtml = await renderToString(createSSRApp(NodeNetworkControls, {
+      node: dualStackNode,
+      mobileTouchTarget: true,
+    }).use(pinia))
+    expect(panelHtml).toContain('detail-node IP 版本')
+    expect(panelHtml).toContain('detail-node 显示 IPv4')
+    expect(panelHtml).toContain('detail-node 显示 IPv6')
+    expect(panelHtml).not.toContain('检测')
+
+    store.initNodes({
+      [NODE_UUID]: makeClient({
+        ipv4: '198.51.100.61',
+        ipv6: '',
+      }),
+    }, {
+      [NODE_UUID]: makeLiveStatus(),
+    })
+    const singleStackNode = store.nodesByUuid.get(NODE_UUID)!
+    const singleStackHtml = await renderToString(createSSRApp(NodeNetworkControls, {
+      node: singleStackNode,
+    }).use(pinia))
+    expect(singleStackHtml).toBe('<!---->')
   })
 })
 

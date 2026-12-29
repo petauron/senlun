@@ -5,7 +5,7 @@ export const nodeBadgeClass = 'inline-flex min-h-6 shrink-0 items-center justify
 
 const unknownBadgeTone = 'border-border/70 bg-muted/70 text-muted-foreground'
 
-// Colors sampled from the network-quality reference, shared by route and IP badges.
+// Colors sampled from the network-quality reference for IP score badges.
 const qualityGreen = 'border-[#228d5a]/50 bg-[#0d2817] text-[#04b84c]'
 const qualityAmber = 'border-[#ca8f3e]/50 bg-[#302416] text-[#ca8f3e]'
 
@@ -196,15 +196,4 @@ export function getBandwidthBadge(tags: string | undefined) {
 
 export function getNodeDisplayTags(tags: string | undefined) {
   return parseTags(tags).filter(tag => !parseBandwidthTag(tag.text))
-}
-
-export function getReturnRouteGrade(label: string) {
-  if (!label.trim() || /未知|未识别|unknown/i.test(label))
-    return null
-  // These are detected route families, not an inference from latency or speed.
-  if (/CN2[-\s]*GIA|CTG[-\s]*GIA|\bGIA\b|\b9929\b|\bCU2\b|\bCMIN2\b/i.test(label))
-    return { label: '顶级优化' }
-  if (/\b(?:CN2|CN2GT|10099)\b/i.test(label))
-    return { label: '一般优化' }
-  return { label: '普通线路' }
 }

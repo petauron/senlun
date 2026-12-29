@@ -15,58 +15,6 @@ pub const MAX_PROBE_TASKS: usize = 16;
 pub const MAX_PROBE_CONCURRENCY: usize = 4;
 pub const MAX_GPU_DEVICES: usize = 16;
 
-/// Fixed one-shot Shanghai TCP route monitoring; never an executable or command.
-pub const RETURN_ROUTE_SCHEMA_VERSION: u16 = 1;
-/// Fixed Service running lease duration for return-route tasks.
-pub const RETURN_ROUTE_LEASE_MS: u64 = 480_000;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReturnRouteClaim {
-    pub schema_version: u16,
-    pub agent_version: String,
-    pub available: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReturnRouteTask {
-    pub id: String,
-    pub family: u8,
-    pub address: String,
-    pub expires_at_unix_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReturnRouteReport {
-    pub family: u8,
-    pub address: String,
-    pub region: String,
-    pub protocol: String,
-    pub source: String,
-    pub revision: String,
-    pub checked_at_unix_ms: u64,
-    pub carriers: Vec<CarrierRoute>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CarrierRoute {
-    pub carrier: String,
-    pub target: String,
-    pub status: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReturnRouteOutcome {
-    pub id: String,
-    pub report: Option<ReturnRouteReport>,
-    pub error: Option<String>,
-}
-
 /// Fixed one-shot IP streaming/AI unlock and Google region check; never an executable or command.
 pub const IP_UNLOCK_SCHEMA_VERSION: u16 = 1;
 /// Fixed Service running lease duration for IP unlock tasks.
@@ -265,16 +213,12 @@ pub struct SnapshotResponse {
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub return_routes: Option<ReturnRouteClaim>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_unlock: Option<IpUnlockClaim>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskBatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub return_route: Option<ReturnRouteTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_unlock: Option<IpUnlockTask>,
 }
@@ -390,7 +334,6 @@ mod tests {
         let wire = serde_json::to_value(ack).unwrap();
         assert!(wire.get("host_profile_hash").is_none());
         let claim = AgentTaskClaim {
-            return_routes: None,
             ip_unlock: Some(IpUnlockClaim {
                 schema_version: IP_UNLOCK_SCHEMA_VERSION,
                 agent_version: "test".into(),
@@ -398,7 +341,6 @@ mod tests {
             }),
         };
         let wire = serde_json::to_value(claim).unwrap();
-        assert!(wire.get("return_routes").is_none());
         let decoded: AgentTaskClaim = serde_json::from_value(wire).unwrap();
         assert!(decoded.ip_unlock.is_some());
         let batch: AgentTaskBatch = serde_json::from_str("{}").unwrap();

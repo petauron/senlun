@@ -151,7 +151,6 @@ test('instance detail keeps unlock card stable for missing IPv6 and address_chan
   await expect(unlockPanel).toContainText('暂无记录')
   await expect(unlockPanel).toContainText('暂无 IPv6 流媒体与 AI 解锁记录。')
   await expect(unlockPanel.locator('[data-unlock-state="empty"]')).toBeVisible()
-  await expect(unlockPanel).not.toContainText('回程')
 
   const emptyAccessibility = await new AxeBuilder({ page })
     .include('[data-testid="unlock-summary-panel"]')
@@ -390,7 +389,6 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
       region: 'SG',
       ipv4: '198.51.100.30',
       ipv6: '2001:db8::30',
-      return_route_capability: 'ready',
       ip_scores: [
         {
           family: 4,
@@ -413,36 +411,6 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
           address_changed: false,
           google: { status: 'normal', region: 'SG' },
           services: makeUnlockServices('SG'),
-        },
-      ],
-      return_routes: [
-        {
-          family: 4,
-          region: '上海',
-          protocol: 'TCP',
-          source: 'agent',
-          checked_at_unix_ms: checkedAt,
-          address_changed: false,
-          carriers: [
-            {
-              carrier: 'telecom',
-              target: '198.51.100.1',
-              status: 'ok',
-              label: 'CN2 GIA',
-            },
-            {
-              carrier: 'unicom',
-              target: '198.51.100.2',
-              status: 'ok',
-              label: '9929',
-            },
-            {
-              carrier: 'mobile',
-              target: '198.51.100.3',
-              status: 'ok',
-              label: 'CMIN2',
-            },
-          ],
         },
       ],
     },
@@ -507,17 +475,6 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   await page.keyboard.press('Escape')
   await expect(ipDialog).toBeHidden()
 
-  // Return routes modal controls remain compact (no leak).
-  await card.getByRole('button', { name: /touch-scope-node IPv4 三网回程：.*查看详情/ }).click()
-  const routesDialog = page.getByRole('dialog', { name: '三网回程' })
-  await expect(routesDialog).toBeVisible()
-  const routesDialogV4Box = await routesDialog.getByRole('button', { name: 'touch-scope-node 显示 IPv4' }).boundingBox()
-  const routesDialogDetectBox = await routesDialog.getByRole('button', { name: 'touch-scope-node 检测 IPv4 网络质量' }).boundingBox()
-  expect(routesDialogV4Box?.height ?? 999).toBeLessThan(32)
-  expect(routesDialogDetectBox?.height ?? 999).toBeLessThan(34)
-  await page.keyboard.press('Escape')
-  await expect(routesDialog).toBeHidden()
-
   // Navigate to instance detail at 375px and verify 44px touch targets with ~32px visual capsules.
   await activateControl(cardLink, hasTouch)
   await expect(page).toHaveURL(new RegExp(`/instance/${TOUCH_SCOPE_NODE_ID}$`))
@@ -525,23 +482,17 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   const detailIpGroup = page.getByRole('group', { name: 'touch-scope-node IP 版本' })
   const detailV4 = detailIpGroup.getByRole('button', { name: 'touch-scope-node 显示 IPv4' })
   const detailV6 = detailIpGroup.getByRole('button', { name: 'touch-scope-node 显示 IPv6' })
-  const detailDetect = page.getByRole('button', { name: 'touch-scope-node 检测 IPv4 网络质量' })
 
   await expect(detailV4).toBeVisible()
-  await expect(detailDetect).toBeVisible()
 
   const detailV4Box = await detailV4.boundingBox()
   const detailV6Box = await detailV6.boundingBox()
-  const detailDetectBox = await detailDetect.boundingBox()
 
   expect(detailV4Box?.height ?? 0).toBeGreaterThanOrEqual(44)
   expect(detailV4Box?.width ?? 0).toBeGreaterThanOrEqual(44)
   expect(detailV6Box?.height ?? 0).toBeGreaterThanOrEqual(44)
   expect(detailV6Box?.width ?? 0).toBeGreaterThanOrEqual(44)
   expect((detailV4Box?.x ?? 0) + (detailV4Box?.width ?? 0)).toBeLessThanOrEqual((detailV6Box?.x ?? 0) + 1)
-  expect(detailDetectBox?.height ?? 0).toBeGreaterThanOrEqual(44)
-  expect(detailDetectBox?.width ?? 0).toBeGreaterThanOrEqual(44)
-  expect((detailDetectBox?.x ?? 0) - ((detailV6Box?.x ?? 0) + (detailV6Box?.width ?? 0))).toBeGreaterThanOrEqual(8)
 
   // Rapid IPv6 -> IPv4 switching keeps single active selection and synced family data without triggering probes.
   const unlockPanel = page.getByTestId('unlock-summary-panel')
@@ -549,13 +500,11 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   await expect(detailV6).toHaveAttribute('aria-pressed', 'true')
   await expect(detailV4).toHaveAttribute('aria-pressed', 'false')
   await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv6')
-  await expect(page.getByRole('button', { name: /touch-scope-node IPv6 三网回程：/ })).toBeVisible()
 
   await activateControl(detailV4, hasTouch)
   await expect(detailV4).toHaveAttribute('aria-pressed', 'true')
   await expect(detailV6).toHaveAttribute('aria-pressed', 'false')
   await expect(unlockPanel).toContainText('流媒体与 AI 解锁 · IPv4')
-  await expect(page.getByRole('button', { name: /touch-scope-node IPv4 三网回程：.*CN2 GIA/ })).toBeVisible()
 
   // LoadChart time-range tabs reach 44px touch / ~32px visual pill and handle 7d without horizontal overflow.
   const rangeList = page.getByRole('tablist', { name: '历史图表时间范围' })
@@ -585,14 +534,12 @@ test('mobile detail touch targets reach 44px with compact 26px network pills and
   expect(activePillBg).not.toBe('rgba(0, 0, 0, 0)')
 
   // Modals opened from detail page still keep their compact controls (no leak).
-  await page.getByRole('button', { name: /touch-scope-node IPv4 三网回程：.*查看详情/ }).click()
-  await expect(routesDialog).toBeVisible()
-  const detailRoutesDialogV4Box = await routesDialog.getByRole('button', { name: 'touch-scope-node 显示 IPv4' }).boundingBox()
-  const detailRoutesDialogDetectBox = await routesDialog.getByRole('button', { name: 'touch-scope-node 检测 IPv4 网络质量' }).boundingBox()
-  expect(detailRoutesDialogV4Box?.height ?? 999).toBeLessThan(32)
-  expect(detailRoutesDialogDetectBox?.height ?? 999).toBeLessThan(34)
+  await page.getByRole('button', { name: /touch-scope-node IPv4 IP 评分 .*原生 IP.*查看详情/ }).click()
+  await expect(ipDialog).toBeVisible()
+  const detailIpDialogV4Box = await ipDialog.getByRole('button', { name: 'touch-scope-node 显示 IPv4' }).boundingBox()
+  expect(detailIpDialogV4Box?.height ?? 999).toBeLessThan(32)
   await page.keyboard.press('Escape')
-  await expect(routesDialog).toBeHidden()
+  await expect(ipDialog).toBeHidden()
 
   // Desktop viewport restores compact sizing on detail controls.
   await page.setViewportSize({ width: 1280, height: 720 })
@@ -629,7 +576,6 @@ test('detail switches, hover states, probe highlight, and tooltip cleanup work a
       region: 'JP',
       ipv4: '198.51.100.40',
       ipv6: '2001:db8::40',
-      return_route_capability: 'ready',
       ip_unlocks: [
         {
           family: 4,

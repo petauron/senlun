@@ -1122,7 +1122,7 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await expect(trigger).toBeFocused()
 })
 
-test('instance detail transitions same node across selected_traffic states and skips IP refresh when lookup is disabled', async ({ page }, testInfo) => {
+test('instance detail transitions same node across selected_traffic states and guards disabled IP score refresh', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   const nodeId = '00000000-0000-4000-8000-000000000511'
   const trafficFrames: SelectedTraffic[] = [
@@ -1164,7 +1164,6 @@ test('instance detail transitions same node across selected_traffic states and s
     },
   ]
   let frame = 0
-  let routeCheckCalls = 0
   let ipInfoRefreshCalls = 0
 
   const serveNodes = createSyntheticNodeRpc([
@@ -1175,7 +1174,6 @@ test('instance detail transitions same node across selected_traffic states and s
       ipv4: '198.51.100.51',
       ip_scores: undefined,
       ip_unlock_capability: 'pending',
-      return_route_capability: 'ready',
       traffic_limit: 32,
       selected_traffic: undefined,
     },
@@ -1193,16 +1191,6 @@ test('instance detail transitions same node across selected_traffic states and s
     const payload = await response.json()
     payload.data.dataUpdateInterval = 3
     await route.fulfill({ response, json: payload })
-  })
-  await page.route(`**/api/admin/nodes/${nodeId}/return-routes/check`, async (route) => {
-    routeCheckCalls += 1
-    await route.fulfill({
-      json: {
-        return_routes: [],
-        return_route_checks: [],
-        return_route_capability: 'ready',
-      },
-    })
   })
   await page.route('**/api/admin/ip-info/v1/refresh', async (route) => {
     ipInfoRefreshCalls += 1
@@ -1227,13 +1215,7 @@ test('instance detail transitions same node across selected_traffic states and s
   await expect(ipDialog).toContainText('IP 信息查询未启用')
   await expect(ipDialog).toContainText('等待探针上报能力')
   await page.keyboard.press('Escape')
-
-  const detectButton = page.getByRole('button', { name: 'traffic-flow-node 检测 IPv4 网络质量' })
-  await detectButton.click()
-  await expect.poll(() => routeCheckCalls).toBe(1)
-  await expect(detectButton).toBeEnabled()
   expect(ipInfoRefreshCalls).toBe(0)
-  await expect(page.getByText('IP 评分暂未更新')).toHaveCount(0)
 
   frame = 1
   await page.clock.fastForward(3000)

@@ -82,7 +82,6 @@ describe('ipUnlock helpers', () => {
     expect(missing.badgeLabel).toBe('暂无记录')
     expect(missing.title).toContain('IPv6')
     expect(missing.title).toContain('暂无')
-    expect(missing.description).not.toContain('回程')
     expect(missing.description).not.toContain('点击')
 
     const changed = getUnlockPanelState(makeReport({ family: 6, address_changed: true }), 6)
@@ -90,7 +89,6 @@ describe('ipUnlock helpers', () => {
     expect(changed.badgeLabel).toBe('地址已变更')
     expect(changed.title).toContain('IPv6')
     expect(changed.title).toContain('不再适用于当前地址')
-    expect(changed.description).not.toContain('回程')
     expect(changed.title).not.toBe(missing.title)
     expect(changed.badgeLabel).not.toBe(missing.badgeLabel)
   })

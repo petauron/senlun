@@ -209,7 +209,7 @@ pub(crate) fn validate_claimed_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use senlun_protocol::{IP_UNLOCK_LEASE_MS, RETURN_ROUTE_LEASE_MS};
+    use senlun_protocol::IP_UNLOCK_LEASE_MS;
 
     #[test]
     fn valid_claim_computes_monotonic_deadline_and_server_anchored_timestamp() {
@@ -217,36 +217,35 @@ mod tests {
         let received = started + Duration::from_secs(2);
         let server_claimed_at = 1_700_000_000_000_u64;
         let id = Uuid::new_v4().to_string();
+        let lease_ms = IP_UNLOCK_LEASE_MS;
 
-        for lease_ms in [RETURN_ROUTE_LEASE_MS, IP_UNLOCK_LEASE_MS] {
-            let ClaimValidation::Ready(lease) = validate_claimed_task(
-                &id,
-                server_claimed_at + lease_ms,
-                lease_ms,
-                started,
-                received,
-            ) else {
-                panic!("valid claimed task should produce monotonic lease");
-            };
-            assert_eq!(lease.deadline, started + Duration::from_millis(lease_ms));
-            assert_eq!(lease.claimed_at_unix_ms, server_claimed_at);
-            assert_eq!(
-                lease.checked_at_unix_ms(received + Duration::from_secs(15)),
-                server_claimed_at + 15_000
-            );
-            assert_eq!(
-                lease.checked_at_unix_ms(received + Duration::from_mins(15)),
-                server_claimed_at + lease_ms
-            );
-            assert_eq!(
-                lease.collection_deadline(received, Duration::from_secs(35)),
-                (received + Duration::from_secs(35)).min(lease.deadline)
-            );
-            assert_eq!(
-                lease.collection_deadline(received, Duration::from_mins(15)),
-                lease.deadline
-            );
-        }
+        let ClaimValidation::Ready(lease) = validate_claimed_task(
+            &id,
+            server_claimed_at + lease_ms,
+            lease_ms,
+            started,
+            received,
+        ) else {
+            panic!("valid claimed task should produce monotonic lease");
+        };
+        assert_eq!(lease.deadline, started + Duration::from_millis(lease_ms));
+        assert_eq!(lease.claimed_at_unix_ms, server_claimed_at);
+        assert_eq!(
+            lease.checked_at_unix_ms(received + Duration::from_secs(15)),
+            server_claimed_at + 15_000
+        );
+        assert_eq!(
+            lease.checked_at_unix_ms(received + Duration::from_mins(15)),
+            server_claimed_at + lease_ms
+        );
+        assert_eq!(
+            lease.collection_deadline(received, Duration::from_secs(35)),
+            (received + Duration::from_secs(35)).min(lease.deadline)
+        );
+        assert_eq!(
+            lease.collection_deadline(received, Duration::from_mins(15)),
+            lease.deadline
+        );
     }
 
     #[test]

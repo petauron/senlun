@@ -40,7 +40,6 @@ const classificationInfo = computed(() => getIpClassificationDisplay(
   Boolean(entry.value?.updated_at_unix_ms),
 ))
 const displayScore = computed(() => score.value ?? '—')
-const routeReport = computed(() => props.node.return_routes?.find(report => report.family === family.value))
 const unlockReport = computed(() => props.node.ip_unlocks?.find(report => report.family === family.value))
 const unlockActive = computed(() => props.node.ip_unlock_checks?.find(check => check.state === 'pending' || check.state === 'running'))
 const unlockCurrent = computed(() => props.node.ip_unlock_checks?.find(check => check.family === family.value))
@@ -329,7 +328,6 @@ async function detectUnlock() {
         <dt>评分来源</dt><dd>Net.Coffee</dd>
         <dt>评分更新</dt><dd>{{ entry?.updated_at_unix_ms ? new Date(entry.updated_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
         <dt>解锁更新</dt><dd>{{ unlockReport?.checked_at_unix_ms ? new Date(unlockReport.checked_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
-        <dt>回程更新</dt><dd>{{ routeReport?.checked_at_unix_ms ? new Date(routeReport.checked_at_unix_ms).toLocaleString() : '尚未检测' }}</dd>
       </dl>
       <p v-if="auth.loggedIn && !address" class="text-xs text-muted-foreground">
         当前网络版本暂无可查询的地址。

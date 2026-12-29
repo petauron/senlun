@@ -477,7 +477,6 @@ export function checkRepoInvariants(root = DEFAULT_ROOT) {
       }
       const allowedCommandFiles = new Set([
         'crates/senlun-agent/src/system_command.rs',
-        'crates/senlun-agent/src/return_routes.rs',
       ]);
       if (/\bCommand::new\s*\(/.test(prod) && !allowedCommandFiles.has(rel)) {
         fail('agent-no-arbitrary-exec', `${rel} invokes Command::new outside reviewed fixed-command modules`);

@@ -62,11 +62,7 @@ const RULES = [
   // exercised by browser E2E; all other Agent files (and any new Agent module)
   // fail closed to include desktop browser integration coverage.
   {
-    match: exact(
-      'crates/senlun-agent/src/ip_unlock.rs',
-      'crates/senlun-agent/src/return_routes.rs',
-      'crates/senlun-agent/src/shanghai-routes.sh',
-    ),
+    match: exact('crates/senlun-agent/src/ip_unlock.rs'),
     jobs: ['rust'],
     crate: 'senlun-agent',
   },

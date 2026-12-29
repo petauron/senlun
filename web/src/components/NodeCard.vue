@@ -7,7 +7,6 @@ import NodeBandwidthBadge from '@/components/NodeBandwidthBadge.vue'
 import NodeIpScores from '@/components/NodeIpScores.vue'
 import NodeNetworkControls from '@/components/NodeNetworkControls.vue'
 import NodeProbePanel from '@/components/NodeProbePanel.vue'
-import NodeReturnRoutes from '@/components/NodeReturnRoutes.vue'
 import NodeTagBadge from '@/components/NodeTagBadge.vue'
 import { CardX } from '@/components/ui/card-x'
 import { DataTooltip } from '@/components/ui/data-tooltip'
@@ -255,9 +254,6 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
                 </span>
               </DataTooltip>
             </div>
-            <div class="route-line z-10">
-              <NodeReturnRoutes :node="node" />
-            </div>
             <NodeProbePanel :node="props.node" class="relative z-10" />
           </div>
         </div>
@@ -304,15 +300,6 @@ const customTags = computed(() => getNodeDisplayTags(props.node.tags))
 .node-card :deep(.score-prefix) {
   color: var(--muted-foreground);
   font-weight: 500;
-}
-.route-line {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.route-line > :deep(button) {
-  flex: 1;
-  min-width: 0;
 }
 .metric-row {
   height: 20px;

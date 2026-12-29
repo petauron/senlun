@@ -693,7 +693,7 @@ impl Storage {
         let statuses = query_latest_statuses(&db, &keys, &clock)?;
         let tasks = crate::control::list_probe_tasks(&db)?;
         let mut probes = crate::control::dashboard_probes(&db, nodes(), &tasks, clock.now)?;
-        let (mut routes, mut unlocks) = crate::collector_checks::for_clients(
+        let mut unlocks = crate::collector_checks::for_clients(
             &db,
             page.iter()
                 .filter(|(_, options)| options.is_some())
@@ -715,7 +715,6 @@ impl Storage {
                 status.map(|(_, ext)| ext),
                 status.is_none(),
             );
-            routes.decorate(id, &mut value);
             unlocks.decorate(id, &mut value);
             if let Some((status, ext)) = status {
                 let mut value = status.emerald_value();
@@ -1145,10 +1144,6 @@ fn initialize_fresh_schema(connection: &mut Connection) -> rusqlite::Result<()> 
     )?;
     crate::control::create_schema(&transaction)?;
     crate::auth::create_schema(&transaction)?;
-    crate::collector_checks::create_schema(
-        &transaction,
-        crate::collector_checks::Kind::ReturnRoute,
-    )?;
     crate::ip_info::create_schema(&transaction)?;
     crate::collector_checks::create_schema(&transaction, crate::collector_checks::Kind::IpUnlock)?;
     transaction.execute_batch(metrics::SCHEMA)?;

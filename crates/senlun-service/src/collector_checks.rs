@@ -21,7 +21,6 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    ReturnRoute,
     IpUnlock,
 }
 
@@ -508,18 +507,14 @@ pub(crate) fn for_clients<'a>(
     db: &Connection,
     nodes: impl Iterator<Item = &'a str>,
     now: u64,
-) -> Result<(Checks, Checks), StorageError> {
+) -> Result<Checks, StorageError> {
     let ids = json!(nodes.collect::<Vec<_>>()).to_string();
-    Ok((
-        Kind::ReturnRoute.load(db, &ids, now)?,
-        Kind::IpUnlock.load(db, &ids, now)?,
-    ))
+    Kind::IpUnlock.load(db, &ids, now)
 }
 
 impl Kind {
     fn prefix(self) -> &'static str {
         match self {
-            Self::ReturnRoute => "return_route",
             Self::IpUnlock => "ip_unlock",
         }
     }

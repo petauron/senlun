@@ -1550,23 +1550,20 @@ fn empty_dashboard_probe_selection_needs_no_probe_tables() {
 
 fn seed_collector_checks(storage: &Storage, first: &str, second: &str) {
     let db = storage.connection().unwrap();
-    for (prefix, version) in [("return_route", "test"), ("ip_unlock", "old")] {
+    for (node, version) in [(first, "old"), (second, "test")] {
         db.execute(
-            &format!("INSERT INTO {prefix}_collectors VALUES(?1,?2,1)"),
-            [first, version],
+            "INSERT INTO ip_unlock_collectors VALUES(?1,?2,1)",
+            [node, version],
         )
         .unwrap();
-        for (family, state, expires) in [(6, "failed", 0), (4, "running", 1)] {
-            let sql = format!(
-                "INSERT INTO {prefix}_checks
-                 VALUES(?1,?2,?3,'addr',?4,'collector_error',10,11,12,?5)"
-            );
-            db.execute(
-                &sql,
-                rusqlite::params![first, family, family.to_string(), state, expires],
-            )
-            .unwrap();
-        }
+    }
+    for (family, state, expires) in [(6, "failed", 0), (4, "running", 1)] {
+        db.execute(
+            "INSERT INTO ip_unlock_checks
+             VALUES(?1,?2,?3,'addr',?4,'collector_error',10,11,12,?5)",
+            rusqlite::params![first, family, family.to_string(), state, expires],
+        )
+        .unwrap();
     }
     db.execute(
         "INSERT INTO ip_unlock_checks
@@ -1609,25 +1606,21 @@ fn dashboard_batches_keep_family_order_leases_and_version_scoped_capabilities() 
     assert!(!projection.clients.contains_key(&hidden.node_id));
     let client = &projection.clients[&first.node_id];
     assert_eq!(client["selected_traffic"]["used_bytes"], 50);
-    assert_eq!(client["return_route_capability"], "ready");
     assert_eq!(client["ip_unlock_capability"], "pending");
     let second_client = &projection.clients[&second.node_id];
     assert_eq!(second_client["selected_traffic"]["used_bytes"], 50);
-    for prefix in ["return_route", "ip_unlock"] {
-        let key = format!("{prefix}_checks");
-        let expected = json!([
-            {
-                "family": 4, "state": "failed", "error": "timeout",
-                "created_at_unix_ms": 10, "finished_at_unix_ms": 12
-            },
-            {
-                "family": 6, "state": "failed", "error": "collector_error",
-                "created_at_unix_ms": 10, "finished_at_unix_ms": 12
-            }
-        ]);
-        assert_eq!(client[&key], expected);
-    }
-    assert_eq!(second_client["return_route_checks"], json!([]));
+    assert_eq!(second_client["ip_unlock_capability"], "ready");
+    let expected = json!([
+        {
+            "family": 4, "state": "failed", "error": "timeout",
+            "created_at_unix_ms": 10, "finished_at_unix_ms": 12
+        },
+        {
+            "family": 6, "state": "failed", "error": "collector_error",
+            "created_at_unix_ms": 10, "finished_at_unix_ms": 12
+        }
+    ]);
+    assert_eq!(client["ip_unlock_checks"], expected);
     assert_eq!(
         second_client["ip_unlock_checks"],
         json!([{
