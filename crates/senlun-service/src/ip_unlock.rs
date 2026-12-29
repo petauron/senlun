@@ -373,4 +373,19 @@ mod tests {
             .retain(|entry| entry.id != "tiktok");
         assert!(validate_report(&v4_missing_tiktok, now).is_err());
     }
+
+    #[test]
+    fn rejects_removed_app_only_status_and_access_type_field() {
+        let now = 1_800_000_000_000_u64;
+
+        let mut app_only_report = sample_report("1.1.1.1", now);
+        app_only_report.services[0].status = "app_only".to_owned();
+        assert!(validate_report(&app_only_report, now).is_err());
+
+        for access_type in [json!("native"), Value::Null] {
+            let mut payload = serde_json::to_value(sample_report("1.1.1.1", now)).unwrap();
+            payload["services"][0]["access_type"] = access_type;
+            assert!(serde_json::from_value::<UnlockReport>(payload).is_err());
+        }
+    }
 }

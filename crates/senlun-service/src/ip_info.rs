@@ -19,6 +19,8 @@ const MAX_CACHE: u16 = 256;
 const MAX_BODY: usize = 256 * 1024;
 const MAX_ENTRY: usize = 16 * 1024;
 const DAY: u64 = 86_400;
+const GRACE: u64 = DAY;
+const SCHEMA_VERSION: u64 = 1;
 const PROVIDER: &str = "https://ip.net.coffee";
 
 pub(crate) struct IpInfo {
@@ -84,6 +86,7 @@ impl IpInfo {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn fetch(
         &self,
         state: &AppState,
@@ -202,6 +205,10 @@ impl Entry {
     fn stale(&self, now: u64) -> bool {
         now < self.updated || now >= self.updated.saturating_add(self.ttl)
     }
+
+    fn within_grace(&self, now: u64) -> bool {
+        now < self.updated.saturating_add(self.ttl).saturating_add(GRACE)
+    }
 }
 
 pub(crate) fn create_schema(db: &Connection) -> rusqlite::Result<()> {
@@ -234,20 +241,34 @@ impl Storage {
             let (key, raw, updated) = row?;
             let updated = u64::try_from(updated)
                 .map_err(|_| StorageError::InvalidInput("invalid IP cache timestamp"))?;
-            let ip: IpAddr = key
-                .parse()
-                .map_err(|_| StorageError::InvalidInput("invalid IP cache address"))?;
+            let (ip, suffixed_key) = if let Some((address, kind)) = key.rsplit_once(':')
+                && matches!(kind, "false" | "true")
+                && let Ok(ip) = address.parse::<IpAddr>()
+                && public_ip(ip)
+                && address == ip.to_string()
+            {
+                (ip, true)
+            } else {
+                let ip: IpAddr = key
+                    .parse()
+                    .map_err(|_| StorageError::InvalidInput("invalid IP cache address"))?;
+                (ip, false)
+            };
             let data: Value = serde_json::from_str(&raw)
                 .map_err(|_| StorageError::InvalidInput("invalid IP cache data"))?;
             let family = if ip.is_ipv4() { 4 } else { 6 };
+            let schema_version = data["schema_version"].as_u64();
             if !public_ip(ip)
-                || key != ip.to_string()
-                || data["schema_version"] != 6
+                || (!suffixed_key && key != ip.to_string())
+                || schema_version.is_none()
                 || data["address"]["value"] != ip.to_string()
                 || data["address"]["family"] != family
                 || data["provider"]["id"] != "net-coffee"
             {
                 return Err(StorageError::InvalidInput("invalid IP cache identity"));
+            }
+            if suffixed_key || schema_version != Some(SCHEMA_VERSION) {
+                continue;
             }
             entries.insert(
                 key,
@@ -290,10 +311,10 @@ fn envelope(entry: &Entry, now: u64, cache: &str, warning: Option<&str>) -> Valu
         "cache":cache,"stale":entry.stale(now),"warning":warning,
         "updated_at":format_timestamp(entry.updated * 1000),
         "expires_at":format_timestamp((entry.updated + entry.ttl) * 1000),
-        "stale_until":format_timestamp((entry.updated + entry.ttl + DAY) * 1000)}})
+        "stale_until":format_timestamp((entry.updated + entry.ttl + GRACE) * 1000)}})
 }
 fn stale_or_error(old: Option<&Entry>, now: u64, warning: &str) -> Result<Value, ApiError> {
-    if let Some(entry) = old.filter(|entry| now < entry.updated + entry.ttl + DAY) {
+    if let Some(entry) = old.filter(|entry| entry.within_grace(now)) {
         return Ok(envelope(entry, now, "stale", Some(warning)));
     }
     Err(ApiError::unavailable(warning))
@@ -338,11 +359,29 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new().route("/api/admin/ip-info/v1/refresh", post(refresh))
 }
 
+const MAINLAND_CHINA_REGIONS: [&str; 13] = [
+    "CN",
+    "CHN",
+    "CHINA",
+    "PRC",
+    "P.R.C.",
+    "MAINLAND CHINA",
+    "CHINA MAINLAND",
+    "PEOPLE'S REPUBLIC OF CHINA",
+    "中国",
+    "中国大陆",
+    "中国内地",
+    "中华人民共和国",
+    "🇨🇳",
+];
+
 fn is_mainland_china_region(region: &str) -> bool {
-    matches!(
-        region.trim().to_uppercase().as_str(),
-        "CN" | "CHINA" | "中国" | "🇨🇳"
-    )
+    let normalized = region
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase();
+    MAINLAND_CHINA_REGIONS.contains(&normalized.as_str())
 }
 
 async fn validate(state: &AppState, input: &Input) -> Result<IpAddr, ApiError> {
@@ -401,11 +440,22 @@ async fn validate(state: &AppState, input: &Input) -> Result<IpAddr, ApiError> {
     Ok(ip)
 }
 async fn run(state: &AppState, input: &Input) -> Result<Value, ApiError> {
+    let request = |url: String| async move { state.ip_info.request(&url).await };
+    run_with(state, input, request).await
+}
+async fn run_with<F, Fut>(state: &AppState, input: &Input, request: F) -> Result<Value, ApiError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<Value, ApiError>>,
+{
     // One bounded serialized provider lane keeps validation fresh before any outbound
     // call and coalesces duplicate misses without blocking dashboard cache reads.
     let mut provider = state.ip_info.provider.lock().await;
     let ip = validate(state, input).await?;
-    let mut base = state.ip_info.fetch(state, &mut provider, ip).await?;
+    let mut base = state
+        .ip_info
+        .fetch_with(state, &mut provider, ip, request)
+        .await?;
     base["data"]["uuid"] = json!(input.uuid);
     Ok(base)
 }
@@ -425,6 +475,7 @@ pub(crate) async fn enrich_projection(
     if !include_addresses && !projection.scores_enabled {
         return Ok(());
     }
+    let now = crate::current_time()? / 1000;
     let entries = projection
         .scores_enabled
         .then(|| state.ip_info.entries.read())
@@ -434,7 +485,7 @@ pub(crate) async fn enrich_projection(
         let Some(addresses) = projection.addresses.get(id) else {
             continue;
         };
-        enrich_scores(client, addresses, entries.as_deref(), include_addresses);
+        enrich_scores(client, addresses, entries.as_deref(), include_addresses, now);
     }
     Ok(())
 }
@@ -461,6 +512,7 @@ fn enrich_scores(
     addresses: &[String; 2],
     entries: Option<&HashMap<String, Entry>>,
     include_addresses: bool,
+    now: u64,
 ) {
     if include_addresses {
         value["ipv4"] = json!(addresses[0]);
@@ -472,7 +524,9 @@ fn enrich_scores(
             .zip([4, 6])
             .filter_map(|(address, family)| {
                 let ip = address.parse::<IpAddr>().ok()?;
-                let entry = entries.get(&ip.to_string());
+                let entry = entries
+                    .get(&ip.to_string())
+                    .filter(|entry| entry.within_grace(now));
                 let score =
                     entry.and_then(|entry| entry.data["reputation"]["trust_score"].as_f64());
                 let classification = entry.and_then(projected_classification);
@@ -557,7 +611,7 @@ fn normalize_lookup(raw: &Value, ip: IpAddr) -> Result<Value, ApiError> {
         .as_f64()
         .filter(|score| (0.0..=100.0).contains(score));
     Ok(json!({
-        "schema_version": 6,
+        "schema_version": SCHEMA_VERSION,
         "excluded": code == "CN",
         "excluded_reason": if code == "CN" { json!("mainland_china") } else { Value::Null },
         "address": {
@@ -587,6 +641,8 @@ fn normalize_lookup(raw: &Value, ip: IpAddr) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use axum::http::header;
 
     use super::*;
@@ -689,27 +745,226 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mainland_china_precheck_falls_back_to_agent_reported_region() {
+    async fn mainland_china_precheck_blocks_variants_before_outbound_request() {
         let (_directory, state, node_id) = test_state_with_node(true);
-        {
+        let input = Input {
+            uuid: node_id.clone(),
+            ip: "1.1.1.1".to_owned(),
+        };
+        let excluded = [
+            "CN",
+            " cn ",
+            "CHN",
+            "China",
+            "PRC",
+            "p.r.c.",
+            "Mainland  China",
+            "China Mainland",
+            "People's Republic of China",
+            "中国",
+            "中国大陆",
+            "中国内地",
+            "中华人民共和国",
+            "🇨🇳",
+        ];
+        let calls = AtomicUsize::new(0);
+        let set_regions = |node_region: &str, manual_region: &str| {
             let db = state.storage.connection().unwrap();
             db.execute(
-                "UPDATE nodes SET region = 'CN' WHERE id = ?1",
-                params![&node_id],
+                "UPDATE nodes SET region = ?2 WHERE id = ?1",
+                params![&node_id, node_region],
+            )
+            .unwrap();
+            let data = json!({"ipv4": "1.1.1.1", "region": manual_region}).to_string();
+            db.execute(
+                "UPDATE node_options SET data = ?2 WHERE node_id = ?1",
+                params![&node_id, data],
+            )
+            .unwrap();
+        };
+        let excluded_msg = "mainland China nodes are excluded";
+        for region in excluded {
+            set_regions("SG", region);
+            let error = run_with(&state, &input, |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, excluded_msg, "{region}");
+
+            set_regions(region, "");
+            let error = run_with(&state, &input, |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, excluded_msg, "{region}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for allowed in ["HK", "中国香港", "MO", "TW"] {
+            set_regions("SG", allowed);
+            assert!(validate(&state, &input).await.is_ok(), "{allowed}");
+            set_regions(allowed, "");
+            assert!(validate(&state, &input).await.is_ok(), "{allowed}");
+        }
+        set_regions("中国香港", "");
+        let response = run_with(&state, &input, |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "ip": "1.1.1.1",
+                "countryCode": "HK",
+                "registered_country_code": "HK",
+                "trust_score": 92.0
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(response["data"]["reputation"]["trust_score"], 92.0);
+    }
+
+    #[test]
+    fn cache_loader_skips_older_schema_rows_reloads_current_and_rejects_corrupt() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("senlun.db");
+        let now = crate::current_time().unwrap() / 1000;
+        let current_ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let current_data = normalize_lookup(
+            &json!({
+                "ip": "1.1.1.1",
+                "countryCode": "US",
+                "registered_country_code": "US",
+                "trust_score": 95.0
+            }),
+            current_ip,
+        )
+        .unwrap();
+        assert_eq!(current_data["schema_version"], SCHEMA_VERSION);
+        {
+            let state =
+                AppState::open(&crate::ServiceConfig::with_database(db_path.clone())).unwrap();
+            let db = state.storage.connection().unwrap();
+            let older_v6 = json!({
+                "schema_version": 6,
+                "address": {"value": "8.8.8.8", "family": 4},
+                "provider": {"id": "net-coffee"}
+            })
+            .to_string();
+            let older_plain = json!({
+                "schema_version": 6,
+                "address": {"value": "9.9.9.9", "family": 4},
+                "provider": {"id": "net-coffee"}
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO ip_info_cache(cache_key,data,updated_at) VALUES(?1,?2,?3)",
+                params!["8.8.8.8:false", older_v6, i64::try_from(now).unwrap()],
             )
             .unwrap();
             db.execute(
-                "UPDATE node_options SET data = ?2 WHERE node_id = ?1",
-                params![&node_id, json!({"ipv4": "1.1.1.1"}).to_string()],
+                "INSERT INTO ip_info_cache(cache_key,data,updated_at) VALUES(?1,?2,?3)",
+                params!["9.9.9.9", older_plain, i64::try_from(now).unwrap()],
+            )
+            .unwrap();
+            drop(db);
+            state
+                .storage
+                .save_ip_info_cache(
+                    "1.1.1.1",
+                    &Entry {
+                        data: current_data,
+                        updated: now,
+                        ttl: DAY,
+                    },
+                )
+                .unwrap();
+        }
+
+        let reopened =
+            AppState::open(&crate::ServiceConfig::with_database(db_path.clone())).unwrap();
+        let cache = &reopened.ip_info;
+        assert!(cache.cached_entry("8.8.8.8:false").unwrap().is_none());
+        assert!(cache.cached_entry("9.9.9.9").unwrap().is_none());
+        let reloaded = cache.cached_entry("1.1.1.1").unwrap().unwrap();
+        assert_eq!(reloaded.data["reputation"]["trust_score"], 95.0);
+
+        {
+            let db = reopened.storage.connection().unwrap();
+            let corrupt = json!({
+                "schema_version": SCHEMA_VERSION,
+                "address": {"value": "1.1.1.1", "family": 4},
+                "provider": {"id": "untrusted-provider"}
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO ip_info_cache(cache_key,data,updated_at) VALUES(?1,?2,?3)",
+                params!["4.4.4.4", corrupt, i64::try_from(now).unwrap()],
             )
             .unwrap();
         }
-        let input = Input {
-            uuid: node_id,
-            ip: "1.1.1.1".to_owned(),
-        };
-        let error = validate(&state, &input).await.unwrap_err();
-        assert_eq!(error.message, "mainland China nodes are excluded");
+        drop(reopened);
+        assert!(AppState::open(&crate::ServiceConfig::with_database(db_path)).is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_cache_past_grace_is_not_projected_to_admin_or_visitors() {
+        let (_directory, state, node_id) = test_state_with_node(true);
+        let headers = admin_headers(&state).await;
+        let now = crate::current_time().unwrap() / 1000;
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let data = normalize_lookup(
+            &json!({
+                "ip": "198.51.100.10",
+                "countryCode": "SG",
+                "registered_country_code": "SG",
+                "trust_score": 88.5
+            }),
+            ip,
+        )
+        .unwrap();
+
+        state
+            .ip_info
+            .store_entry(
+                ip.to_string(),
+                Entry {
+                    data: data.clone(),
+                    updated: now - DAY - GRACE + 60,
+                    ttl: DAY,
+                },
+            )
+            .unwrap();
+        for viewer_headers in [HeaderMap::new(), headers.clone()] {
+            let client = projected_client(&state, &viewer_headers, &node_id)
+                .await
+                .unwrap();
+            assert_eq!(client["ip_scores"][0]["score"], 88.5);
+            assert_eq!(client["ip_scores"][0]["classification"]["type"], "native");
+            assert!(client["ip_scores"][0]["updated_at_unix_ms"].is_number());
+        }
+
+        state
+            .ip_info
+            .store_entry(
+                ip.to_string(),
+                Entry {
+                    data,
+                    updated: now - DAY - GRACE,
+                    ttl: DAY,
+                },
+            )
+            .unwrap();
+        for viewer_headers in [HeaderMap::new(), headers] {
+            let client = projected_client(&state, &viewer_headers, &node_id)
+                .await
+                .unwrap();
+            assert!(client["ip_scores"][0]["score"].is_null());
+            assert!(client["ip_scores"][0]["classification"].is_null());
+            assert!(client["ip_scores"][0]["updated_at_unix_ms"].is_null());
+        }
     }
 
     #[tokio::test]
@@ -972,7 +1227,7 @@ mod tests {
 
         let addresses = [v4.to_string(), v6.to_string()];
         let mut visitor = json!({});
-        enrich_scores(&mut visitor, &addresses, Some(&entries), false);
+        enrich_scores(&mut visitor, &addresses, Some(&entries), false, 1_700_000_100);
         assert!(visitor.get("ipv4").is_none());
         assert!(visitor.get("ipv6").is_none());
         assert_eq!(visitor["ip_scores"][0]["family"], 4);

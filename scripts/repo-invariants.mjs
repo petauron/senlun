@@ -178,6 +178,155 @@ export function stripCfgTest(source) {
     return p;
   };
 
+  const skipParenGroup = (pos) => {
+    let p = pos + 1;
+    let depth = 1;
+    while (p < len && depth > 0) {
+      const next = skipRustTriviaOrLiteral(source, p);
+      if (next !== p) {
+        p = next;
+        continue;
+      }
+      if (source[p] === '(') depth += 1;
+      else if (source[p] === ')') depth -= 1;
+      p += 1;
+    }
+    return depth === 0 ? p : -1;
+  };
+
+  const readIdent = (pos) => {
+    if (pos >= len || !/[A-Za-z_]/.test(source[pos])) return null;
+    let end = pos + 1;
+    while (end < len && /[A-Za-z0-9_]/.test(source[end])) end += 1;
+    return { word: source.slice(pos, end), end };
+  };
+
+  const peekItemKind = (start) => {
+    let p = start;
+    const first = readIdent(p);
+    if (first?.word === 'pub') {
+      p = skipWsAndComments(first.end);
+      if (source[p] === '(') {
+        p = skipParenGroup(p);
+        if (p === -1) return 'unknown';
+        p = skipWsAndComments(p);
+      }
+    }
+    for (let step = 0; step < 5; step += 1) {
+      const tok = readIdent(p);
+      if (!tok) return 'member';
+      if (tok.word === 'default' || tok.word === 'async' || tok.word === 'unsafe') {
+        p = skipWsAndComments(tok.end);
+        continue;
+      }
+      if (tok.word === 'const') {
+        const afterConst = skipWsAndComments(tok.end);
+        const nextTok = readIdent(afterConst);
+        if (nextTok && (nextTok.word === 'fn' || nextTok.word === 'unsafe')) {
+          p = afterConst;
+          continue;
+        }
+        return 'semicolon';
+      }
+      if (tok.word === 'extern') {
+        p = skipWsAndComments(tok.end);
+        if (source[p] === '"') {
+          p = skipWsAndComments(skipRustTriviaOrLiteral(source, p));
+        }
+        if (source[p] === '{') return 'item';
+        continue;
+      }
+      if (tok.word === 'use' || tok.word === 'type' || tok.word === 'static') {
+        return 'semicolon';
+      }
+      if (
+        tok.word === 'fn'
+        || tok.word === 'mod'
+        || tok.word === 'impl'
+        || tok.word === 'trait'
+        || tok.word === 'struct'
+        || tok.word === 'enum'
+        || tok.word === 'union'
+        || tok.word === 'macro_rules'
+      ) {
+        return 'item';
+      }
+      return 'member';
+    }
+    return 'member';
+  };
+
+  const findCfgItemEnd = (start) => {
+    const kind = peekItemKind(start);
+    if (kind === 'unknown') return -1;
+    let p = start;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
+    let enteredBlock = false;
+    while (p < len) {
+      const litNext = skipRustTriviaOrLiteral(source, p);
+      if (litNext !== p) {
+        p = litNext;
+        continue;
+      }
+      const c = source[p];
+      if (c === '(') {
+        parenDepth += 1;
+      }
+      else if (c === ')') {
+        if (parenDepth === 0) return kind === 'member' && braceDepth === 0 && bracketDepth === 0 ? p : -1;
+        parenDepth -= 1;
+      }
+      else if (c === '[') {
+        bracketDepth += 1;
+      }
+      else if (c === ']') {
+        if (bracketDepth === 0) return kind === 'member' && braceDepth === 0 && parenDepth === 0 ? p : -1;
+        bracketDepth -= 1;
+      }
+      else if (c === '{') {
+        braceDepth += 1;
+        enteredBlock = true;
+      }
+      else if (c === '}') {
+        if (braceDepth === 0) {
+          return kind === 'member' && parenDepth === 0 && bracketDepth === 0 ? p : -1;
+        }
+        braceDepth -= 1;
+        p += 1;
+        if (enteredBlock && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          if (kind === 'item') return p;
+          if (kind === 'member') {
+            const after = skipWsAndComments(p);
+            return source[after] === ',' ? after + 1 : p;
+          }
+        }
+        continue;
+      }
+      else if (kind === 'member' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        if (c === '<') {
+          angleDepth += 1;
+        }
+        else if (c === '>' && angleDepth > 0 && source[p - 1] !== '-' && source[p - 1] !== '=') {
+          angleDepth -= 1;
+        }
+        else if (c === ',' && angleDepth === 0) {
+          return p + 1;
+        }
+        else if (c === ';' && angleDepth === 0) {
+          return p + 1;
+        }
+      }
+      else if (c === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        return p + 1;
+      }
+      p += 1;
+    }
+    return -1;
+  };
+
   while (i < len) {
     const next = skipRustTriviaOrLiteral(source, i);
     if (next !== i) {
@@ -194,39 +343,15 @@ export function stripCfgTest(source) {
           p = skipBracketGroup(p + 1);
           p = skipWsAndComments(p);
         }
-        let braceDepth = 0;
-        let parenDepth = 0;
-        let bracketDepth = 0;
-        let enteredBlock = false;
-        while (p < len) {
-          const litNext = skipRustTriviaOrLiteral(source, p);
-          if (litNext !== p) {
-            p = litNext;
-            continue;
-          }
-          const c = source[p];
-          if (c === '(') parenDepth += 1;
-          else if (c === ')') parenDepth = Math.max(0, parenDepth - 1);
-          else if (c === '[') bracketDepth += 1;
-          else if (c === ']') bracketDepth = Math.max(0, bracketDepth - 1);
-          else if (c === '{') {
-            braceDepth += 1;
-            enteredBlock = true;
-          }
-          else if (c === '}') {
-            braceDepth -= 1;
-            p += 1;
-            if (enteredBlock && braceDepth <= 0) break;
-            continue;
-          }
-          else if (c === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-            p += 1;
-            break;
-          }
-          p += 1;
+        const itemEnd = findCfgItemEnd(p);
+        if (itemEnd === -1) {
+          // Fail open when an attribute boundary cannot be determined reliably.
+          out += source.slice(i, attrEnd);
+          i = attrEnd;
+          continue;
         }
-        out += source.slice(i, p).replace(/[^\n]/g, ' ');
-        i = p;
+        out += source.slice(i, itemEnd).replace(/[^\n]/g, ' ');
+        i = itemEnd;
         continue;
       }
     }

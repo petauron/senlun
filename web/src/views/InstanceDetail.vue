@@ -27,12 +27,11 @@ import {
   formatBytesWithConfig as formatBytes,
   formatBytesPerSecondWithConfig as formatBytesPerSecond,
   formatDateTime,
-  formatTrafficQuota,
   formatUptimeWithFormat as formatUptime,
 } from '@/utils/helper'
 import { getInitManager, UUID_PATTERN } from '@/utils/init'
 import { buildInstanceBillingCards } from '@/utils/instanceBilling'
-import { trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
+import { formatSelectedTrafficQuota, trafficSelectionDetails, trafficSelectionMessage, trafficSourceLabel } from '@/utils/nodeHelpers'
 import { getOSImage, getOSName } from '@/utils/osImageHelper'
 import { getFlagSrc, getRegionDisplayName } from '@/utils/regionHelper'
 import { useNow } from '@/utils/vueHelpers'
@@ -172,14 +171,7 @@ const trafficProgressPercentage = computed(() => {
   return Math.min(percentage, 100)
 })
 
-const selectedTrafficQuota = computed(() => {
-  const selection = selectedTraffic.value
-  if (selection?.status === 'unlimited')
-    return '∞'
-  return selection?.limit_bytes
-    ? formatTrafficQuota(selection.limit_bytes)
-    : '额度未知'
-})
+const selectedTrafficQuota = computed(() => formatSelectedTrafficQuota(selectedTraffic.value))
 
 const trafficUsageText = computed(() => {
   const used = selectedTraffic.value?.used_bytes

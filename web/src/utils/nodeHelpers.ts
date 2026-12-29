@@ -1,6 +1,6 @@
 import type { NodeData } from '@/stores/nodes'
-import type { NodeProbe, SelectedTraffic } from '@/utils/rpc'
-import { formatDateTime } from '@/utils/helper'
+import type { IpScore, NodeProbe, SelectedTraffic } from '@/utils/rpc'
+import { formatDateTime, formatTrafficQuota } from '@/utils/helper'
 import { formatPriceWithCycle, getDaysUntilExpired, getExpireStatus, getExpireTextClass } from '@/utils/tagHelper'
 
 export interface PriceTagItem {
@@ -46,6 +46,42 @@ export function trafficSelectionDetails(selection: SelectedTraffic | undefined):
     trafficSelectionMessage(selection),
   ].filter(Boolean)
   return details.join(' · ')
+}
+
+export function formatSelectedTrafficQuota(selection: SelectedTraffic | undefined): string {
+  if (!selection)
+    return '额度未知'
+  if (selection.status === 'unlimited' || selection.limit_bytes === 0)
+    return '∞'
+  if (typeof selection.limit_bytes === 'number' && selection.limit_bytes > 0)
+    return formatTrafficQuota(selection.limit_bytes)
+  return '额度未知'
+}
+
+type IpScoreNodeTarget = Pick<NodeData, 'ipv4' | 'ipv6' | 'ip_scores'>
+
+export function isIpScoreLookupEnabled(node: Pick<NodeData, 'ip_scores'> | null | undefined): boolean {
+  return Array.isArray(node?.ip_scores)
+}
+
+export function applyRefreshedIpScore(
+  node: IpScoreNodeTarget | null | undefined,
+  family: 4 | 6,
+  expectedIp: string,
+  score: IpScore,
+): boolean {
+  if (!node || !isIpScoreLookupEnabled(node))
+    return false
+  const currentAddress = family === 4
+    ? node.ipv4
+    : node.ipv6
+  if (currentAddress !== expectedIp)
+    return false
+  node.ip_scores = [
+    ...(node.ip_scores ?? []).filter(old => old.family !== family),
+    score,
+  ]
+  return true
 }
 
 export function formatNodeExpiryDate(node: NodeData): string {

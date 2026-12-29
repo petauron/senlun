@@ -1,4 +1,4 @@
-import type { IpUnlockReport } from '@/utils/rpc'
+import type { IpUnlockReport, UnlockServiceStatus } from '@/utils/rpc'
 import { describe, expect, it } from 'vitest'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices, getUnlockPanelState, getUnlockServiceDisplay } from '../ipUnlock'
 
@@ -95,12 +95,40 @@ describe('ipUnlock helpers', () => {
     expect(changed.badgeLabel).not.toBe(missing.badgeLabel)
   })
 
-  it('maps supported unlock statuses and falls back to unknown for unrecognized values', () => {
+  it('maps supported unlock statuses and degrades unknown wire values cleanly', () => {
     expect(getUnlockServiceDisplay({ id: 'youtube', status: 'unlocked', region: 'US' }).label).toBe('解锁 US')
     expect(getUnlockServiceDisplay({ id: 'netflix', status: 'originals_only', region: 'JP' }).label).toBe('仅自制 JP')
     expect(getUnlockServiceDisplay({ id: 'youtube', status: 'china' }).label).toBe('送中 CN')
     expect(getUnlockServiceDisplay({ id: 'chatgpt', status: 'blocked', region: 'HK' }).label).toBe('屏蔽 HK')
-    expect(getUnlockServiceDisplay({ id: 'reddit', status: 'unknown' }).label).toBe('未知')
+    const unknownDisplay = getUnlockServiceDisplay({ id: 'reddit', status: 'unknown' })
+    expect(unknownDisplay.label).toBe('未知')
     expect(getUnlockServiceDisplay(undefined).label).toBe('未检测')
+
+    const removedWireStatus = getUnlockServiceDisplay({
+      id: 'chatgpt',
+      status: 'app_only' as unknown as UnlockServiceStatus['status'],
+    })
+    expect(removedWireStatus).toEqual(unknownDisplay)
+
+    const unexpectedWireStatus = getUnlockServiceDisplay({
+      id: 'tiktok',
+      status: 'unexpected_status' as unknown as UnlockServiceStatus['status'],
+    })
+    expect(unexpectedWireStatus).toEqual(unknownDisplay)
+
+    const ordered = getOrderedUnlockServices(makeReport({
+      services: [
+        {
+          id: 'chatgpt',
+          status: 'app_only' as unknown as UnlockServiceStatus['status'],
+        },
+        {
+          id: 'tiktok',
+          status: 'unexpected_status' as unknown as UnlockServiceStatus['status'],
+        },
+      ],
+    }), 4)
+    expect(ordered.find(item => item.id === 'chatgpt')?.label).toBe('未知')
+    expect(ordered.find(item => item.id === 'tiktok')?.label).toBe('未知')
   })
 })

@@ -143,6 +143,71 @@ test('strips only cfg(test) items without hiding subsequent production violation
   });
 });
 
+test('stripCfgTest preserves production code after cfg(test) struct fields and enum variants', () => {
+  const structWithTrailing = [
+    'struct State {',
+    '    #[cfg(test)]',
+    '    pub(crate) probe_map: std::collections::HashMap<String, Vec<u8>>,',
+    '    active: bool,',
+    '}',
+    'fn prod_after_trailing() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const structWithoutTrailing = [
+    'struct StateNoComma {',
+    '    active: bool,',
+    '    #[cfg(test)]',
+    '    debug_label: String',
+    '}',
+    'fn prod_after_no_comma() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const enumVariants = [
+    'enum Event {',
+    '    Live,',
+    '    #[cfg(test)]',
+    '    UnitVariant,',
+    '    #[cfg(test)]',
+    '    TupleVariant(u32, String),',
+    '    #[cfg(test)]',
+    '    StructVariant { a: i32, b: String },',
+    '    #[cfg(test)]',
+    '    LastVariant',
+    '}',
+    'fn prod_after_enum() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+  const unclosedFailOpen = [
+    '#[cfg(test)]',
+    'struct Unclosed {',
+    'fn prod_after_unclosed() { let _ = std::process::Command::new("id"); }',
+  ].join('\n');
+
+  for (const snippet of [structWithTrailing, structWithoutTrailing, enumVariants, unclosedFailOpen]) {
+    const stripped = stripCfgTest(snippet);
+    assert.ok(stripped.includes('Command::new("id")'), snippet);
+  }
+  assert.ok(!stripCfgTest(structWithTrailing).includes('probe_map'));
+  assert.ok(stripCfgTest(structWithTrailing).includes('active: bool'));
+  assert.ok(!stripCfgTest(structWithoutTrailing).includes('debug_label'));
+  assert.ok(stripCfgTest(structWithoutTrailing).includes('}'));
+  const strippedEnum = stripCfgTest(enumVariants);
+  assert.ok(!strippedEnum.includes('UnitVariant'));
+  assert.ok(!strippedEnum.includes('TupleVariant'));
+  assert.ok(!strippedEnum.includes('StructVariant'));
+  assert.ok(!strippedEnum.includes('LastVariant'));
+  assert.ok(strippedEnum.includes('Live,'));
+
+  withFixture((dir) => {
+    writeFileSync(join(dir, 'crates/senlun-service/src/struct_trailing.rs'), structWithTrailing);
+    writeFileSync(join(dir, 'crates/senlun-service/src/struct_nocomma.rs'), structWithoutTrailing);
+    writeFileSync(join(dir, 'crates/senlun-service/src/enum_variants.rs'), enumVariants);
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('struct_trailing.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('struct_nocomma.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('enum_variants.rs')));
+  });
+});
+
 test('rejects plaintext SENLUN_ENROLLMENT_TOKEN and unsupported migrate-and-serve in crates', () => {
   withFixture((dir) => {
     const p = join(dir, 'crates/senlun-service/src/main.rs');

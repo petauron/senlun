@@ -12,6 +12,7 @@ import { useNodesStore } from '@/stores/nodes'
 import { ApiError, getSharedApi } from '@/utils/api'
 import { getGoogleUnlockDisplay, getOrderedUnlockServices } from '@/utils/ipUnlock'
 import { getIpClassificationDisplay, getIpScoreGrade, nodeBadgeClass, normalizeIpClassification } from '@/utils/nodeBadges'
+import { applyRefreshedIpScore, isIpScoreLookupEnabled } from '@/utils/nodeHelpers'
 
 const props = withDefaults(defineProps<{ node: NodeData, showChinaBadge?: boolean }>(), {
   showChinaBadge: true,
@@ -45,7 +46,7 @@ const unlockActive = computed(() => props.node.ip_unlock_checks?.find(check => c
 const unlockCurrent = computed(() => props.node.ip_unlock_checks?.find(check => check.family === family.value))
 const unlockBusy = computed(() => submittingUnlock.value || !!unlockActive.value)
 const unlockReady = computed(() => props.node.online && !!address.value && props.node.ip_unlock_capability === 'ready')
-const scoreLookupEnabled = computed(() => Array.isArray(props.node.ip_scores))
+const scoreLookupEnabled = computed(() => isIpScoreLookupEnabled(props.node))
 const scoreRefreshReady = computed(() => scoreLookupEnabled.value && !!address.value)
 const scoreRefreshHint = computed(() => {
   if (!scoreLookupEnabled.value)
@@ -176,22 +177,16 @@ async function refresh() {
       meta: { cache: string, updated_at: string, stale: boolean, warning: string | null }
     }>('admin/ip-info/v1/refresh', { uuid, ip })
     const current = nodesStore.nodes.find(node => node.uuid === uuid)
-    const currentAddress = selectedFamily === 4
-      ? current?.ipv4
-      : current?.ipv6
-    if (!current || currentAddress !== ip)
-      return
     const classification = normalizeIpClassification(result.data.classification)
-    current.ip_scores = [
-      ...(current.ip_scores ?? []).filter(old => old.family !== selectedFamily),
-      {
-        family: selectedFamily,
-        score: result.data.reputation.trust_score,
-        provider: 'Net.Coffee',
-        updated_at_unix_ms: Date.parse(result.meta.updated_at),
-        classification,
-      },
-    ]
+    const updated = applyRefreshedIpScore(current, selectedFamily, ip, {
+      family: selectedFamily,
+      score: result.data.reputation.trust_score,
+      provider: 'Net.Coffee',
+      updated_at_unix_ms: Date.parse(result.meta.updated_at),
+      classification,
+    })
+    if (!updated)
+      return
     if (family.value !== selectedFamily)
       return
     message.value = result.meta.stale || result.meta.warning

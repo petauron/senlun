@@ -1,7 +1,14 @@
-import type { NodeProbe } from '../rpc'
+import type { IpScore, NodeProbe, SelectedTraffic } from '../rpc'
 import type { NodeData } from '@/stores/nodes'
 import { describe, expect, it } from 'vitest'
-import { getCompactProbeLabel, getPriceTags, selectHomeProbes } from '../nodeHelpers'
+import {
+  applyRefreshedIpScore,
+  formatSelectedTrafficQuota,
+  getCompactProbeLabel,
+  getPriceTags,
+  isIpScoreLookupEnabled,
+  selectHomeProbes,
+} from '../nodeHelpers'
 import { summarizeNodeCapacity } from '../nodeSummary'
 import { formatPrice, getBillingCycleText, getExpireStatus, getExpireText, getExpireTextClass, parseBillingCycleType, parseTags } from '../tagHelper'
 
@@ -55,6 +62,104 @@ describe('node helpers', () => {
     expect(formatPrice(0, 'USD')).toBe('免费')
     expect(formatPrice(12, 'USD')).toBe('$12')
     expect(getExpireTextClass('2026-08-01T12:00:00', new Date(2026, 5, 1, 12, 0, 0).getTime())).toBe('')
+  })
+
+  it('formats selected_traffic quota distinguishing unlimited, zero-limit no_data, bounded quota, and unknown', () => {
+    const base: SelectedTraffic = {
+      source: 'local',
+      status: 'ready',
+      used_bytes: 12,
+      limit_bytes: 32,
+      up_bytes: 4,
+      down_bytes: 8,
+      percentage: 37.5,
+    }
+    expect(formatSelectedTrafficQuota(undefined)).toBe('额度未知')
+    expect(formatSelectedTrafficQuota(base)).toBe('32B')
+    expect(formatSelectedTrafficQuota({
+      ...base,
+      status: 'unlimited',
+      limit_bytes: 0,
+      percentage: null,
+    })).toBe('∞')
+    expect(formatSelectedTrafficQuota({
+      ...base,
+      status: 'no_data',
+      used_bytes: null,
+      limit_bytes: 0,
+      up_bytes: null,
+      down_bytes: null,
+      percentage: null,
+    })).toBe('∞')
+    expect(formatSelectedTrafficQuota({
+      ...base,
+      status: 'no_data',
+      used_bytes: null,
+      limit_bytes: 32,
+      up_bytes: null,
+      down_bytes: null,
+      percentage: null,
+    })).toBe('32B')
+    expect(formatSelectedTrafficQuota({
+      ...base,
+      status: 'no_data',
+      used_bytes: null,
+      limit_bytes: null,
+      up_bytes: null,
+      down_bytes: null,
+      percentage: null,
+    })).toBe('额度未知')
+  })
+
+  it('guards IP score lookup enablement and drops in-flight refreshes when disabled or address changes', () => {
+    const refreshed: IpScore = {
+      family: 4,
+      score: 91,
+      provider: 'Net.Coffee',
+      updated_at_unix_ms: 1_800_000_000_000,
+      classification: null,
+    }
+
+    expect(isIpScoreLookupEnabled(undefined)).toBe(false)
+    expect(isIpScoreLookupEnabled({ ip_scores: undefined })).toBe(false)
+    expect(isIpScoreLookupEnabled({
+      ip_scores: [],
+    })).toBe(true)
+
+    const enabledNode: Pick<NodeData, 'ipv4' | 'ipv6' | 'ip_scores'> = {
+      ipv4: '198.51.100.10',
+      ipv6: '',
+      ip_scores: [
+        {
+          family: 6,
+          score: 80,
+          provider: 'Net.Coffee',
+          updated_at_unix_ms: 1_799_000_000_000,
+          classification: null,
+        },
+      ],
+    }
+    expect(applyRefreshedIpScore(enabledNode, 4, '198.51.100.10', refreshed)).toBe(true)
+    expect(enabledNode.ip_scores).toHaveLength(2)
+    expect(enabledNode.ip_scores?.find(entry => entry.family === 4)?.score).toBe(91)
+
+    const disabledInFlightNode: Pick<NodeData, 'ipv4' | 'ipv6' | 'ip_scores'> = {
+      ipv4: '198.51.100.10',
+      ipv6: '',
+      ip_scores: undefined,
+    }
+    expect(applyRefreshedIpScore(disabledInFlightNode, 4, '198.51.100.10', refreshed)).toBe(false)
+    expect(disabledInFlightNode.ip_scores).toBeUndefined()
+
+    const addressChangedNode: Pick<NodeData, 'ipv4' | 'ipv6' | 'ip_scores'> = {
+      ipv4: '198.51.100.99',
+      ipv6: '',
+      ip_scores: [],
+    }
+    expect(applyRefreshedIpScore(addressChangedNode, 4, '198.51.100.10', refreshed)).toBe(false)
+    expect(addressChangedNode.ip_scores).toEqual([])
+
+    expect(applyRefreshedIpScore(undefined, 4, '198.51.100.10', refreshed)).toBe(false)
   })
 
   it('formats free, paid, and long-term price tags for card and list views', () => {

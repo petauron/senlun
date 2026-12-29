@@ -1,4 +1,4 @@
-import type { Client, NodeProbe, SelectedTraffic } from '@/utils/rpc'
+import type { Client, NodeProbe, NodeStatus, SelectedTraffic } from '@/utils/rpc'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSSRApp, reactive } from 'vue'
@@ -83,35 +83,32 @@ function makeClient(overrides: Partial<Client> = {}): Client {
 
 let pinia: ReturnType<typeof createPinia>
 
-function renderDetail(selection?: SelectedTraffic) {
-  const store = useNodesStore(pinia)
-  store.initNodes({
-    [NODE_UUID]: makeClient({ selected_traffic: selection }),
-  }, {
-    [NODE_UUID]: {
-      selected_traffic: selection,
-      time: '2026-06-01T12:00:00Z',
-      cpu: 10,
-      gpu: null,
-      ram: 512,
-      swap: 0,
-      load: 0.2,
-      load5: 0.1,
-      load15: 0.1,
-      temp: null,
-      disk: 4096,
-      net_in: 128,
-      net_out: 64,
-      net_total_up: 0,
-      net_total_down: 0,
-      process: 42,
-      connections: 8,
-      connections_udp: 2,
-      online: true,
-      uptime: 3600,
-    },
-  })
-  store.setDetailState({ uuid: NODE_UUID, status: 'ready' })
+function makeLiveStatus(selection?: SelectedTraffic): NodeStatus {
+  return {
+    selected_traffic: selection,
+    time: '2026-06-01T12:00:00Z',
+    cpu: 10,
+    gpu: null,
+    ram: 512,
+    swap: 0,
+    load: 0.2,
+    load5: 0.1,
+    load15: 0.1,
+    temp: null,
+    disk: 4096,
+    net_in: 128,
+    net_out: 64,
+    net_total_up: 0,
+    net_total_down: 0,
+    process: 42,
+    connections: 8,
+    connections_udp: 2,
+    online: true,
+    uptime: 3600,
+  }
+}
+
+function renderCurrentDetail() {
   return renderToString(createSSRApp(InstanceDetail).use(pinia))
 }
 
@@ -227,48 +224,110 @@ describe('node network controls pending capability', () => {
     expect(html).toContain('title="等待探针上报能力"')
     expect(html).not.toContain('请先更新')
   })
+
+  it('omits IP score refresh wording from network control hint when IP lookup is disabled', async () => {
+    const auth = useAuthStore(pinia)
+    auth.status = {
+      initialized: true,
+      logged_in: true,
+      username: 'admin',
+      csrf_token: 'csrf',
+      totp_enabled: false,
+      oauth_enabled: false,
+      oauth_totp_required: false,
+    }
+    const store = useNodesStore(pinia)
+    store.initNodes({
+      [NODE_UUID]: makeClient({
+        ipv4: '198.51.100.61',
+        ip_scores: undefined,
+        return_route_capability: 'ready',
+      }),
+    }, {
+      [NODE_UUID]: makeLiveStatus(),
+    })
+    const node = store.nodesByUuid.get(NODE_UUID)!
+    const disabledHtml = await renderToString(createSSRApp(NodeNetworkControls, { node }).use(pinia))
+    expect(disabledHtml).toContain('title="检测当前网络版本的上海三网回程"')
+    expect(disabledHtml).not.toContain('并更新 IP 评分')
+
+    node.ip_scores = []
+    const enabledHtml = await renderToString(createSSRApp(NodeNetworkControls, { node }).use(pinia))
+    expect(enabledHtml).toContain('title="检测当前网络版本的上海三网回程，并更新 IP 评分"')
+  })
 })
 
 describe('instance detail selected_traffic rendering', () => {
-  it('renders ready, no_data, and unlimited states without turning no_data into 0 B / quota', async () => {
-    const readyHtml = await renderDetail({
-      source: 'local',
-      status: 'ready',
-      used_bytes: 12,
-      limit_bytes: 32,
-      up_bytes: 4,
-      down_bytes: 8,
-      percentage: 37.5,
+  it('transitions the same node across ready, no_data, zero-limit no_data, and unlimited using status-side selected_traffic', async () => {
+    const store = useNodesStore(pinia)
+    store.initNodes({
+      [NODE_UUID]: makeClient({ selected_traffic: undefined }),
+    }, {
+      [NODE_UUID]: makeLiveStatus({
+        source: 'local',
+        status: 'ready',
+        used_bytes: 12,
+        limit_bytes: 32,
+        up_bytes: 4,
+        down_bytes: 8,
+        percentage: 37.5,
+      }),
     })
+    store.setDetailState({ uuid: NODE_UUID, status: 'ready' })
+
+    const readyHtml = await renderCurrentDetail()
     expect(readyHtml).toContain('data-testid="detail-traffic-progress"')
     expect(readyHtml).toContain('12 B / 32B')
     expect(readyHtml).toContain('4 B / 8 B')
     expect(readyHtml).not.toContain('data-testid="detail-traffic-status"')
 
-    const noDataHtml = await renderDetail({
-      source: 'local',
-      status: 'no_data',
-      used_bytes: null,
-      limit_bytes: 32,
-      up_bytes: null,
-      down_bytes: null,
-      percentage: null,
+    store.updateNodeStatuses({
+      [NODE_UUID]: makeLiveStatus({
+        source: 'local',
+        status: 'no_data',
+        used_bytes: null,
+        limit_bytes: 32,
+        up_bytes: null,
+        down_bytes: null,
+        percentage: null,
+      }),
     })
+    const noDataHtml = await renderCurrentDetail()
     expect(noDataHtml).not.toContain('data-testid="detail-traffic-progress"')
     expect(noDataHtml).toContain('暂无用量 / 32B')
     expect(noDataHtml).not.toContain('0 B / 32B')
     expect(noDataHtml).toContain('-- / --')
     expect(noDataHtml).toContain('尚无本周期本地采样')
 
-    const unlimitedHtml = await renderDetail({
-      source: 'local',
-      status: 'unlimited',
-      used_bytes: 12,
-      limit_bytes: 0,
-      up_bytes: 4,
-      down_bytes: 8,
-      percentage: null,
+    store.updateNodeStatuses({
+      [NODE_UUID]: makeLiveStatus({
+        source: 'local',
+        status: 'no_data',
+        used_bytes: null,
+        limit_bytes: 0,
+        up_bytes: null,
+        down_bytes: null,
+        percentage: null,
+      }),
     })
+    const zeroLimitNoDataHtml = await renderCurrentDetail()
+    expect(zeroLimitNoDataHtml).not.toContain('data-testid="detail-traffic-progress"')
+    expect(zeroLimitNoDataHtml).toContain('暂无用量 / ∞')
+    expect(zeroLimitNoDataHtml).toContain('-- / --')
+    expect(zeroLimitNoDataHtml).toContain('尚无本周期本地采样')
+
+    store.updateNodeStatuses({
+      [NODE_UUID]: makeLiveStatus({
+        source: 'local',
+        status: 'unlimited',
+        used_bytes: 12,
+        limit_bytes: 0,
+        up_bytes: 4,
+        down_bytes: 8,
+        percentage: null,
+      }),
+    })
+    const unlimitedHtml = await renderCurrentDetail()
     expect(unlimitedHtml).not.toContain('data-testid="detail-traffic-progress"')
     expect(unlimitedHtml).toContain('12 B / ∞')
     expect(unlimitedHtml).toContain('4 B / 8 B')
