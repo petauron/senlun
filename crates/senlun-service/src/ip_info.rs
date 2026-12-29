@@ -485,7 +485,13 @@ pub(crate) async fn enrich_projection(
         let Some(addresses) = projection.addresses.get(id) else {
             continue;
         };
-        enrich_scores(client, addresses, entries.as_deref(), include_addresses, now);
+        enrich_scores(
+            client,
+            addresses,
+            entries.as_deref(),
+            include_addresses,
+            now,
+        );
     }
     Ok(())
 }
@@ -1227,7 +1233,13 @@ mod tests {
 
         let addresses = [v4.to_string(), v6.to_string()];
         let mut visitor = json!({});
-        enrich_scores(&mut visitor, &addresses, Some(&entries), false, 1_700_000_100);
+        enrich_scores(
+            &mut visitor,
+            &addresses,
+            Some(&entries),
+            false,
+            1_700_000_100,
+        );
         assert!(visitor.get("ipv4").is_none());
         assert!(visitor.get("ipv6").is_none());
         assert_eq!(visitor["ip_scores"][0]["family"], 4);
