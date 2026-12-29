@@ -2,7 +2,7 @@ import { toValidDate } from '@/utils/dateFormat'
 import { CURRENCY_SYMBOLS, normalizeCurrency } from '@/utils/financeHelper'
 
 /** 计费周期类型 */
-export type BillingCycleType = 'monthly' | 'quarterly' | 'semi_annual' | 'annual' | 'biennial' | 'triennial' | 'quinquennial' | 'once' | 'custom'
+export type BillingCycleType = 'monthly' | 'quarterly' | 'semi_annual' | 'annual' | 'biennial' | 'triennial' | 'quinquennial' | 'custom'
 
 /** 过期状态类型 */
 export type ExpireStatus = 'expired' | 'critical' | 'warning' | 'normal' | 'long_term'
@@ -93,9 +93,6 @@ const TAG_COLOR_SUFFIX_REMOVE_REGEX = /<\w+>$/
  * @returns 计费周期类型
  */
 export function parseBillingCycleType(billingCycle: number): BillingCycleType {
-  if (billingCycle === -1)
-    return 'once'
-
   for (const range of BILLING_CYCLE_RANGES) {
     if (billingCycle >= range.min && billingCycle <= range.max) {
       return range.type
@@ -121,7 +118,6 @@ export function getBillingCycleText(billingCycle: number): string {
     biennial: '两年',
     triennial: '三年',
     quinquennial: '五年',
-    once: '一次性',
     custom: `${billingCycle} 天`,
   }
 
@@ -213,7 +209,7 @@ export function getExpireTextClass(expiredAt: string | number | undefined, nowMs
     return 'text-yellow-600 dark:text-yellow-400'
   if (status === 'long_term')
     return 'text-muted-foreground'
-  return '' // text-emerald-600 dark:text-emerald-400
+  return ''
 }
 
 /**
@@ -293,7 +289,7 @@ export function parseTags(tags: string | undefined): Array<{ text: string, color
  * @returns 价格显示文本
  */
 export function formatPrice(price: number, currency: string = 'CNY'): string {
-  if (price === 0 || price === -1)
+  if (price === 0)
     return '免费'
   const code = normalizeCurrency(currency)
   const symbol = CURRENCY_SYMBOLS[code]

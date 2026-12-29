@@ -136,7 +136,7 @@ const liveEditingTask = computed(() => effectiveEditingId.value
   : undefined)
 const editingTaskMissing = computed(() => Boolean(draft.value.id) && !props.probes.some(task => task.id === draft.value.id))
 
-// Combine latest GET snapshot with any still-unverified scoped submission for the same ID so neither stale GET nor 400 retries can bypass #312.
+// Combine latest GET snapshot with any still-unverified scoped submission for the same ID so neither stale GET nor 400 retries can bypass the global-scope guard.
 const matchingUnverifiedScope = computed(() => {
   const pending = unverifiedScopedTarget.value
   if (!pending || !effectiveEditingId.value || pending.id !== effectiveEditingId.value)

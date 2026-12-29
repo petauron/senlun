@@ -94,14 +94,23 @@ describe('admin draft comparison and server sync helpers', () => {
     })
     const stateNode = {
       ...metadata,
-      traffic_used_up: 42,
-      traffic_used_down: 100,
+      online: true,
+      selected_traffic: {
+        source: 'local' as const,
+        status: 'ready' as const,
+        used_bytes: 142,
+        limit_bytes: 1024,
+        up_bytes: 42,
+        down_bytes: 100,
+        percentage: 13.8,
+      },
       disabled_at_ms: null,
       traffic_next_reset_unix_ms: 1_800_000_000_000,
       estimated_expiry_unix_ms: 1_800_000_000_000,
     }
     expect(nodeMetadata(stateNode)).toEqual(metadata)
-    expect(nodeMetadata(stateNode)).not.toHaveProperty('traffic_used_up')
+    expect(nodeMetadata(stateNode)).not.toHaveProperty('selected_traffic')
+    expect(nodeMetadata(stateNode)).not.toHaveProperty('online')
     expect(nodeMetadata(stateNode)).not.toHaveProperty('estimated_expiry_unix_ms')
     expect(nodeMetadata({ ...stateNode, traffic_reset_day: 29 }).traffic_reset_day).toBe(29)
   })

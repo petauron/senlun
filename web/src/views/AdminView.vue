@@ -505,7 +505,7 @@ async function logout(): Promise<void> {
                   </div>
                   <div class="space-y-1.5 px-4 py-3.5">
                     <label class="flex min-h-9 cursor-pointer items-center justify-between gap-3 text-sm font-medium">
-                      <span>启用 IP 信息查询（仅管理员）</span>
+                      <span>启用 IP 信息查询（管理员触发）</span>
                       <input
                         v-model="settings.ip_info_enabled"
                         type="checkbox"
@@ -514,8 +514,8 @@ async function logout(): Promise<void> {
                       >
                     </label>
                     <p id="ip-info-privacy" class="text-xs leading-relaxed text-muted-foreground">
-                      <span>默认关闭。启用后，管理员查看 IP 信息时会将已登记的节点公网 IP 发送给 Net.Coffee，查询归属、原生性与全球延迟。</span>
-                      <span :class="expandedSiteDisclosures.ipInfo ? 'inline' : 'sr-only sm:not-sr-only sm:inline'">不发送 Senlun 凭据或主机指标；第三方结果可能不准确或暂时不可用。节点地址请在“节点”中登记，中国大陆节点不查询。</span>
+                      <span>默认关闭。启用后，仅管理员可主动将已登记的节点公网 IP 发送给 Net.Coffee，查询 IP 评分（Trust Score）与原生性/类型分类；公开站点访客可查看已缓存的评分与分类（不含节点公网 IP）。</span>
+                      <span :class="expandedSiteDisclosures.ipInfo ? 'inline' : 'sr-only sm:not-sr-only sm:inline'">不发送 Senlun 凭据或主机指标；第三方结果可能不准确或暂时不可用。节点地址请在“节点”中登记，中国大陆节点不外发查询。</span>
                     </p>
                     <div class="sm:hidden">
                       <button

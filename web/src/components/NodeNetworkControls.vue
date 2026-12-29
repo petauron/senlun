@@ -33,8 +33,8 @@ const hint = computed(() => {
     return '节点离线，暂时无法检测'
   if (!address.value)
     return '当前网络版本尚未配置地址'
-  if (props.node.return_route_capability === 'upgrade_required')
-    return '请先更新该节点的监控探针'
+  if (props.node.return_route_capability === 'pending' || props.node.return_route_capability === undefined)
+    return '等待探针上报能力'
   if (props.node.return_route_capability === 'unavailable')
     return '该节点暂不具备回程检测条件'
   return '检测当前网络版本的上海三网回程，并更新 IP 评分'
@@ -159,7 +159,7 @@ async function detect() {
   }
   catch {
     if (!disposed && props.node.uuid === uuid && family.value === selectedFamily)
-      message.value = '暂未发起检测，请确认节点在线及探针已更新，或稍后重试。'
+      message.value = '暂未发起检测，请确认节点在线且探针已上报能力，或稍后重试。'
   }
   finally {
     submitting.value = false

@@ -110,6 +110,9 @@ test('release workflow retains draft permissions, identity gates and one publica
   assert.ok(binding.run.includes('$GITHUB_RUN_ATTEMPT'));
   assert.ok(binding.run.includes('.runDetails.metadata.invocationId = $invocation'));
   assert.ok(workflow.jobs['release-pr'].if.includes("pending_draft != 'true'"));
+  const pendingStep = workflow.jobs.prepare.steps.find((step) => step.id === 'pending');
+  assert.ok(pendingStep.run.includes('workflow_dispatch'));
+  assert.ok(pendingStep.run.includes('release_tag='));
   assert.ok(!/actions\/(?:upload|download)-artifact@/.test(text));
   assert.equal(workflow.env.DOCKER_BUILD_RECORD_UPLOAD, 'false');
   const agentPublish = readFileSync('scripts/publish-agent-draft.sh', 'utf8');
@@ -119,7 +122,9 @@ test('release workflow retains draft permissions, identity gates and one publica
   assert.equal(notify['continue-on-error'], true);
   assert.equal(notify.permissions.contents, 'read');
   assert.ok(notify.if.includes('!cancelled()'), 'notify-catalog must include !cancelled() because mutually exclusive needs jobs are skipped');
-  assert.ok(notify.if.includes("github.event_name == 'push'"));
+  assert.ok(!notify.if.includes("github.event_name == 'push'"), 'notify-catalog must also wake catalog after manual workflow_dispatch Service recovery');
+  assert.ok(notify.if.includes("needs.publish.result == 'success'"));
+  assert.ok(notify.if.includes("needs.recover-agent.result == 'success'"));
   assert.ok(notify.if.includes("github.repository == 'petauron/senlun'"));
   assert.ok(notify.if.includes("github.ref == 'refs/heads/main'"));
   const tokenStep = notify.steps.find((step) => step.uses?.startsWith('actions/create-github-app-token@'));

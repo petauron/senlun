@@ -1,6 +1,6 @@
 import type { IpUnlockReport } from '@/utils/rpc'
 import { describe, expect, it } from 'vitest'
-import { getGoogleUnlockDisplay, getOrderedUnlockServices, getUnlockPanelState } from '../ipUnlock'
+import { getGoogleUnlockDisplay, getOrderedUnlockServices, getUnlockPanelState, getUnlockServiceDisplay } from '../ipUnlock'
 
 function makeReport(overrides: Partial<IpUnlockReport> = {}): IpUnlockReport {
   return {
@@ -93,5 +93,14 @@ describe('ipUnlock helpers', () => {
     expect(changed.description).not.toContain('回程')
     expect(changed.title).not.toBe(missing.title)
     expect(changed.badgeLabel).not.toBe(missing.badgeLabel)
+  })
+
+  it('maps supported unlock statuses and falls back to unknown for unrecognized values', () => {
+    expect(getUnlockServiceDisplay({ id: 'youtube', status: 'unlocked', region: 'US' }).label).toBe('解锁 US')
+    expect(getUnlockServiceDisplay({ id: 'netflix', status: 'originals_only', region: 'JP' }).label).toBe('仅自制 JP')
+    expect(getUnlockServiceDisplay({ id: 'youtube', status: 'china' }).label).toBe('送中 CN')
+    expect(getUnlockServiceDisplay({ id: 'chatgpt', status: 'blocked', region: 'HK' }).label).toBe('屏蔽 HK')
+    expect(getUnlockServiceDisplay({ id: 'reddit', status: 'unknown' }).label).toBe('未知')
+    expect(getUnlockServiceDisplay(undefined).label).toBe('未检测')
   })
 })

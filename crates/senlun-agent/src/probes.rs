@@ -813,7 +813,7 @@ pub(crate) async fn run_probe(client: Client, task: ProbeTask) -> ProbeResult {
     let started = Instant::now();
     let deadline = Duration::from_secs(task.timeout_seconds);
     let outcome = if task.kind == ProbeKind::Tcp {
-        // Komari measures only the TCP handshake, then retries suspiciously
+        // Measure only the TCP handshake, then retry suspiciously
         // slow handshakes. DNS, connect, and retries share the task deadline
         // while each individual attempt stays <= 3s.
         run_tcp_probe(&task.target, deadline).await
@@ -904,7 +904,7 @@ where
 
 async fn measure_tcp(target: &str, timeout: Duration) -> Result<f64, &'static str> {
     let (host, port) = parse_tcp_target(target)?;
-    // Match Komari's first-address choice and exclude name resolution from
+    // Use the first resolved address and exclude name resolution from
     // the measured latency. Bound DNS and connect together per attempt.
     measure_tcp_with(
         timeout,
@@ -977,7 +977,7 @@ fn parse_ping_latency(output: &[u8]) -> Option<f64> {
         if let Some((suffix, upper_bound)) = value {
             let value = suffix.split_whitespace().next()?.parse::<f64>().ok()?;
             if value.is_finite() && value >= 0.0 {
-                // Komari records the integer millisecond RTT for each ICMP sample.
+                // Record the integer millisecond RTT for each ICMP sample.
                 // "time<1" is a strict upper bound, so its integer RTT is zero.
                 return if upper_bound {
                     (value > 0.0 && value <= 1.0).then_some(0.0)

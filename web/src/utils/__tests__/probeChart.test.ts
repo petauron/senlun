@@ -25,7 +25,7 @@ describe('probeChartSeries', () => {
     expect(smoothed[51]?.[1]).toBeNull()
   })
 
-  it('uses Emerald bounded interpolation for a short failure gap without changing source samples', () => {
+  it('uses bounded interpolation for a short failure gap without changing source samples', () => {
     const points = [
       point(0, 10),
       point(1, null),

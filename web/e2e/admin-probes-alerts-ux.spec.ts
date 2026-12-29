@@ -35,7 +35,7 @@ const EMPTY_PROBE_HISTORY = {
   range_end_unix_ms: 0,
 }
 
-test('probes management highlights active edits, syncs dynamic #312 scope after 502, locks confirmed top refresh, and preserves dirty drafts on read-only delete resync', async ({ page }, testInfo) => {
+test('probes management highlights active edits, syncs dynamic global-scope guard after 502, locks confirmed top refresh, and preserves dirty drafts on read-only delete resync', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
   await login(page, '/admin')
   await waitForNode(page.request)
@@ -181,7 +181,7 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
   expect(deleteBox!.height).toBeGreaterThanOrEqual(44)
   expect(Math.abs(editBox!.height - deleteBox!.height)).toBeLessThanOrEqual(1)
 
-  // Editing highlights row & focuses heading; #312 blocks revoked node and silent widening.
+  // Editing highlights row & focuses heading; scope guard blocks revoked node and silent widening.
   await scopedRow.getByRole('button', { name: '编辑' }).click()
   await expect(scopedRow).toHaveAttribute('data-editing', 'true')
   await expect(scopedRow).toContainText('正在编辑')
@@ -226,9 +226,9 @@ test('probes management highlights active edits, syncs dynamic #312 scope after 
   await expect(globalRow).toHaveAttribute('data-editing', 'true')
   await expect(page.getByRole('heading', { name: '编辑探测任务' })).toBeFocused()
 
-  // Dynamic #312 scope sync: Global Ping starts in global ('all') mode (guardGlobalScope=false), user switches to scoped Alpha SG -> 502 (server saved [Alpha]),
+  // Dynamic scope-guard sync: Global Ping starts in global ('all') mode (guardGlobalScope=false), user switches to scoped Alpha SG -> 502 (server saved [Alpha]),
   // 1) Even BEFORE resync, unchecking Alpha SG blocks empty scoped save AND switching back to global blocks silent widening with ZERO global POST!
-  // 2) After resync, newer edit is preserved AND #312 guard remains active against silent widening.
+  // 2) After resync, newer edit is preserved AND the global-scope guard remains active against silent widening.
   await expect(page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true })).toBeChecked()
   await page.getByRole('radio', { name: '指定节点', exact: true }).check()
   await page.getByLabel('Alpha SG', { exact: true }).check()
@@ -780,7 +780,7 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   await expect(scopedRuleRow).toHaveAttribute('data-editing', 'true')
   await expect(page.getByRole('heading', { name: '编辑规则' })).toBeFocused()
 
-  // 2. Make rule dirty too, verify #312 revoked node + stale channel pruning.
+  // 2. Make rule dirty too, verify revoked node + stale channel pruning.
   const ruleNameInput = page.getByLabel('规则名称', { exact: true })
   await ruleNameInput.fill('Scoped Rule Dirty')
   await page.getByRole('button', { name: '保存规则' }).click()
@@ -830,7 +830,7 @@ test('alerts management isolates channel and rule drafts, shows in-app-only zero
   const updatedBackupChannelRow = channelList.getByRole('listitem').filter({ hasText: 'Backup Hook Saved Later' })
   await expect(updatedBackupChannelRow).toBeVisible()
 
-  // 7. Dynamic #312 rule scope sync after 502: In-App Global Rule starts in 'all' mode -> narrowed to Alpha SG -> 502 (applied) -> uncheck Alpha SG blocks empty scoped save AND switching to global BEFORE resync MUST NOT send global POST -> resync preserves edit AND still blocks silent widening!
+  // 7. Dynamic rule scope-guard sync after 502: In-App Global Rule starts in 'all' mode -> narrowed to Alpha SG -> 502 (applied) -> uncheck Alpha SG blocks empty scoped save AND switching to global BEFORE resync MUST NOT send global POST -> resync preserves edit AND still blocks silent widening!
   await rulesTab.click()
   await globalRuleRow.getByRole('button', { name: '编辑' }).click()
   await expect(page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true })).toBeChecked()
@@ -1083,7 +1083,7 @@ test('shared node scope selector preserves hidden selections across filters, sup
   expect(probePayloads[1]!.enabled).toBe(false)
   expect(probePayloads[1]!.node_ids).toEqual(['11111111-0000-0000-0000-000000000011'])
 
-  // 3. Reopening a paused empty-target task loads in 'all' mode and requires #312 confirmation before re-enabling.
+  // 3. Reopening a paused empty-target task loads in 'all' mode and requires explicit confirmation before re-enabling.
   await probeList.getByRole('listitem').filter({ hasText: 'Paused Global Probe' }).getByRole('button', { name: '编辑' }).click()
   await expect(page.getByRole('radio', { name: '所有活动节点（含之后注册）', exact: true })).toBeChecked()
   await page.getByLabel('启用任务').check()
@@ -1121,7 +1121,7 @@ test('shared node scope selector preserves hidden selections across filters, sup
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
 
   const privateCheckbox = page.getByLabel('私有站点：登录后才能查看监控数据')
-  const ipCheckbox = page.getByLabel('启用 IP 信息查询（仅管理员）')
+  const ipCheckbox = page.getByLabel('启用 IP 信息查询（管理员触发）')
   const ratesCheckbox = page.getByLabel('每日汇率（Frankfurter）')
 
   await expect(privateCheckbox).toHaveAttribute('aria-describedby', 'private-site-privacy')
@@ -1132,7 +1132,8 @@ test('shared node scope selector preserves hidden selections across filters, sup
   const ipDesc = page.locator('#ip-info-privacy')
   const ratesDesc = page.locator('#daily-exchange-rates-privacy')
   await expect(privateDesc).toContainText('访客公开')
-  await expect(ipDesc).toContainText('中国大陆节点不查询')
+  await expect(ipDesc).toContainText('不含节点公网 IP')
+  await expect(ipDesc).toContainText('中国大陆节点不外发查询')
   await expect(ratesDesc).toContainText('Frankfurter')
   await expect(ratesDesc).toContainText('访客 IP')
 

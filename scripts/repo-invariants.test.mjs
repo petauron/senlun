@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkRepoInvariants } from './repo-invariants.mjs';
+import { checkRepoInvariants, stripCfgTest } from './repo-invariants.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -81,6 +81,7 @@ test('rejects tracked web/dist, forbidden deploy/Dockerfile, and committed secre
     writeFileSync(join(dir, 'Dockerfile'), 'FROM scratch\n');
     writeFileSync(join(dir, '.env'), 'SECRET=1\n');
     writeFileSync(join(dir, 'senlun.db'), 'sqlite');
+    writeFileSync(join(dir, '.agent-credentials-tmp123'), '{"token":"secret"}\n');
     writeFileSync(join(dir, 'leaked.txt'), '-----BEGIN PRIVATE KEY-----\nabc\n');
   }, (dir) => {
     const { ok, errors } = checkRepoInvariants(dir);
@@ -90,7 +91,55 @@ test('rejects tracked web/dist, forbidden deploy/Dockerfile, and committed secre
     assert.ok(errors.some(e => e.includes('[forbidden-files]') && e.includes('Dockerfile')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('.env')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('senlun.db')));
+    assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('.agent-credentials-tmp123')));
     assert.ok(errors.some(e => e.includes('[no-secrets]') && e.includes('leaked.txt')));
+  });
+});
+
+test('strips only cfg(test) items without hiding subsequent production violations', () => {
+  const sample = [
+    '#[cfg(test)]',
+    'mod external_tests;',
+    '',
+    '#[cfg(test)]',
+    '#[allow(dead_code)]',
+    'fn test_helper(buf: [u8; 4]) {',
+    '    let _ = "} not a block close";',
+    '    let _ = std::process::Command::new("sh");',
+    '}',
+    '',
+    'pub fn production_fn() {',
+    '    let _ = std::process::Command::new("id");',
+    '}',
+  ].join('\n');
+  const stripped = stripCfgTest(sample);
+  assert.ok(!stripped.includes('Command::new("sh")'));
+  assert.ok(stripped.includes('Command::new("id")'));
+
+  withFixture((dir) => {
+    writeFileSync(
+      join(dir, 'crates/senlun-service/src/after_cfg_test.rs'),
+      sample,
+    );
+    writeFileSync(
+      join(dir, 'crates/senlun-agent/src/after_cfg_test.rs'),
+      '#[cfg(test)]\nmod helper;\nfn prod() { let _ = tokio::net::TcpListener::bind("0.0.0.0:1"); }\n',
+    );
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('after_cfg_test.rs')));
+    assert.ok(errors.some(e => e.includes('[agent-outbound-only]') && e.includes('after_cfg_test.rs')));
+  });
+
+  withFixture((dir) => {
+    writeFileSync(
+      join(dir, 'crates/senlun-service/src/test_only_cmd.rs'),
+      '#[cfg(test)]\nmod tests {\n    fn ok() { let _ = "{"; let _ = std::process::Command::new("sh"); }\n}\npub fn clean() {}\n',
+    );
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, true, errors.join('\n'));
   });
 });
 

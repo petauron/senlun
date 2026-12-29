@@ -369,7 +369,6 @@ fn combine_google_and_youtube(
         } else {
             yt_region
         },
-        access_type: None,
     };
     (google, youtube)
 }
@@ -1174,7 +1173,6 @@ fn service_status(id: &str, status: &str, region: Option<String>) -> UnlockServi
         id: id.to_owned(),
         status: status.to_owned(),
         region,
-        access_type: None,
     }
 }
 

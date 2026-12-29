@@ -8,11 +8,8 @@ import { testPassword, testUsername } from './credentials.mjs'
 
 const webDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repository = resolve(webDirectory, '..')
-const binarySuffix = process.platform === 'win32'
-  ? '.exe'
-  : ''
-const serviceBinary = join(repository, 'target', 'debug', `senlun-service${binarySuffix}`)
-const agentBinary = join(repository, 'target', 'debug', `senlun-agent${binarySuffix}`)
+const serviceBinary = join(repository, 'target', 'debug', 'senlun-service')
+const agentBinary = join(repository, 'target', 'debug', 'senlun-agent')
 const stateDirectory = mkdtempSync(join(tmpdir(), 'senlun-e2e-'))
 const databasePath = join(stateDirectory, 'senlun.db')
 const tokenPath = join(stateDirectory, 'enrollment-token')

@@ -201,8 +201,8 @@ impl IntoResponse for AuthError {
     }
 }
 
-/// Called only inside Storage's backed-up, forward-only schema migration.
-pub(crate) fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+/// Creates authentication tables during fresh database initialization.
+pub(crate) fn create_schema(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(
         "CREATE TABLE auth_admin (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -236,7 +236,7 @@ pub(crate) fn migrate(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 impl AuthState {
-    /// Opens only an existing, already migrated database. Never creates tables or migrates.
+    /// Opens only an existing, initialized database. Never creates tables.
     ///
     /// # Errors
     /// Returns an error for invalid configuration or unavailable authentication storage.

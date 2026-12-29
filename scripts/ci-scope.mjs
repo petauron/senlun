@@ -47,7 +47,6 @@ const RULES = [
   { match: exact('scripts/release-source.mjs', 'scripts/release-source.test.mjs', 'scripts/publish-agent-draft.sh'), jobs: ['web'] },
   { match: exact('web/THIRD_PARTY_NOTICES.md'), jobs: ['web'] },
   { match: path => /^web\/LICENSE\./.test(path), jobs: ['web'] },
-  { match: prefix('docs/'), jobs: [] },
   { match: path => path.endsWith('.md') && !/THIRD_PARTY|NOTICE|LICENSE/i.test(path), jobs: [] },
   { match: exact('.release-please-manifest.json', 'release-please-config.json', 'version.txt', 'crates/senlun-agent/version.txt'), jobs: ['rust'] },
   // Dependency and toolchain changes validate native release packaging as well.

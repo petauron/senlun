@@ -3,7 +3,7 @@ import type { NodeProbe } from '@/utils/rpc'
 import { computed, provide, ref } from 'vue'
 import { DataTooltip, dataTooltipGroupKey } from '@/components/ui/data-tooltip'
 import { formatDateTime } from '@/utils/helper'
-import { getProbeToneColor, isIPv6Probe, selectHomeProbes } from '@/utils/nodeHelpers'
+import { getCompactProbeLabel, getProbeToneColor, selectHomeProbes } from '@/utils/nodeHelpers'
 import { failureRateLabel } from '@/utils/probeLabels'
 
 const props = defineProps<{ probes?: NodeProbe[], compact?: boolean, nodeName?: string, ipVersion?: 'ipv4' | 'ipv6' }>()
@@ -22,9 +22,7 @@ const emptyPoints: NodeProbe['points'] = Array.from({ length: 10 }, (_, bucket) 
   samples: 0,
 }))
 const rows = computed(() => {
-  const selected = props.compact
-    ? ['电信', '联通', '移动'].map(carrier => props.probes?.find(task => task.name.includes(carrier) && isIPv6Probe(task.name) === (props.ipVersion === 'ipv6')) ?? null)
-    : selectHomeProbes(props.probes ?? [], props.ipVersion)
+  const selected = selectHomeProbes(props.probes ?? [], props.ipVersion)
   return selected.map((task, index) => {
     if (!task) {
       return {
@@ -32,6 +30,7 @@ const rows = computed(() => {
         name: props.ipVersion === 'ipv6'
           ? '未配置 V6'
           : '未配置 V4',
+        shortLabel: getCompactProbeLabel(null),
         kind: 'icmp' as const,
         stale: true,
         points: emptyPoints,
@@ -44,6 +43,7 @@ const rows = computed(() => {
     return {
       id: task.id,
       name: task.name.replace(ipv6DisplayName, 'V6'),
+      shortLabel: getCompactProbeLabel(task),
       kind: task.kind,
       stale,
       points: emptyPoints.map((empty, bucket) => points.find(p => p.bucket === bucket) ?? empty),
@@ -128,8 +128,8 @@ function onMetricKeydown(event: KeyboardEvent) {
   </div>
   <!-- On touch, the list cell opens details on the first tap instead of opening a bar tooltip. -->
   <div v-else class="grid h-8 w-full grid-cols-3 items-center gap-1.5" @pointerdown.capture.stop>
-    <div v-for="(row, index) in rows" :key="index" class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-1 gap-y-px">
-      <span class="row-span-2 text-[11px] text-muted-foreground">{{ ['电', '联', '移'][index] }}</span>
+    <div v-for="row in rows" :key="row.id" class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-1 gap-y-px">
+      <span class="row-span-2 text-[11px] text-muted-foreground" :title="row.name">{{ row.shortLabel }}</span>
       <div v-for="metric in metrics" :key="metric" class="group/panel relative opacity-80 hover:opacity-100" :title="panelTooltip(row, metric)">
         <div :data-probe-metric="metric" class="grid h-1 grid-cols-10 items-end gap-px transition-all hover:h-2.5 motion-reduce:transition-none">
           <DataTooltip

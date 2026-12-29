@@ -6,8 +6,7 @@ mod sha256;
 pub use host_profile::{CompactSystemSnapshot, HostProfile};
 use serde::{Deserialize, Serialize};
 
-/// Released enrollment/credentials/snapshot protocol. Optional snapshot metrics
-/// below are an additive v2 extension; existing v2 credentials remain valid.
+/// Enrollment, credential, and snapshot wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 2;
 
 pub const AGENT_CONFIG_SCHEMA_VERSION: u16 = 1;
@@ -18,7 +17,7 @@ pub const MAX_GPU_DEVICES: usize = 16;
 
 /// Fixed one-shot Shanghai TCP route monitoring; never an executable or command.
 pub const RETURN_ROUTE_SCHEMA_VERSION: u16 = 1;
-/// Fixed v1 Service running lease duration for return-route tasks.
+/// Fixed Service running lease duration for return-route tasks.
 pub const RETURN_ROUTE_LEASE_MS: u64 = 480_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +69,7 @@ pub struct ReturnRouteOutcome {
 
 /// Fixed one-shot IP streaming/AI unlock and Google region check; never an executable or command.
 pub const IP_UNLOCK_SCHEMA_VERSION: u16 = 1;
-/// Fixed v1 Service running lease duration for IP unlock tasks.
+/// Fixed Service running lease duration for IP unlock tasks.
 pub const IP_UNLOCK_LEASE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,8 +104,6 @@ pub struct UnlockServiceStatus {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,7 +238,7 @@ pub struct SystemSnapshot {
     pub network_transmit_bytes_per_second: u64,
     pub network_total_received_bytes: u64,
     pub network_total_transmitted_bytes: u64,
-    /// Optional additive v2 metrics. Missing capabilities are null, not zero.
+    /// Optional extended metrics. Missing capabilities are null, not zero.
     #[serde(default)]
     pub process_count: Option<u64>,
     /// All TCP sockets in the Agent's network namespace, including listeners.
@@ -286,13 +283,13 @@ pub struct AgentTaskBatch {
 mod tests {
     use super::*;
 
-    fn released_snapshot() -> SystemSnapshot {
+    fn sample_snapshot() -> SystemSnapshot {
         serde_json::from_value(serde_json::json!({
             "protocol_version": 2,
-            "sample_id": "existing-v2-sample",
+            "sample_id": "sample-snapshot-1",
             "collected_at_unix_ms": 1,
-            "host_name": "existing-v2-node",
-            "agent_version": "0.1.0-alpha.2",
+            "host_name": "sample-node",
+            "agent_version": "1.0.0",
             "operating_system": "Linux",
             "kernel_version": "6.8",
             "architecture": "x86_64",
@@ -322,8 +319,8 @@ mod tests {
     }
 
     #[test]
-    fn released_v2_snapshots_decode_without_additive_metrics() {
-        let snapshot = released_snapshot();
+    fn snapshots_decode_without_optional_extended_metrics() {
+        let snapshot = sample_snapshot();
         assert_eq!(snapshot.protocol_version, PROTOCOL_VERSION);
         assert!(snapshot.tcp_connection_count.is_none());
         assert!(snapshot.udp_connection_count.is_none());
@@ -332,7 +329,7 @@ mod tests {
 
     #[test]
     fn compact_round_trip_preserves_all_metrics_and_rejects_extra_fields() {
-        let snapshot = released_snapshot();
+        let snapshot = sample_snapshot();
         let profile = snapshot.host_profile().unwrap();
         let hash = profile.hash();
         let compact = snapshot.clone().into_compact(hash.clone());
@@ -350,11 +347,11 @@ mod tests {
 
     #[test]
     fn profile_hash_covers_every_static_field_and_its_boundaries() {
-        let profile = released_snapshot().host_profile().unwrap();
+        let profile = sample_snapshot().host_profile().unwrap();
         let digest = profile.hash();
         assert_eq!(
             digest,
-            "7e4c52f10df63b7a455c3099f411ff3991dbeb90174eb292917fb18a71426d4d"
+            "3ea7b83b8d5a042899a1431c0bde37fd5cc044a92254927c192ed87f50259841"
         );
         assert_eq!(digest, profile.clone().hash());
         let mutations: [fn(&mut HostProfile); 10] = [

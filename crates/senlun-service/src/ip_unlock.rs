@@ -111,10 +111,6 @@ fn valid_region_opt(region: Option<&str>) -> bool {
     region.is_none_or(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
-fn valid_access_type(access_type: Option<&str>) -> bool {
-    access_type.is_none_or(|kind| matches!(kind, "native" | "dns"))
-}
-
 fn required_services(family: u8) -> &'static [&'static str] {
     if family == 6 {
         &SERVICES[..5]
@@ -149,14 +145,12 @@ fn validate_report(report: &UnlockReport, now: u64) -> Result<IpAddr, StorageErr
             || ![
                 "unlocked",
                 "originals_only",
-                "app_only",
                 "china",
                 "blocked",
                 "unknown",
             ]
             .contains(&entry.status.as_str())
             || !valid_region_opt(entry.region.as_deref())
-            || !valid_access_type(entry.access_type.as_deref())
         {
             return Err(StorageError::InvalidInput("invalid unlock service entry"));
         }
@@ -227,7 +221,7 @@ mod tests {
             .map(|id| UnlockServiceStatus {
                 id: (*id).to_owned(),
                 status: if *id == "reddit" {
-                    "app_only".to_owned()
+                    "blocked".to_owned()
                 } else {
                     "unlocked".to_owned()
                 },
@@ -236,7 +230,6 @@ mod tests {
                 } else {
                     Some("HK".to_owned())
                 },
-                access_type: None,
             })
             .collect();
         UnlockReport {
@@ -258,7 +251,7 @@ mod tests {
                 &EnrollmentRequest {
                     protocol_version: PROTOCOL_VERSION,
                     node_name: "Unlock QA".to_owned(),
-                    agent_version: "0.1.0-alpha.70".to_owned(),
+                    agent_version: "1.0.0".to_owned(),
                     region: "HK".to_owned(),
                     group: String::new(),
                 },
@@ -299,7 +292,7 @@ mod tests {
 
         let claim = IpUnlockClaim {
             schema_version: IP_UNLOCK_SCHEMA_VERSION,
-            agent_version: "0.1.0-alpha.70".to_owned(),
+            agent_version: "1.0.0".to_owned(),
             available: true,
         };
         assert!(

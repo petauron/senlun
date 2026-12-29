@@ -1,9 +1,9 @@
 import type { NodeProbe } from '../rpc'
 import type { NodeData } from '@/stores/nodes'
 import { describe, expect, it } from 'vitest'
-import { getPriceTags, selectHomeProbes } from '../nodeHelpers'
+import { getCompactProbeLabel, getPriceTags, selectHomeProbes } from '../nodeHelpers'
 import { summarizeNodeCapacity } from '../nodeSummary'
-import { getExpireStatus, getExpireText, parseTags } from '../tagHelper'
+import { formatPrice, getBillingCycleText, getExpireStatus, getExpireText, getExpireTextClass, parseBillingCycleType, parseTags } from '../tagHelper'
 
 function probe(id: string, name = id): NodeProbe {
   return {
@@ -36,6 +36,25 @@ describe('node helpers', () => {
       ...v6,
     ], 'ipv6')).toEqual([v6[0], null, null])
     expect(selectHomeProbes([], 'ipv4')).toEqual([null, null, null])
+  })
+
+  it('derives compact probe labels for both carrier and generic probe names', () => {
+    expect(getCompactProbeLabel(probe('a', '上海电信'))).toBe('电')
+    expect(getCompactProbeLabel(probe('b', '北京联通 IPv6'))).toBe('联')
+    expect(getCompactProbeLabel(probe('c', '广州移动'))).toBe('移')
+    expect(getCompactProbeLabel(probe('d', 'cloudflare'))).toBe('C')
+    expect(getCompactProbeLabel(probe('e', '东京延迟'))).toBe('东')
+    expect(getCompactProbeLabel(null)).toBe('—')
+  })
+
+  it('formats standard and custom billing cycles and prices without dead -1 branches', () => {
+    expect(parseBillingCycleType(30)).toBe('monthly')
+    expect(parseBillingCycleType(365)).toBe('annual')
+    expect(parseBillingCycleType(14)).toBe('custom')
+    expect(getBillingCycleText(14)).toBe('14 天')
+    expect(formatPrice(0, 'USD')).toBe('免费')
+    expect(formatPrice(12, 'USD')).toBe('$12')
+    expect(getExpireTextClass('2026-08-01T12:00:00', new Date(2026, 5, 1, 12, 0, 0).getTime())).toBe('')
   })
 
   it('formats free, paid, and long-term price tags for card and list views', () => {

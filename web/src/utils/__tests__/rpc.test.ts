@@ -98,7 +98,6 @@ describe('compact RPC projections', () => {
       [
         'common:getRecords',
         {
-          type: 'load',
           uuid: 'a',
           hours: 4,
           max_count: 1000,

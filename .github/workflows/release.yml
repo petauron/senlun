@@ -87,7 +87,7 @@ jobs:
             --jq '.[] | select(.draft) | .tag_name')
           if [ -n "$pending" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "An unfinished draft exists; use the documented recovery dispatch." >> "$GITHUB_STEP_SUMMARY"
+            echo "An unfinished draft exists; resume it via workflow_dispatch on release.yml from main with input release_tag=<draft-tag>." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Create release without updating the next version PR
         if: github.event_name == 'push' && steps.current.outputs.matches == 'true' && steps.pending.outputs.exists != 'true'
@@ -465,8 +465,7 @@ jobs:
       !cancelled() &&
       github.repository == 'petauron/senlun' &&
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' &&
-        needs.publish.result == 'success' &&
+      ((needs.publish.result == 'success' &&
         (needs.publish-agent.result == 'success' ||
          (needs.prepare.outputs.agent_created != 'true' && needs.publish-agent.result == 'skipped'))) ||
        needs.recover-agent.result == 'success')

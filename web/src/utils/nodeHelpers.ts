@@ -1,4 +1,4 @@
-import type { NodeData, TrafficLimitType } from '@/stores/nodes'
+import type { NodeData } from '@/stores/nodes'
 import type { NodeProbe, SelectedTraffic } from '@/utils/rpc'
 import { formatDateTime } from '@/utils/helper'
 import { formatPriceWithCycle, getDaysUntilExpired, getExpireStatus, getExpireTextClass } from '@/utils/tagHelper'
@@ -21,22 +21,6 @@ export function compareNodeAvailability(a: { online?: boolean }, b: { online?: b
 
 export function hasRegion(region: string | null | undefined): boolean {
   return Boolean(region?.trim())
-}
-
-export function calculateTrafficUsed(upload: number, download: number, type: TrafficLimitType): number {
-  switch (type) {
-    case 'up': return upload
-    case 'down': return download
-    case 'min': return Math.min(upload, download)
-    case 'max': return Math.max(upload, download)
-    case 'sum':
-    default: return upload + download
-  }
-}
-
-export function getTrafficUsed(node: NodeData): number {
-  const { net_total_up = 0, net_total_down = 0, traffic_limit_type } = node
-  return calculateTrafficUsed(net_total_up, net_total_down, traffic_limit_type)
 }
 
 export function trafficSourceLabel(selection: SelectedTraffic | undefined): string {
@@ -157,4 +141,17 @@ export function isIPv6Probe(name: string): boolean {
 export function selectHomeProbes(probes: NodeProbe[], ipVersion: 'ipv4' | 'ipv6' = 'ipv4'): Array<NodeProbe | null> {
   const matching = probes.filter(task => isIPv6Probe(task.name) === (ipVersion === 'ipv6'))
   return Array.from({ length: 3 }, (_, index) => matching[index] ?? null)
+}
+
+export function getCompactProbeLabel(task: Pick<NodeProbe, 'name'> | null): string {
+  const name = task?.name.trim()
+  if (!name)
+    return '—'
+  if (name.includes('电信'))
+    return '电'
+  if (name.includes('联通'))
+    return '联'
+  if (name.includes('移动'))
+    return '移'
+  return Array.from(name)[0]!.toUpperCase()
 }

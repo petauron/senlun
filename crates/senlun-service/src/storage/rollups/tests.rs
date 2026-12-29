@@ -191,7 +191,7 @@ fn sealed_history_is_weighted_and_never_double_counts_hot_rows() {
     assert_eq!(
         storage
             .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
-            .unwrap()["nodes"][0]["traffic_used_up"],
+            .unwrap()["nodes"][0]["selected_traffic"]["up_bytes"],
         300
     );
     storage
@@ -232,7 +232,7 @@ fn same_minute_restart_retry_and_continuation_preserve_counts_and_integer_ledger
     assert_eq!(
         storage
             .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
-            .unwrap()["nodes"][0]["traffic_used_up"],
+            .unwrap()["nodes"][0]["selected_traffic"]["up_bytes"],
         200
     );
 }
@@ -257,7 +257,7 @@ fn abrupt_restart_can_lose_hot_history_but_not_the_committed_traffic_ledger() {
     assert_eq!(
         storage
             .admin_state(crate::DEFAULT_OFFLINE_AFTER_SECONDS)
-            .unwrap()["nodes"][0]["traffic_used_up"],
+            .unwrap()["nodes"][0]["selected_traffic"]["up_bytes"],
         200
     );
     assert_eq!(
@@ -405,14 +405,10 @@ fn mixed_probe_history_preserves_full_records() {
     }
 }
 
-fn matching_history(
-    storage: &Storage,
-    node: &str,
-    task: Option<&str>,
-    hours: u32,
-    now: u64,
-) -> Value {
-    storage.probe_history(node, task, hours, now).unwrap()
+fn matching_history(storage: &Storage, node: &str, hours: u32, now: u64) -> Value {
+    storage
+        .probe_history(node, hours, crate::DEFAULT_RETENTION_DAYS, now)
+        .unwrap()
 }
 
 #[test]
@@ -420,7 +416,7 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
     let (_dir, storage, node) = fixture();
     let id = &node.node_id;
     let now = minute();
-    let empty = matching_history(&storage, id, None, 4, now);
+    let empty = matching_history(&storage, id, 4, now);
     let empty_array: [Value; 0] = [];
     assert_eq!(empty["records"].as_array().unwrap().as_slice(), empty_array);
     assert_eq!(empty["summary"].as_array().unwrap().as_slice(), empty_array);
@@ -458,7 +454,7 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
     ids.sort_unstable();
     ids.reverse();
     for (hours, extra) in [(4, 0), (24, 1), (168, 2)] {
-        let all = matching_history(&storage, id, None, hours, now);
+        let all = matching_history(&storage, id, hours, now);
         let records = all["records"].as_array().unwrap();
         assert_eq!(records.len(), 100);
         for (i, pair) in records.as_chunks::<2>().0.iter().enumerate() {
@@ -478,7 +474,9 @@ fn compatible_history_preserves_recent_order_and_full_window_statistics() {
         assert_eq!(all["chart_bucket_ms"], width);
         assert_eq!(all["range_start_unix_ms"], now - window);
         assert_eq!(all["range_end_unix_ms"], now);
-        let selected = matching_history(&storage, id, Some(&first.id), hours, now);
+        let db = storage.connection().unwrap();
+        let selected =
+            probe_history(&db, id, std::slice::from_ref(&first), now - window, now).unwrap();
         assert_eq!(selected["records"].as_array().unwrap().len(), 51);
         let latest = &selected["records"][0];
         assert_eq!(latest["success"], false);
@@ -543,7 +541,7 @@ fn distinct_latencies_and_reverse_source_times_keep_exact_percentiles_and_failur
         .flush_monitoring(start + 12 * MINUTE, false)
         .unwrap();
     let history = storage
-        .probe_history(&node.node_id, Some(&task.id), 1, start + 12 * MINUTE)
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 12 * MINUTE)
         .unwrap();
     let summary = &history["summary"][0];
     assert_eq!(summary["samples"], 25);
@@ -647,7 +645,7 @@ fn repeated_same_minute_restarts_are_bounded_and_retries_do_not_count_twice() {
         Err(StorageError::RateLimited)
     ));
     let history = storage
-        .probe_history(&node.node_id, Some(&task.id), 1, start + 3000)
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 3000)
         .unwrap();
     assert_eq!(history["summary"][0]["samples"], 32);
     let before: String = storage
@@ -802,7 +800,7 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
     storage.flush_monitoring(start + 2000, true).unwrap();
     // All 33 persisted samples still cover both cold slices of the first hot minute.
     let exact = storage
-        .probe_history(&node.node_id, Some(&task.id), 1, start + 2000)
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 2000)
         .unwrap();
     assert_eq!(exact["history_resolution_ms"], 0);
     assert_eq!(exact["chart_source_points"], 33);
@@ -820,7 +818,7 @@ fn retry_in_an_earlier_contribution_after_restart_does_not_double_count() {
         )
         .unwrap();
     let history = storage
-        .probe_history(&node.node_id, Some(&task.id), 1, start + 4000)
+        .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 4000)
         .unwrap();
     assert_eq!(history["history_resolution_ms"], MINUTE);
     assert_eq!(history["summary"][0]["samples"], 33);
@@ -848,7 +846,7 @@ fn dashboard_counts_whole_overlap_minutes_across_eviction_and_restart() {
     };
     let count = |storage: &Storage, after, samples: u64, resolution: u64| {
         let detail = storage
-            .probe_history(&node.node_id, Some(&task.id), 1, start + 10_000)
+            .probe_history(&node.node_id, 1, crate::DEFAULT_RETENTION_DAYS, start + 10_000)
             .unwrap();
         assert_eq!(detail["summary"][0]["p95_latency_ms"], 10.0);
         assert_eq!(detail["chart_source_points"], samples);

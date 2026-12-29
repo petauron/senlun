@@ -66,9 +66,174 @@ function readText(root, rel) {
   return existsSync(full) ? readFileSync(full, 'utf8') : null;
 }
 
-function nonTestRustPrefix(source) {
-  const idx = source.search(/^\s*#\[cfg\(test\)\]/m);
-  return idx === -1 ? source : source.slice(0, idx);
+function skipRustTriviaOrLiteral(source, i) {
+  const len = source.length;
+  const ch = source[i];
+  const prevIsIdent = i > 0 && /[A-Za-z0-9_]/.test(source[i - 1]);
+  // Line comment
+  if (ch === '/' && source[i + 1] === '/') {
+    let j = i + 2;
+    while (j < len && source[j] !== '\n') j += 1;
+    return j;
+  }
+  // Nested block comment
+  if (ch === '/' && source[i + 1] === '*') {
+    let j = i + 2;
+    let depth = 1;
+    while (j < len && depth > 0) {
+      if (source[j] === '/' && source[j + 1] === '*') {
+        depth += 1;
+        j += 2;
+      }
+      else if (source[j] === '*' && source[j + 1] === '/') {
+        depth -= 1;
+        j += 2;
+      }
+      else {
+        j += 1;
+      }
+    }
+    return j;
+  }
+  // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+  if (!prevIsIdent && (ch === 'r' || ((ch === 'b' || ch === 'c') && source[i + 1] === 'r'))) {
+    let j = ch === 'r' ? i + 1 : i + 2;
+    let hashes = 0;
+    while (j < len && source[j] === '#') {
+      hashes += 1;
+      j += 1;
+    }
+    if (source[j] === '"') {
+      j += 1;
+      const close = `"${'#'.repeat(hashes)}`;
+      const end = source.indexOf(close, j);
+      return end === -1 ? len : end + close.length;
+    }
+  }
+  // Normal, byte, or C string literal
+  if (ch === '"' || (!prevIsIdent && (ch === 'b' || ch === 'c') && source[i + 1] === '"')) {
+    let j = ch === '"' ? i + 1 : i + 2;
+    while (j < len) {
+      if (source[j] === '\\') {
+        j += 2;
+      }
+      else if (source[j] === '"') {
+        return j + 1;
+      }
+      else {
+        j += 1;
+      }
+    }
+    return len;
+  }
+  // Char or byte char literal (without consuming lifetimes like 'a or 'static)
+  if (ch === '\'' || (!prevIsIdent && ch === 'b' && source[i + 1] === '\'')) {
+    const start = ch === '\'' ? i : i + 1;
+    if (source[start + 1] === '\\') {
+      let j = start + 2;
+      while (j < len && source[j] !== '\'' && source[j] !== '\n') j += 1;
+      if (source[j] === '\'') return j + 1;
+    }
+    else if (start + 2 < len && source[start + 1] !== '\'' && source[start + 1] !== '\n' && source[start + 2] === '\'') {
+      return start + 3;
+    }
+  }
+  return i;
+}
+
+export function stripCfgTest(source) {
+  const len = source.length;
+  let out = '';
+  let i = 0;
+
+  const skipWsAndComments = (pos) => {
+    let p = pos;
+    while (p < len) {
+      if (/\s/.test(source[p])) {
+        p += 1;
+        continue;
+      }
+      if (source[p] === '/' && (source[p + 1] === '/' || source[p + 1] === '*')) {
+        p = skipRustTriviaOrLiteral(source, p);
+        continue;
+      }
+      break;
+    }
+    return p;
+  };
+
+  const skipBracketGroup = (pos) => {
+    let p = pos + 1;
+    let depth = 1;
+    while (p < len && depth > 0) {
+      const next = skipRustTriviaOrLiteral(source, p);
+      if (next !== p) {
+        p = next;
+        continue;
+      }
+      if (source[p] === '[') depth += 1;
+      else if (source[p] === ']') depth -= 1;
+      p += 1;
+    }
+    return p;
+  };
+
+  while (i < len) {
+    const next = skipRustTriviaOrLiteral(source, i);
+    if (next !== i) {
+      out += source.slice(i, next);
+      i = next;
+      continue;
+    }
+    if (source[i] === '#' && source[i + 1] === '[') {
+      const attrEnd = skipBracketGroup(i + 1);
+      const attrBody = source.slice(i + 2, attrEnd - 1).replace(/\s+/g, '');
+      if (attrBody === 'cfg(test)') {
+        let p = skipWsAndComments(attrEnd);
+        while (p < len && source[p] === '#' && source[p + 1] === '[') {
+          p = skipBracketGroup(p + 1);
+          p = skipWsAndComments(p);
+        }
+        let braceDepth = 0;
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        let enteredBlock = false;
+        while (p < len) {
+          const litNext = skipRustTriviaOrLiteral(source, p);
+          if (litNext !== p) {
+            p = litNext;
+            continue;
+          }
+          const c = source[p];
+          if (c === '(') parenDepth += 1;
+          else if (c === ')') parenDepth = Math.max(0, parenDepth - 1);
+          else if (c === '[') bracketDepth += 1;
+          else if (c === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+          else if (c === '{') {
+            braceDepth += 1;
+            enteredBlock = true;
+          }
+          else if (c === '}') {
+            braceDepth -= 1;
+            p += 1;
+            if (enteredBlock && braceDepth <= 0) break;
+            continue;
+          }
+          else if (c === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+            p += 1;
+            break;
+          }
+          p += 1;
+        }
+        out += source.slice(i, p).replace(/[^\n]/g, ' ');
+        i = p;
+        continue;
+      }
+    }
+    out += source[i];
+    i += 1;
+  }
+  return out;
 }
 
 function stripRustLineComment(line) {
@@ -110,6 +275,7 @@ export function checkRepoInvariants(root = DEFAULT_ROOT) {
     /^(?:.*\/)?\.env(?:\..+)?$/,
     /\.db(?:-(?:wal|shm))?$/,
     /(?:^|\/)agent-credentials(?:\.[^/]+)?\.json$/,
+    /(?:^|\/)\.agent-credentials-[^/]+$/,
     /(?:^|\/)(?:agent-)?enrollment-token(?:\.[^/]+)?$/,
     /\.(?:pem|key|p12|pfx)$/,
     /(?:^|\/)id_(?:rsa|ed25519|ecdsa)$/,
@@ -177,7 +343,7 @@ export function checkRepoInvariants(root = DEFAULT_ROOT) {
       }
     }
 
-    const prod = nonTestRustPrefix(text);
+    const prod = stripCfgTest(text);
     if (rel.startsWith('crates/senlun-agent/src/')) {
       if (/\b(?:TcpListener::bind|axum::serve|hyper::server)\b/.test(prod)) {
         fail('agent-outbound-only', `${rel} contains forbidden inbound network listener in non-test code`);
@@ -207,7 +373,7 @@ export function checkRepoInvariants(root = DEFAULT_ROOT) {
     fail('agent-credentials', 'Missing crates/senlun-agent/src/main.rs');
   }
   else {
-    const prodAgentMain = nonTestRustPrefix(agentMain);
+    const prodAgentMain = stripCfgTest(agentMain);
     if (!/fn ensure_secret_file_is_private[\s\S]{0,400}0o037\s*!=\s*0/.test(prodAgentMain)) {
       fail('agent-credentials', 'crates/senlun-agent/src/main.rs must enforce 0o037 mask in ensure_secret_file_is_private (allowing 0440 LoadCredential while rejecting group-write/others)');
     }
@@ -224,7 +390,7 @@ export function checkRepoInvariants(root = DEFAULT_ROOT) {
     fail('agent-geojs-privacy', 'Missing crates/senlun-agent/src/region.rs');
   }
   else {
-    const prodRegion = nonTestRustPrefix(agentRegion);
+    const prodRegion = stripCfgTest(agentRegion);
     if (!/""\s*\|\s*"geojs"\s*=>\s*Ok\(Self::Geojs\)/.test(prodRegion)
       || !/"disabled"\s*=>\s*Ok\(Self::Disabled\)/.test(prodRegion)
       || !/\.filter\(\|_\| manual_region\.is_empty\(\)\)/.test(prodRegion)

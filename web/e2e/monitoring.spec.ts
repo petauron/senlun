@@ -6,7 +6,7 @@ import { expect, test } from '@playwright/test'
 import { login } from './auth'
 import { createSyntheticNodeRpc } from './synthetic-node-rpc'
 
-test('real Agent is visible through the Emerald card, list, search, detail, and history flow', async ({ page }) => {
+test('real Agent is visible through the card, list, search, detail, and history flow', async ({ page }) => {
   const consoleErrors: string[] = []
   page.on('console', (message) => {
     if (message.type() === 'error')
@@ -26,7 +26,7 @@ test('real Agent is visible through the Emerald card, list, search, detail, and 
   await expect(flag).toHaveAttribute('src', '/assets/flags/sg.svg')
   await expect.poll(() => flag.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
 
-  // Color contrast tuning is tracked separately from #304 structural semantics.
+  // Color contrast tuning is tracked separately from structural accessibility semantics.
   const cardAccessibility = await new AxeBuilder({ page }).disableRules(['color-contrast']).analyze()
   expect(cardAccessibility.violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([])
 
@@ -1120,4 +1120,139 @@ test('home expiring summary collapses by default, filters windows, handles Escap
   await expect(trigger).toHaveAttribute('aria-expanded', 'false')
   await expect(drawer).toHaveCount(0)
   await expect(trigger).toBeFocused()
+})
+
+test('instance detail reflects selected_traffic states and guards disabled IP score refresh with pending capability hints', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'mobile-chromium', 'Desktop-only non-responsive test')
+  const readyId = '00000000-0000-4000-8000-000000000511'
+  const noDataId = '00000000-0000-4000-8000-000000000512'
+  const unlimitedId = '00000000-0000-4000-8000-000000000513'
+  const serveNodes = createSyntheticNodeRpc([
+    {
+      uuid: readyId,
+      name: 'traffic-ready-node',
+      region: 'SG',
+      ipv4: '198.51.100.51',
+      ip_scores: undefined,
+      ip_unlock_capability: 'pending',
+      return_route_capability: 'pending',
+      traffic_limit: 32,
+      selected_traffic: {
+        source: 'local',
+        status: 'ready',
+        used_bytes: 12,
+        limit_bytes: 32,
+        up_bytes: 4,
+        down_bytes: 8,
+        percentage: 37.5,
+      },
+    },
+    {
+      uuid: noDataId,
+      name: 'traffic-nodata-node',
+      region: 'SG',
+      ipv4: '198.51.100.52',
+      traffic_limit: 32,
+      selected_traffic: {
+        source: 'local',
+        status: 'no_data',
+        used_bytes: null,
+        limit_bytes: 32,
+        up_bytes: null,
+        down_bytes: null,
+        percentage: null,
+      },
+    },
+    {
+      uuid: unlimitedId,
+      name: 'traffic-unlimited-node',
+      region: 'SG',
+      ipv4: '198.51.100.53',
+      traffic_limit: 0,
+      selected_traffic: {
+        source: 'local',
+        status: 'unlimited',
+        used_bytes: 12,
+        limit_bytes: 0,
+        up_bytes: 4,
+        down_bytes: 8,
+        percentage: null,
+      },
+    },
+  ], undefined, (uuid, status) => {
+    if (uuid === readyId) {
+      return {
+        ...status,
+        online: true,
+        selected_traffic: {
+          source: 'local',
+          status: 'ready',
+          used_bytes: 12,
+          limit_bytes: 32,
+          up_bytes: 4,
+          down_bytes: 8,
+          percentage: 37.5,
+        },
+      }
+    }
+    if (uuid === noDataId) {
+      return {
+        ...status,
+        online: true,
+        net_total_up: 0,
+        net_total_down: 0,
+        selected_traffic: {
+          source: 'local',
+          status: 'no_data',
+          used_bytes: null,
+          limit_bytes: 32,
+          up_bytes: null,
+          down_bytes: null,
+          percentage: null,
+        },
+      }
+    }
+    return {
+      ...status,
+      online: true,
+      selected_traffic: {
+        source: 'local',
+        status: 'unlimited',
+        used_bytes: 12,
+        limit_bytes: 0,
+        up_bytes: 4,
+        down_bytes: 8,
+        percentage: null,
+      },
+    }
+  })
+
+  await page.route('**/api/rpc2', route => serveNodes(route, route.request().postDataJSON()))
+  await login(page, `/instance/${readyId}`)
+  await expect(page.getByTestId('detail-traffic-usage')).toHaveText('12 B / 32B')
+  await expect(page.getByTestId('detail-traffic-direction')).toHaveText('4 B / 8 B')
+  await expect(page.getByTestId('detail-traffic-progress')).toHaveCount(1)
+  await expect(page.getByTestId('detail-traffic-status')).toHaveCount(0)
+
+  await page.getByRole('button', { name: /traffic-ready-node IPv4 IP 评分 .*查看详情/ }).click()
+  const ipDialog = page.getByRole('dialog', { name: 'IP 质量' })
+  await expect(ipDialog).toBeVisible()
+  await expect(ipDialog.getByRole('button', { name: '更新评分' })).toBeDisabled()
+  await expect(ipDialog.getByRole('button', { name: '检测解锁' })).toBeDisabled()
+  await expect(ipDialog).toContainText('IP 信息查询未启用')
+  await expect(ipDialog).toContainText('等待探针上报能力')
+  await page.keyboard.press('Escape')
+
+  await page.goto(`/instance/${noDataId}`)
+  await expect(page.getByTestId('detail-traffic-usage')).toHaveText('暂无用量 / 32B')
+  await expect(page.getByTestId('detail-traffic-usage')).not.toHaveText('0 B / 32B')
+  await expect(page.getByTestId('detail-traffic-direction')).toHaveText('-- / --')
+  await expect(page.getByTestId('detail-traffic-progress')).toHaveCount(0)
+  await expect(page.getByTestId('detail-traffic-status')).toHaveText('尚无本周期本地采样')
+
+  await page.goto(`/instance/${unlimitedId}`)
+  await expect(page.getByTestId('detail-traffic-usage')).toHaveText('12 B / ∞')
+  await expect(page.getByTestId('detail-traffic-direction')).toHaveText('4 B / 8 B')
+  await expect(page.getByTestId('detail-traffic-progress')).toHaveCount(0)
+  await expect(page.getByTestId('detail-traffic-status')).toHaveText('本地未设额度')
 })

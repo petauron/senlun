@@ -194,7 +194,7 @@ const liveEditingRule = computed(() => effectiveRuleId.value
 const editingChannelMissing = computed(() => Boolean(channel.value.id) && !props.channels.some(item => item.id === channel.value.id))
 const editingRuleMissing = computed(() => Boolean(rule.value.id) && !props.rules.some(item => item.id === rule.value.id))
 
-// Combine latest GET snapshot with any still-unverified scoped submission for the same ID so neither stale GET nor 400 retries can bypass #312.
+// Combine latest GET snapshot with any still-unverified scoped submission for the same ID so neither stale GET nor 400 retries can bypass the global-scope guard.
 const matchingUnverifiedRuleScope = computed(() => {
   const pending = unverifiedScopedRuleTarget.value
   if (!pending || !effectiveRuleId.value || pending.id !== effectiveRuleId.value)
