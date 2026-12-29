@@ -623,8 +623,7 @@ async fn claim_tasks(
     let claim = input
         .ip_unlock
         .ok_or_else(|| ApiError::bad_request("no collectors requested"))?;
-    Storage::validate_collector_claim::<ip_unlock::IpUnlock>(&claim)
-        .map_err(map_storage_error)?;
+    Storage::validate_collector_claim::<ip_unlock::IpUnlock>(&claim).map_err(map_storage_error)?;
     let now = current_time()?;
     state
         .database(move |storage| {
