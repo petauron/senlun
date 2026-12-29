@@ -236,7 +236,12 @@ export function stripCfgTest(source) {
         if (source[p] === '{') return 'item';
         continue;
       }
-      if (tok.word === 'use' || tok.word === 'type' || tok.word === 'static') {
+      if (
+        tok.word === 'use'
+        || tok.word === 'type'
+        || tok.word === 'static'
+        || tok.word === 'let'
+      ) {
         return 'semicolon';
       }
       if (
@@ -305,6 +310,9 @@ export function stripCfgTest(source) {
         }
         continue;
       }
+      else if (c === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        return p + 1;
+      }
       else if (kind === 'member' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
         if (c === '<') {
           angleDepth += 1;
@@ -315,12 +323,6 @@ export function stripCfgTest(source) {
         else if (c === ',' && angleDepth === 0) {
           return p + 1;
         }
-        else if (c === ';' && angleDepth === 0) {
-          return p + 1;
-        }
-      }
-      else if (c === ';' && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return p + 1;
       }
       p += 1;
     }

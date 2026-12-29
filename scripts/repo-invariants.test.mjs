@@ -208,6 +208,50 @@ test('stripCfgTest preserves production code after cfg(test) struct fields and e
   });
 });
 
+test('stripCfgTest stops at statement semicolons even after comparison operators', () => {
+  const ltStmt = [
+    'fn production(n: usize) {',
+    '    #[cfg(test)]',
+    '    let _small = n < 3;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+  const leStmt = [
+    'fn production_le(a: usize, b: usize) {',
+    '    #[cfg(test)]',
+    '    let _le = a <= b;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+  const exprStmt = [
+    'fn production_expr(n: usize, mut flag: bool) {',
+    '    #[cfg(test)]',
+    '    { flag = n < 3; }',
+    '    #[cfg(test)]',
+    '    flag = n < 3;',
+    '    let _ = flag;',
+    '    let _ = std::process::Command::new("example");',
+    '}',
+  ].join('\n');
+
+  for (const snippet of [ltStmt, leStmt, exprStmt]) {
+    const stripped = stripCfgTest(snippet);
+    assert.ok(stripped.includes('Command::new("example")'), snippet);
+  }
+  assert.ok(!stripCfgTest(ltStmt).includes('let _small'));
+  assert.ok(!stripCfgTest(leStmt).includes('let _le'));
+
+  withFixture((dir) => {
+    writeFileSync(join(dir, 'crates/senlun-service/src/let_lt.rs'), ltStmt);
+    writeFileSync(join(dir, 'crates/senlun-service/src/let_le.rs'), leStmt);
+  }, (dir) => {
+    const { ok, errors } = checkRepoInvariants(dir);
+    assert.equal(ok, false);
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('let_lt.rs')));
+    assert.ok(errors.some(e => e.includes('[service-no-command-exec]') && e.includes('let_le.rs')));
+  });
+});
+
 test('rejects plaintext SENLUN_ENROLLMENT_TOKEN and unsupported migrate-and-serve in crates', () => {
   withFixture((dir) => {
     const p = join(dir, 'crates/senlun-service/src/main.rs');

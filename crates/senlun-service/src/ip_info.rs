@@ -108,7 +108,24 @@ impl IpInfo {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<Value, ApiError>>,
     {
-        let now = crate::current_time()? / 1000;
+        let clock = || crate::current_time().map(|ms| ms / 1000);
+        self.fetch_at(state, provider, ip, request, clock).await
+    }
+
+    async fn fetch_at<F, Fut, C>(
+        &self,
+        state: &AppState,
+        provider: &mut ProviderState,
+        ip: IpAddr,
+        request: F,
+        mut clock: C,
+    ) -> Result<Value, ApiError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<Value, ApiError>>,
+        C: FnMut() -> Result<u64, ApiError>,
+    {
+        let now = clock()?;
         let key = ip.to_string();
         let old = self.cached_entry(&key)?;
         if let Some(entry) = &old
@@ -149,9 +166,10 @@ impl IpInfo {
             Ok(data)
         });
         if let Ok(data) = result {
+            let completed_at = clock()?;
             let entry = Entry {
                 data,
-                updated: now,
+                updated: completed_at,
                 ttl: DAY,
             };
             // A successful response is durable before it is visible in memory.
@@ -160,14 +178,15 @@ impl IpInfo {
             state
                 .database(move |storage| storage.save_ip_info_cache(&saved_key, &saved_entry))
                 .await?;
-            let result = envelope(&entry, now, "miss", None);
+            let result = envelope(&entry, completed_at, "miss", None);
             self.store_entry(key, entry)?;
             // Clear the in-flight cancellation guard; minute/day counters govern pacing.
             provider.next_request = None;
             Ok(result)
         } else {
             provider.next_request = Some(Instant::now() + Duration::from_secs(300));
-            stale_or_error(old.as_ref(), now, "IP provider unavailable")
+            let failed_at = clock()?;
+            stale_or_error(old.as_ref(), failed_at, "IP provider unavailable")
         }
     }
 
@@ -647,7 +666,7 @@ fn normalize_lookup(raw: &Value, ip: IpAddr) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use axum::http::header;
 
@@ -971,6 +990,63 @@ mod tests {
             assert!(client["ip_scores"][0]["classification"].is_null());
             assert!(client["ip_scores"][0]["updated_at_unix_ms"].is_null());
         }
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_rechecks_grace_deadline_after_outbound_io() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::open(&crate::ServiceConfig::with_database(
+            directory.path().join("senlun.db"),
+        ))
+        .unwrap();
+        let base_now = 1_700_000_000_u64;
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        state
+            .ip_info
+            .store_entry(
+                ip.to_string(),
+                Entry {
+                    data: json!({"test": true}),
+                    updated: base_now - DAY - GRACE + 5,
+                    ttl: DAY,
+                },
+            )
+            .unwrap();
+
+        let clock_now = AtomicU64::new(base_now);
+        let mut provider = ProviderState::default();
+        let expired = state
+            .ip_info
+            .fetch_at(
+                &state,
+                &mut provider,
+                ip,
+                |_url| async {
+                    clock_now.store(base_now + 10, Ordering::SeqCst);
+                    Err(ApiError::unavailable("synthetic timeout"))
+                },
+                || Ok(clock_now.load(Ordering::SeqCst)),
+            )
+            .await;
+        assert!(expired.is_err());
+
+        clock_now.store(base_now, Ordering::SeqCst);
+        let mut fresh_provider = ProviderState::default();
+        let within = state
+            .ip_info
+            .fetch_at(
+                &state,
+                &mut fresh_provider,
+                ip,
+                |_url| async {
+                    clock_now.store(base_now + 4, Ordering::SeqCst);
+                    Err(ApiError::unavailable("synthetic timeout"))
+                },
+                || Ok(clock_now.load(Ordering::SeqCst)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(within["meta"]["cache"], "stale");
     }
 
     #[tokio::test]
